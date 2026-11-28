@@ -708,6 +708,17 @@ impl SignatureSeed<'_> {
                 ));
             }
         };
+        if element_signature == &Signature::U8 {
+            // Take the bytes as they are, which an array of bytes holds, rather than a `Variant` of
+            // each.
+            let mut bytes = Vec::new();
+            while let Some(byte) = visitor.next_element_seed(ByteSeed)? {
+                bytes.push(byte);
+            }
+
+            return Ok(Array::from_bytes(self.signature, bytes));
+        }
+
         let mut array = Array::new_full_signature(self.signature);
 
         while let Some(elem) = visitor.next_element_seed(ValueSeed::<Variant<'_>> {
@@ -745,6 +756,25 @@ impl SignatureSeed<'_> {
             }
         }
         Ok(builder.build_with_signature(self.signature))
+    }
+}
+
+/// Reads a byte of an array of bytes.
+///
+/// `next_element::<u8>` would read it through `PhantomData<u8>`, as the deserialization of a
+/// `Vec<u8>` reads its bytes: a second caller of the same code keeps the compiler from inlining it
+/// into the loop of either, which made the deserialization of a `Vec<u8>` of 100 000 bytes take 17%
+/// more instructions in a program that deserializes `Variant`s too.
+struct ByteSeed;
+
+impl<'de> DeserializeSeed<'de> for ByteSeed {
+    type Value = u8;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<u8, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        u8::deserialize(deserializer)
     }
 }
 
