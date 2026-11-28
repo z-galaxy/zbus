@@ -16,15 +16,12 @@ use rustix::net::{
 #[cfg(unix)]
 use super::SEND_FLAGS;
 use super::SocketOps;
+#[cfg(unix)]
+use crate::utils::FDS_MAX;
 use crate::{
     connection::socket::RecvmsgResult,
     fdo::ConnectionCredentials,
     runtime::{IoSource, Runtime},
-};
-#[cfg(unix)]
-use crate::{
-    fdo::credentials::{GroupLookup, socket_credentials},
-    utils::FDS_MAX,
 };
 
 /// The operations of a unix socket: `AF_UNIX` on unix, and on Windows the socket `uds_windows`
@@ -63,13 +60,14 @@ impl SocketOps for UnixOps {
         cfg!(unix)
     }
 
+    /// The socket tells the credentials of its peer at once, so nothing goes to the runtime.
     #[cfg(unix)]
     fn peer_credentials(
         &self,
         source: &IoSource,
-        runtime: &Runtime,
+        _runtime: &Runtime,
     ) -> impl Future<Output = io::Result<ConnectionCredentials>> + Send {
-        peer_credentials(source.as_fd(), Some(runtime))
+        std::future::ready(ConnectionCredentials::from_socket(source.as_fd()))
     }
 
     #[cfg(windows)]
@@ -116,23 +114,6 @@ pub(crate) fn unix_socket_address(
     }
 
     SocketAddr::from_pathname(path)
-}
-
-/// The credentials of the peer of the unix socket `fd`.
-///
-/// The socket itself is asked on the calling thread: those are plain socket options. The
-/// supplementary groups the D-Bus specification asks for come out of NSS, which may go to a file,
-/// a daemon or the network, so that part goes off the calling thread, on the platforms that have
-/// such a lookup to make at all: to `runtime`, that of the connection over the socket, if there is
-/// one, and as `unblock` tells otherwise.
-#[cfg(unix)]
-pub(crate) async fn peer_credentials(
-    fd: BorrowedFd<'_>,
-    runtime: Option<&Runtime>,
-) -> io::Result<ConnectionCredentials> {
-    let (credentials, lookup) = socket_credentials(fd)?;
-
-    Ok(lookup.complete(credentials, runtime).await)
 }
 
 /// The credentials of the peer of a Windows unix socket.
@@ -239,66 +220,6 @@ fn fd_sendmsg(
     Ok(sent)
 }
 
-#[cfg(unix)]
-impl GroupLookup {
-    /// `credentials`, with the peer's groups looked up and added to them.
-    ///
-    /// The groups come out of NSS, which may go to a file, a daemon or the network, so the lookup
-    /// is blocking work, rather than work for the thread that the caller is polled on. It goes to
-    /// `runtime`, that of the connection over the socket, if there is one, and to `unblock`
-    /// otherwise. Nothing goes anywhere if there is nothing to look up.
-    #[cfg(any(target_os = "android", target_os = "linux"))]
-    async fn complete(
-        self,
-        mut credentials: ConnectionCredentials,
-        runtime: Option<&Runtime>,
-    ) -> ConnectionCredentials {
-        let Some((uid, gid)) = self.nss else {
-            return credentials;
-        };
-        let lookup = move || Self::groups(uid, gid);
-        let groups = match runtime {
-            Some(runtime) => runtime.spawn_blocking(lookup).await,
-            None => unblock(lookup).await,
-        };
-        for group in groups {
-            credentials = credentials.add_unix_group_id(group);
-        }
-
-        credentials
-    }
-
-    /// `credentials`, with nothing added to them.
-    ///
-    /// zbus looks supplementary groups up on Linux and Android only, so there is nothing to hand
-    /// the runtime here: a default blocking hook would start a thread per call to find nothing.
-    #[cfg(not(any(target_os = "android", target_os = "linux")))]
-    async fn complete(
-        self,
-        credentials: ConnectionCredentials,
-        _runtime: Option<&Runtime>,
-    ) -> ConnectionCredentials {
-        credentials
-    }
-}
-
-/// Runs `work` off the calling thread, with no connection to run it on the runtime of: on the
-/// blocking pool of Tokio if the `tokio` feature is enabled and a Tokio runtime is current, as for
-/// a connection built there, and on the threads that zbus keeps for blocking work otherwise, which
-/// need no runtime to be running.
-#[cfg(any(target_os = "android", target_os = "linux"))]
-async fn unblock<T>(work: impl FnOnce() -> T + Send + 'static) -> T
-where
-    T: Send + 'static,
-{
-    #[cfg(feature = "tokio")]
-    if let Some(runtime) = crate::runtime::Tokio::current() {
-        return crate::runtime::traits::Runtime::spawn_blocking(&runtime, work).await;
-    }
-
-    zruntime::unblock(work).await
-}
-
 /// Sends the zero byte that opens the `EXTERNAL` handshake as an `SCM_CREDS` message of its own.
 ///
 /// This is one attempt at a syscall like the rest of the family's operations: the descriptor is
@@ -342,28 +263,5 @@ pub(super) fn send_credentials_byte(fd: std::os::fd::RawFd) -> io::Result<usize>
         Err(io::Error::last_os_error())
     } else {
         Ok(ret as usize)
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use rustix::process::{getegid, geteuid};
-
-    use super::GroupLookup;
-    use crate::{block_on, fdo::ConnectionCredentials};
-
-    /// The groups of a peer that the socket doesn't tell are looked up in NSS off the calling
-    /// thread, with no connection to look them up on the runtime of too.
-    #[test]
-    fn groups_are_looked_up_with_no_connection() {
-        let (uid, gid) = (geteuid().as_raw(), getegid().as_raw());
-        let lookup = GroupLookup {
-            nss: Some((uid, gid)),
-        };
-
-        let credentials = block_on(lookup.complete(ConnectionCredentials::default(), None));
-
-        let groups = credentials.unix_group_ids().cloned().unwrap_or_default();
-        assert_eq!(groups, GroupLookup::groups(uid, gid));
     }
 }

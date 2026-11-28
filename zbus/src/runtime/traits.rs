@@ -190,8 +190,7 @@ pub trait Runtime: Send + Sync + 'static {
     ///
     /// * the host-name lookup for a `tcp:` address,
     /// * reading the file a `nonce-tcp:` address names,
-    /// * the peer-credential lookups that go to the name service or to the operating system's table
-    ///   of connections,
+    /// * the peer-credential lookups that go to the operating system's table of connections,
     /// * reading the `autolaunch:` address on Windows, which takes a named mutex.
     ///
     /// The default runs every call on a thread of zruntime's pool for blocking work, which starts

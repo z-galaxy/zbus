@@ -19,16 +19,13 @@ impl ConnectionCredentials {
     ///   this one,
     /// * on Linux 6.5 and later, a file descriptor that pins its process ([`Self::process_fd`]),
     ///   unless the kernel has none to give, as before Linux 6.16 for a process that has exited,
-    /// * on Linux and Android, its groups: on Linux 4.13 and later, those that its process had as
-    ///   it connected, which the socket tells, and otherwise those that the name service (NSS) has
-    ///   for its user.
+    /// * on Linux 4.13 and later, its groups, those that its process had as it connected.
     ///
-    /// On macOS and the BSDs, the socket tells the user ID alone.
+    /// On macOS and the BSDs, the socket tells the user ID alone. On Linux before 4.13 and on
+    /// Android, it doesn't tell the groups, so the credentials leave them out:
+    /// [`Self::unix_group_ids`] is `None`.
     ///
-    /// Where the socket doesn't tell the groups, as on Linux before 4.13 and on Android, this looks
-    /// them up in the name service. The name service may go to a file, a daemon or the network, so
-    /// the call blocks until it answers. Elsewhere, the call only asks the socket, and doesn't
-    /// block.
+    /// The call only asks the socket, and doesn't block.
     ///
     /// This method is only available on Unix platforms, when the `comms` or the `core-p2p` feature
     /// is enabled.
@@ -51,28 +48,18 @@ impl ConnectionCredentials {
     /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn from_socket(socket: impl AsFd) -> io::Result<Self> {
-        let (credentials, lookup) = socket_credentials(socket.as_fd())?;
-
-        Ok(lookup.complete_blocking(credentials))
+        socket_credentials(socket.as_fd())
     }
 }
 
-/// Everything about a peer that the socket itself reports.
-///
-/// The [`GroupLookup`] alongside carries the identity the peer's groups are looked up from, where
-/// zbus makes that lookup; it is a step of its own because it blocks.
-pub(crate) fn socket_credentials(
-    fd: BorrowedFd<'_>,
-) -> io::Result<(ConnectionCredentials, GroupLookup)> {
+/// Everything about the peer of the socket `fd` that the socket reports.
+fn socket_credentials(fd: BorrowedFd<'_>) -> io::Result<ConnectionCredentials> {
     let mut creds = ConnectionCredentials::default();
-    #[cfg(any(target_os = "android", target_os = "linux"))]
-    let nss;
 
     #[cfg(any(target_os = "android", target_os = "linux"))]
     {
         let ucred = peer_ucred(fd)?;
-        let (uid, gid) = (ucred.uid, ucred.gid);
-        creds = creds.set_unix_user_id(uid);
+        creds = creds.set_unix_user_id(ucred.uid);
         // The kernel gives 0 for a peer whose process has no ID in the PID namespace of the caller,
         // which names no process here. Its process descriptor, below, still does.
         if let Some(pid) = u32::try_from(ucred.pid).ok().filter(|&pid| pid != 0) {
@@ -126,20 +113,13 @@ pub(crate) fn socket_credentials(
         }
 
         // The groups that the process of the peer had as it connected, which the socket tells on
-        // Linux, rather than those that NSS has for its user now, which zbus looks up otherwise.
+        // Linux from 4.13 on. Where it doesn't, the credentials leave them out, as the D-Bus
+        // specification wants them complete or absent.
         #[cfg(target_os = "linux")]
-        match peer_groups(fd, gid)? {
-            Some(groups) => {
-                for group in groups {
-                    creds = creds.add_unix_group_id(group);
-                }
-                nss = None;
+        if let Some(groups) = peer_groups(fd, ucred.gid)? {
+            for group in groups {
+                creds = creds.add_unix_group_id(group);
             }
-            None => nss = Some((uid, gid)),
-        }
-        #[cfg(target_os = "android")]
-        {
-            nss = Some((uid, gid));
         }
     }
 
@@ -171,134 +151,7 @@ pub(crate) fn socket_credentials(
         // FIXME: Handle pid fetching too
     }
 
-    Ok((
-        creds,
-        GroupLookup {
-            #[cfg(any(target_os = "android", target_os = "linux"))]
-            nss,
-        },
-    ))
-}
-
-/// The identity a peer's supplementary groups are looked up from, if they are to be looked up.
-///
-/// Linux and Android report a peer's user and group through `SO_PEERCRED`, macOS and the BSDs
-/// through `getpeereid`. On Linux, the socket also tells the groups, through `SO_PEERGROUPS`,
-/// from Linux 4.13 on. Elsewhere, on older kernels and on Android, zbus goes on to look that
-/// identity up in NSS for the supplementary groups the D-Bus specification asks for, which is why
-/// there is nothing to carry here on the other platforms.
-#[derive(Debug)]
-pub(crate) struct GroupLookup {
-    /// The user and the primary group of the peer, to look its groups up for, unless the socket
-    /// told them.
-    #[cfg(any(target_os = "android", target_os = "linux"))]
-    pub(crate) nss: Option<(libc::uid_t, libc::gid_t)>,
-}
-
-impl GroupLookup {
-    /// `credentials`, with the peer's groups looked up and added to them.
-    ///
-    /// The groups come out of NSS, which may go to a file, a daemon or the network, so the lookup
-    /// blocks. Where the socket told the groups, there is nothing to look up, and this doesn't
-    /// block.
-    #[cfg(any(target_os = "android", target_os = "linux"))]
-    pub(crate) fn complete_blocking(
-        self,
-        mut credentials: ConnectionCredentials,
-    ) -> ConnectionCredentials {
-        let Some((uid, gid)) = self.nss else {
-            return credentials;
-        };
-        for group in Self::groups(uid, gid) {
-            credentials = credentials.add_unix_group_id(group);
-        }
-
-        credentials
-    }
-
-    /// `credentials`, with nothing added to them.
-    ///
-    /// zbus looks supplementary groups up on Linux and Android only.
-    #[cfg(not(any(target_os = "android", target_os = "linux")))]
-    pub(crate) fn complete_blocking(
-        self,
-        credentials: ConnectionCredentials,
-    ) -> ConnectionCredentials {
-        credentials
-    }
-
-    /// The primary and supplementary groups of the user `uid`, whose primary group is `gid`,
-    /// numerically sorted as the D-Bus specification requires them.
-    ///
-    /// The lookup goes through NSS, which blocks.
-    #[cfg(any(target_os = "android", target_os = "linux"))]
-    pub(crate) fn groups(uid: libc::uid_t, gid: libc::gid_t) -> Vec<u32> {
-        // The dbus spec requires groups to be either absent or complete (primary +
-        // secondary groups).
-
-        // FIXME: rustix does not and [will not] provide `getpwuid_r` and `getgrouplist` so
-        // we're left with no choice but to use libc directly. We could consider using
-        // `sysinfo` crate though.
-        //
-        // [will not]: https://docs.rs/rustix/latest/rustix/not_implemented/higher_level/index.html
-        // SAFETY: `passwd` holds integers and pointers, which zeroes make valid.
-        let mut passwd: libc::passwd = unsafe { std::mem::zeroed() };
-        let mut buf = vec![0u8; 16384];
-        let mut result: *mut libc::passwd = std::ptr::null_mut();
-
-        // SAFETY: `passwd` and `result` are valid for the writes of the call, and `buf` has room
-        // for the `buf.len()` bytes of the strings of the entry that it writes there.
-        unsafe {
-            libc::getpwuid_r(
-                uid,
-                &mut passwd,
-                buf.as_mut_ptr() as *mut libc::c_char,
-                buf.len(),
-                &mut result,
-            );
-        }
-
-        if result.is_null() {
-            return vec![];
-        }
-
-        // SAFETY: A `result` that isn't null points to `passwd`, whose name is a string in `buf`
-        // that a 0 ends, and `buf` outlives `username`.
-        let username = unsafe { std::ffi::CStr::from_ptr((*result).pw_name) };
-        let mut groups = vec![0u32; INITIAL_GROUPS];
-        loop {
-            let mut ngroups = libc::c_int::try_from(groups.len()).unwrap_or(libc::c_int::MAX);
-            // SAFETY: `username` ends with a 0, and `groups` has room for the `ngroups` groups that
-            // `getgrouplist` is given.
-            let found = unsafe {
-                libc::getgrouplist(
-                    username.as_ptr(),
-                    gid,
-                    groups.as_mut_ptr() as *mut libc::gid_t,
-                    &mut ngroups,
-                )
-            };
-            let ngroups = usize::try_from(ngroups).unwrap_or(0);
-            if found >= 0 {
-                groups.truncate(ngroups);
-
-                break;
-            }
-            // The user has more groups than there is room for, and `ngroups` is how many it has.
-            // Anything else is a failure, which leaves the groups out, as they must be complete.
-            if ngroups <= groups.len() {
-                #[cfg(feature = "tracing")]
-                tracing::debug!("Group lookup failed for user {:?}", username);
-
-                return vec![];
-            }
-            groups.resize(ngroups, 0);
-        }
-        groups.sort();
-        groups.dedup();
-
-        groups
-    }
+    Ok(creds)
 }
 
 /// The credentials that the peer of the socket `fd` had as it connected, from `SO_PEERCRED`.
@@ -382,55 +235,26 @@ fn peer_groups(fd: BorrowedFd<'_>, gid: libc::gid_t) -> io::Result<Option<Vec<u3
 
 /// How many groups a lookup of the groups of a peer makes room for at first, which is enough for
 /// most users: it makes room for more if the user has more.
-#[cfg(any(target_os = "android", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 const INITIAL_GROUPS: usize = 64;
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use std::os::{fd::AsFd, unix::net::UnixStream};
+    use std::os::unix::net::UnixStream;
 
     use rustix::process::{getegid, geteuid, getgroups};
 
-    use super::GroupLookup;
     use crate::fdo::ConnectionCredentials;
 
-    /// The credentials of a peer come from its socket: its user, its process, and the groups that
-    /// its process has, along with its primary group, with nothing to look up in NSS.
+    /// The credentials of a peer come from its socket whole: its user, its process, and the groups
+    /// that its process has, along with its primary group.
     #[test]
     fn credentials_of_a_peer() {
-        let (socket, _peer) = UnixStream::pair().unwrap();
-
-        let (credentials, lookup) = super::socket_credentials(socket.as_fd()).unwrap();
-
-        assert_ours(&credentials);
-        assert!(lookup.nss.is_none());
-    }
-
-    /// `ConnectionCredentials::from_socket` gives the credentials of a peer whole: its user, its
-    /// process, and its groups.
-    #[test]
-    fn credentials_of_a_peer_include_its_groups() {
         let (socket, _peer) = UnixStream::pair().unwrap();
 
         let credentials = ConnectionCredentials::from_socket(&socket).unwrap();
 
         assert_ours(&credentials);
-    }
-
-    /// The groups of a peer that the socket doesn't tell are those that NSS has for its user.
-    #[test]
-    fn groups_of_a_peer_are_looked_up() {
-        let (uid, gid) = (geteuid().as_raw(), getegid().as_raw());
-        let lookup = GroupLookup {
-            nss: Some((uid, gid)),
-        };
-
-        let credentials =
-            lookup.complete_blocking(ConnectionCredentials::default().set_unix_user_id(uid));
-
-        assert_eq!(credentials.unix_user_id(), Some(uid));
-        let looked_up = credentials.unix_group_ids().cloned().unwrap_or_default();
-        assert_eq!(looked_up, GroupLookup::groups(uid, gid));
     }
 
     /// A descriptor that is not a socket has no peer to tell the credentials of.

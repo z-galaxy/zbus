@@ -2052,15 +2052,15 @@ impl Drop for WatchingRegistration {
     }
 }
 
-/// A peer's supplementary groups are looked up through the runtime, and only where zbus makes
-/// that lookup.
+/// The credentials of the peer of a unix socket come from the socket alone, so the runtime is
+/// handed no blocking work for them.
 ///
 /// The peer of a socket pair is this process itself, so what the lookup finds is of no interest
 /// here; what is, is whether the runtime was handed any blocking work to find it.
 #[cfg(unix)]
 #[test]
 #[timeout(15000)]
-fn a_group_lookup_reaches_the_runtime_only_where_there_is_one() {
+fn the_credentials_of_a_unix_peer_hand_the_runtime_no_work() {
     let counting = TestRuntime::new();
     let (left, _peer) = UnixStream::pair().unwrap();
     let mut socket = Reader::new(half(
@@ -2071,8 +2071,5 @@ fn a_group_lookup_reaches_the_runtime_only_where_there_is_one() {
 
     futures_lite::future::block_on(ReadHalf::peer_credentials(&mut socket)).unwrap();
 
-    // zbus looks supplementary groups up in NSS on Android only, and one call is what that takes.
-    // On Linux, the socket tells them, as it does from Linux 4.13 on.
-    let expected = usize::from(cfg!(target_os = "android"));
-    assert_eq!(counting.blocking_calls(), expected);
+    assert_eq!(counting.blocking_calls(), 0);
 }
