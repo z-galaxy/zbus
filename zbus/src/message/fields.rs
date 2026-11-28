@@ -143,10 +143,10 @@ impl<'de> Visitor<'de> for FieldsVisitor {
 /// can hold, and so the type of the value.
 ///
 /// The value is deserialized as that type, in a variant whose signature has to be that type
-/// ([`as_variant::Deserialize`]), rather than as a [`Variant`](enum@Variant), as which it could take
-/// far more memory than its bytes, such as 64 bytes for each byte of an `ay` on 64-bit targets. In
-/// the D-Bus format, a variant of another type is so refused from its signature, before its value
-/// is read.
+/// ([`as_variant::Deserialize`]), rather than as a [`Variant`](enum@Variant), as which it could
+/// take far more memory than its bytes, such as 64 bytes for each byte of an `ay` on 64-bit
+/// targets. In the D-Bus format, a variant of another type is so refused from its signature, before
+/// its value is read.
 enum Field<'f> {
     Path(ObjectPath<'f>),
     Interface(InterfaceName<'f>),
