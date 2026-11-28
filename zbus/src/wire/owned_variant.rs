@@ -17,6 +17,9 @@ use crate::Fd;
 // https://github.com/z-galaxy/zbus/issues/138
 
 /// Owned [`Variant`](enum.Variant.html)
+///
+/// It holds its value as a [`Variant`](enum@Variant) does: see [`Variant`'s documentation on
+/// memory](enum@Variant#memory).
 #[derive(Debug, PartialEq, Serialize, Type)]
 pub struct OwnedVariant(pub(crate) Variant<'static>);
 
