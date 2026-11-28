@@ -277,7 +277,7 @@ mod into_variant;
 mod owned_variant;
 pub use owned_variant::*;
 
-mod container_depths;
+pub(crate) mod container_depths;
 
 pub mod as_variant;
 

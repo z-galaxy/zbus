@@ -371,7 +371,13 @@ fn headers() -> Vec<Vec<u8>> {
         let error = Message::error(&call_header, "org.zbus.Error")
             .build(&"kaboom")
             .unwrap();
-        for msg in [&call, &signal, &method_return, &error] {
+        // A body of a single structure, whose signature the parser keeps apart from that of a
+        // body of its fields.
+        let one_structure = Message::method_call("/org/zbus/Test", "Ping")
+            .endian(endian)
+            .build(&((42u32, "Testtest"),))
+            .unwrap();
+        for msg in [&call, &signal, &method_return, &error, &one_structure] {
             headers.push(msg.data().bytes().to_vec());
         }
 

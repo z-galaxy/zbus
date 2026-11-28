@@ -398,6 +398,12 @@ impl Message {
     ///
     /// assert_eq!(reply_value.0, 7);
     /// assert_eq!(reply_value.2.len(), 1);
+    ///
+    /// // A body of a single structure holds the structure, not its fields.
+    /// let message = Message::method_call("/", "ping").build(&((2i32, "foo"),))?;
+    /// let body = message.body();
+    /// let body: zbus::Structure<'_> = body.deserialize()?;
+    /// assert!(matches!(body.fields(), [zbus::Variant::Structure(_)]));
     /// # Ok(()) })().unwrap()
     /// ```
     pub fn body(&self) -> Body {
@@ -1211,5 +1217,210 @@ mod tests {
 
             assert_eq!(error, expected);
         }
+    }
+
+    /// A body is sent as the values that it holds, one after the other, and read back with the
+    /// signature of what it was built from: a structure that is the whole body is its fields, but
+    /// a body of one structure stays one.
+    #[test]
+    fn body_signatures() {
+        use crate::signature;
+
+        let su = signature!("(su)");
+        let one_structure = Signature::structure([su.clone()]);
+        let cases = [
+            (with_body(&()), "", Signature::Unit),
+            (with_body(&"a"), "s", Signature::Str),
+            // A single value in a tuple is the value alone.
+            (with_body(&("a",)), "s", Signature::Str),
+            (with_body(&("a", 7u32)), "su", su.clone()),
+            (with_body(&pair()), "su", su.clone()),
+            (with_body(&(pair(),)), "(su)", one_structure.clone()),
+            (
+                with_body(&((pair(),),)),
+                "((su))",
+                Signature::structure([Signature::structure([su.clone()])]),
+            ),
+            (with_body(&Wrapper { pair: pair() }), "(su)", one_structure),
+        ];
+
+        for (msg, sent, reported) in cases {
+            assert_eq!(sent_signature(&msg), sent);
+            assert_eq!(msg.body().signature(), &reported, "{sent}");
+            assert_eq!(msg.header().signature(), &reported, "{sent}");
+        }
+    }
+
+    /// A body of one structure has the bytes of a body of its fields: only the signature tells
+    /// them apart.
+    #[test]
+    fn one_structure_and_its_fields_have_the_same_bytes() {
+        let one = with_body(&(pair(),));
+        let fields = with_body(&pair());
+
+        assert_eq!(one.body().data().bytes(), fields.body().data().bytes());
+    }
+
+    /// A received body of one structure, `(su)`, is told from one of its fields, `su`, and either
+    /// deserializes into the structure, or into its fields, as a peer's body may have either.
+    #[test]
+    fn received_body_of_one_structure() {
+        let su = crate::signature!("(su)");
+
+        for (signature, reported, fields) in [
+            (&b"(su)"[..], Signature::structure([su.clone()]), 1),
+            (b"su", su, 2),
+        ] {
+            let msg = received(signature, &[1, 0, 0, 0, b'a', 0, 0, 0, 7, 0, 0, 0]);
+            let body = msg.body();
+            let name = String::from_utf8_lossy(signature);
+
+            assert_eq!(body.signature(), &reported, "{name}");
+            let structure: crate::Structure<'_> = body.deserialize().unwrap();
+            assert_eq!(structure.fields().len(), fields, "{name}");
+            assert_eq!(body.deserialize::<Pair>().unwrap(), pair(), "{name}");
+            assert_eq!(body.deserialize::<(Pair,)>().unwrap(), (pair(),), "{name}");
+            let (s, u) = body.deserialize::<(String, u32)>().unwrap();
+            assert_eq!((s.as_str(), u), ("a", 7), "{name}");
+            let crate::DynamicTuple((s, u)) = body
+                .deserialize::<crate::DynamicTuple<(String, u32)>>()
+                .unwrap();
+            assert_eq!((s.as_str(), u), ("a", 7), "{name}");
+        }
+    }
+
+    /// The fields of a structure keep their signatures, of which a structure of one field isn't
+    /// that field's, as their alignments differ, whether in a body or not.
+    #[test]
+    fn nested_structures_keep_their_signatures() {
+        use crate::wire::{DynamicTuple, LE, serialized::Context, to_bytes};
+
+        let msg = with_body(&((7u32,), (9u32,)));
+        let msg = received(sent_signature(&msg).as_bytes(), msg.body().data().bytes());
+        assert!(
+            msg.body()
+                .deserialize::<DynamicTuple<(u32, u32)>>()
+                .is_err()
+        );
+        let DynamicTuple(fields) = msg
+            .body()
+            .deserialize::<DynamicTuple<((u32,), (u32,))>>()
+            .unwrap();
+        assert_eq!(fields, ((7,), (9,)));
+
+        let data = to_bytes(Context::new(LE, 4), &(7u32,)).unwrap();
+        assert!(
+            data.deserialize_for_dynamic_signature::<_, u32>("(u)")
+                .is_err()
+        );
+
+        // A body of a single value still deserializes into a structure of the value alone.
+        let msg = with_body(&7u32);
+        assert_eq!(msg.body().deserialize::<(u32,)>().unwrap(), (7,));
+    }
+
+    /// The structure of a body's arguments isn't a container on the wire: a body of the deepest
+    /// structure that a signature can hold, alone or after another argument, deserializes as
+    /// [`Body::validate`] takes it.
+    #[test]
+    fn deepest_structures_in_a_body() {
+        let deepest = [vec![b'('; 32], vec![b'u'], vec![b')'; 32]].concat();
+
+        for (signature, body) in [
+            (deepest.clone(), &[7, 0, 0, 0][..]),
+            (
+                [&b"s"[..], &deepest].concat(),
+                &[1, 0, 0, 0, b'a', 0, 0, 0, 7, 0, 0, 0],
+            ),
+        ] {
+            let msg = received(&signature, body);
+            let body = msg.body();
+            let name = String::from_utf8_lossy(&signature);
+
+            body.validate().unwrap();
+            body.deserialize::<crate::Structure<'_>>()
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+    }
+
+    /// A body of one structure that deserializes into the structure's type, without the
+    /// arguments around it, is in as many containers as [`Body::validate`] counts: a structure can
+    /// contain at most 63 nested variants.
+    #[test]
+    fn deepest_variants_in_a_body_of_one_structure() {
+        for (variants, valid) in [(63, true), (64, false)] {
+            let mut body = [1, b'v', 0].repeat(variants - 1);
+            body.extend([1, b'u', 0]);
+            body.resize(body.len().next_multiple_of(4), 0);
+            body.extend(7u32.to_le_bytes());
+            let msg = received(b"(v)", &body);
+            let body = msg.body();
+
+            assert_eq!(body.validate().is_ok(), valid, "{variants}");
+            let typed = body.deserialize::<(crate::Variant<'_>,)>();
+            assert_eq!(typed.is_ok(), valid, "{variants}: {typed:?}");
+            let structure = body.deserialize::<crate::Structure<'_>>();
+            assert_eq!(structure.is_ok(), valid, "{variants}: {structure:?}");
+        }
+    }
+
+    /// Two fields, as the body of a message or as a structure in it.
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, crate::Type)]
+    struct Pair {
+        s: String,
+        u: u32,
+    }
+
+    /// A structure whose only field is a structure.
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, crate::Type)]
+    struct Wrapper {
+        pair: Pair,
+    }
+
+    fn pair() -> Pair {
+        Pair {
+            s: "a".into(),
+            u: 7,
+        }
+    }
+
+    /// The signature of the body of `msg` as its header carries it.
+    fn sent_signature(msg: &Message) -> String {
+        let bytes = msg.data().bytes();
+
+        String::from_utf8(msg.quick_fields().signature_bytes(bytes).to_vec()).unwrap()
+    }
+
+    /// A message with `body`.
+    fn with_body<B>(body: &B) -> Message
+    where
+        B: serde::Serialize + crate::wire::DynamicType,
+    {
+        Message::method_call("/", "m").build(body).unwrap()
+    }
+
+    /// A little-endian method call to `/` of member `m`, as received, with `body` under
+    /// `signature`.
+    fn received(signature: &[u8], body: &[u8]) -> Message {
+        let mut fields = vec![1, 1, b'o', 0, 1, 0, 0, 0, b'/', 0, 0, 0, 0, 0, 0, 0];
+        fields.extend([3, 1, b's', 0, 1, 0, 0, 0, b'm', 0, 0, 0, 0, 0, 0, 0]);
+        fields.extend([8, 1, b'g', 0, u8::try_from(signature.len()).unwrap()]);
+        fields.extend(signature);
+        fields.push(0);
+
+        let mut bytes = vec![b'l', 1, 0, 1];
+        bytes.extend(u32::try_from(body.len()).unwrap().to_le_bytes());
+        bytes.extend([1, 0, 0, 0]);
+        bytes.extend(u32::try_from(fields.len()).unwrap().to_le_bytes());
+        bytes.extend(&fields);
+        bytes.resize(bytes.len().next_multiple_of(8), 0);
+        bytes.extend(body);
+
+        Message::from_parts(
+            bytes,
+            #[cfg(unix)]
+            &mut vec![],
+        )
+        .unwrap()
     }
 }

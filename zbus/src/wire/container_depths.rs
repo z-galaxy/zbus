@@ -18,11 +18,30 @@ pub(crate) struct ContainerDepths {
     array: u8,
     /// All the containers around the value, across variants.
     total: u8,
+    /// Whether the value is the list of the arguments of a message body: a structure that isn't a
+    /// container on the wire, but the body itself, or a single value.
+    arguments: bool,
 }
 
 impl ContainerDepths {
+    /// The depths of the arguments of a message body: if the value is a structure, its fields are
+    /// the arguments, in no container, as a body holds each of them, and as
+    /// [`Body::validate`](crate::message::Body::validate) checks them.
+    #[cfg(feature = "core")]
+    pub fn arguments() -> Self {
+        Self {
+            arguments: true,
+            ..Self::default()
+        }
+    }
+
     /// The depths of the fields of a structure at `self`.
     pub fn inc_structure(mut self) -> Result<Self> {
+        if self.arguments {
+            self.arguments = false;
+
+            return Ok(self);
+        }
         self.structure += 1;
         if self.structure > MAX_STRUCT_DEPTH {
             return Err(Error::MaxDepthExceeded(MaxDepthExceeded::Structure));
@@ -89,6 +108,7 @@ impl ContainerDepths {
             structure: 0,
             array: 0,
             total: self.total + 1,
+            arguments: false,
         })
     }
 
@@ -103,6 +123,7 @@ impl ContainerDepths {
 
     /// `self` a level deeper, in an array, unless the signature holds more arrays than it can.
     fn enter_array(mut self) -> Result<Self> {
+        self.arguments = false;
         self.array += 1;
         if self.array > MAX_ARRAY_DEPTH {
             return Err(Error::MaxDepthExceeded(MaxDepthExceeded::Array));

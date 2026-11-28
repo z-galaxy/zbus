@@ -1,6 +1,10 @@
 use crate::{
     Message, Result, Signature, Type,
-    wire::serialized::{self, Data},
+    wire::{
+        DynamicDeserialize,
+        container_depths::ContainerDepths,
+        serialized::{self, Data},
+    },
 };
 
 /// The body of a message.
@@ -18,14 +22,35 @@ impl Body {
     }
 
     /// Deserialize the body using the contained signature.
+    ///
+    /// A body of a single structure, of signature `(su)`, holds the bytes of a body of its fields,
+    /// `su`, so it also deserializes into what they do, such as a tuple of the fields.
     pub fn deserialize<'s, B>(&'s self) -> Result<B>
     where
-        B: crate::wire::DynamicDeserialize<'s>,
+        B: DynamicDeserialize<'s>,
     {
-        let body_sig = self.signature();
+        let signature = self.signature();
+        let (seed, container_depths) = match B::deserializer_for_signature(signature) {
+            Ok(seed) => (seed, ContainerDepths::arguments()),
+            Err(e) => {
+                let Signature::Structure(fields) = signature else {
+                    return Err(e);
+                };
+                let mut fields = fields.iter();
+                let (Some(structure @ Signature::Structure(_)), None) =
+                    (fields.next(), fields.next())
+                else {
+                    return Err(e);
+                };
+                // Without the arguments around it, the structure is a container on the wire.
+                let seed = B::deserializer_for_signature(structure).map_err(|_| e)?;
+
+                (seed, ContainerDepths::default())
+            }
+        };
 
         self.data
-            .deserialize_for_dynamic_signature(body_sig)
+            .deserialize_with_seed_in(seed, container_depths)
             .map(|b| b.0)
     }
 
