@@ -136,6 +136,9 @@ impl<'k, 'v> Dict<'k, 'v> {
 
     /// Try to clone the `Dict`.
     pub fn try_clone(&self) -> Result<Self, Error> {
+        // An array of bytes in a `Variant` holds a cell that `Array::inner` fills, which neither
+        // the order nor the hash of the `Variant` depends on.
+        #[allow(clippy::mutable_key_type)]
         let entries = self
             .map
             .iter()
@@ -286,6 +289,9 @@ macro_rules! to_dict {
             $($typaram: BuildHasher,)*
         {
             fn from(value: $ty<K, V $(, $typaram)*>) -> Self {
+                // An array of bytes in a `Variant` holds a cell that `Array::inner` fills, which
+                // neither the order nor the hash of the `Variant` depends on.
+                #[allow(clippy::mutable_key_type)]
                 let entries = value
                     .into_iter()
                     .map(|(key, value)| (Variant::new(key), Variant::new(value)))

@@ -1,6 +1,6 @@
 use serde::de::{self, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
 
-use crate::wire::{Dict, Signature, Type, Variant};
+use crate::wire::{Array, Dict, Signature, Type, Variant};
 
 /// Deserializes a property value directly from its in-memory representation.
 #[doc(hidden)]
@@ -84,9 +84,11 @@ impl<'de, 'sig> ValueDeserializer<'de, 'sig> {
         let Variant::Array(array) = self.check()? else {
             return Err(self.mismatch("an array of bytes"));
         };
+        if let Some(bytes) = array.bytes() {
+            return Ok(bytes.to_vec());
+        }
         array
-            .inner()
-            .iter()
+            .elements()
             .map(|value| match Self::new(value, expected, true).check()? {
                 Variant::U8(value) => Ok(*value),
                 _ => Err(self.mismatch("an array of bytes")),
@@ -126,9 +128,7 @@ impl<'de, 'sig> de::Deserializer<'de> for ValueDeserializer<'de, 'sig> {
             Variant::Str(value) => visitor.visit_borrowed_str(value.as_str()),
             Variant::Signature(value) => visitor.visit_string(value.to_string()),
             Variant::ObjectPath(value) => visitor.visit_borrowed_str(value.as_str()),
-            Variant::Array(array) => {
-                visitor.visit_seq(ArrayAccess::new(array.inner(), self.expected))
-            }
+            Variant::Array(array) => visitor.visit_seq(ArrayAccess::new(array, self.expected)),
             Variant::Dict(dict) => visitor.visit_map(DictAccess::new(dict, self.expected)),
             Variant::Structure(structure) => {
                 visitor.visit_seq(StructureAccess::new(structure.fields(), self.expected))
@@ -309,9 +309,12 @@ impl<'de, 'sig> de::Deserializer<'de> for ValueDeserializer<'de, 'sig> {
                 _ => return Err(self.mismatch("an option array")),
             };
             let element_signature = self.expected_array_element()?;
-            match array.inner() {
-                [] => visitor.visit_none(),
-                [value] => visitor.visit_some(self.child(value, element_signature, true)),
+            let mut elements = array.elements();
+            match (elements.next(), elements.next()) {
+                (None, _) => visitor.visit_none(),
+                (Some(value), None) => {
+                    visitor.visit_some(self.child(value, element_signature, true))
+                }
                 _ => Err(de::Error::invalid_length(
                     array.len(),
                     &"an option array of 0 or 1 item",
@@ -363,9 +366,7 @@ impl<'de, 'sig> de::Deserializer<'de> for ValueDeserializer<'de, 'sig> {
             return visitor.visit_seq(self.variant_access());
         }
         match self.check()? {
-            Variant::Array(array) => {
-                visitor.visit_seq(ArrayAccess::new(array.inner(), self.expected))
-            }
+            Variant::Array(array) => visitor.visit_seq(ArrayAccess::new(array, self.expected)),
             Variant::Structure(structure) => {
                 visitor.visit_seq(StructureAccess::new(structure.fields(), self.expected))
             }
@@ -459,19 +460,19 @@ impl<'de, 'sig> de::Deserializer<'de> for ValueDeserializer<'de, 'sig> {
 }
 
 struct ArrayAccess<'de> {
-    elements: &'de [Variant<'de>],
+    array: &'de Array<'de>,
     index: usize,
     expected: Signature,
 }
 
 impl<'de> ArrayAccess<'de> {
-    fn new(elements: &'de [Variant<'de>], expected: &Signature) -> Self {
+    fn new(array: &'de Array<'de>, expected: &Signature) -> Self {
         let expected = match expected {
             Signature::Array(element) => element.signature().clone(),
             _ => expected.clone(),
         };
         Self {
-            elements,
+            array,
             index: 0,
             expected,
         }
@@ -485,7 +486,7 @@ impl<'de> SeqAccess<'de> for ArrayAccess<'de> {
     where
         T: DeserializeSeed<'de>,
     {
-        let Some(value) = self.elements.get(self.index) else {
+        let Some(value) = self.array.element(self.index) else {
             return Ok(None);
         };
         self.index += 1;

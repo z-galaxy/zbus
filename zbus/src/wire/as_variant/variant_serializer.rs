@@ -153,11 +153,10 @@ impl ser::Serializer for &mut ValueSerializer {
         }
         // The bytes are the elements of an array, which nests as any other does.
         self.depths.inc_array(&Signature::U8)?;
-        let mut array = Array::new(&Signature::U8);
-        for byte in value {
-            array.append(Variant::U8(*byte))?;
-        }
-        Ok(Variant::Array(array))
+        Ok(Variant::Array(Array::from_bytes(
+            &self.signature,
+            value.to_vec(),
+        )))
     }
 
     fn serialize_none(self) -> crate::Result<Self::Ok> {
@@ -238,8 +237,7 @@ impl ser::Serializer for &mut ValueSerializer {
         Ok(SeqSerializer {
             depths: self.depths.inc_array(&child)?,
             element_signature: child,
-            array_signature: self.signature.clone(),
-            elements: Vec::new(),
+            array: Array::new_full_signature(&self.signature),
         })
     }
 
@@ -316,8 +314,9 @@ impl ser::Serializer for &mut ValueSerializer {
 
 struct SeqSerializer {
     element_signature: Signature,
-    array_signature: Signature,
-    elements: Vec<Variant<'static>>,
+    // Appended to element by element, so that an array of bytes holds its bytes as they are from
+    // the start, rather than a `Variant` of each until the end.
+    array: Array<'static>,
     depths: ContainerDepths,
 }
 
@@ -330,22 +329,16 @@ impl ser::SerializeSeq for SeqSerializer {
         T: ?Sized + Serialize,
     {
         let mut serializer = ValueSerializer::new(self.element_signature.clone(), self.depths);
-        self.elements.push(value.serialize(&mut serializer)?);
-        Ok(())
+        self.array.append(value.serialize(&mut serializer)?)
     }
 
     fn end(self) -> crate::Result<Self::Ok> {
         // The elements count toward the limit of nesting only if there are any, unless
         // `inc_array` has counted them already.
-        if !self.elements.is_empty() {
+        if !self.array.is_empty() {
             self.depths.check()?;
         }
-        let mut array = Array::new(&self.element_signature);
-        for element in self.elements {
-            array.append(element)?;
-        }
-        debug_assert_eq!(array.signature(), &self.array_signature);
-        Ok(Variant::Array(array))
+        Ok(Variant::Array(self.array))
     }
 }
 
