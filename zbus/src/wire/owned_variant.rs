@@ -292,7 +292,7 @@ impl<'de> Deserialize<'de> for OwnedVariant {
         D: Deserializer<'de>,
     {
         Variant::deserialize(deserializer)
-            .and_then(|v| v.try_to_owned().map_err(serde::de::Error::custom))
+            .and_then(|v| v.try_into_owned().map_err(serde::de::Error::custom))
     }
 }
 
