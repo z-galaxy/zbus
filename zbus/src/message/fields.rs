@@ -143,10 +143,10 @@ impl<'de> Visitor<'de> for FieldsVisitor {
 /// can hold, and so the type of the value.
 ///
 /// The value is deserialized as that type, in a variant whose signature has to be that type
-/// ([`as_variant::Deserialize`]), rather than as a [`Variant`](enum@Variant), as which it could take
-/// far more memory than its bytes, such as 64 bytes for each byte of an `ay` on 64-bit targets. In
-/// the D-Bus format, a variant of another type is so refused from its signature, before its value
-/// is read.
+/// ([`as_variant::Deserialize`]), rather than as a [`Variant`](enum@Variant), as which it could
+/// take far more memory than its bytes, such as 64 bytes for each byte of an `ay` on 64-bit
+/// targets. In the D-Bus format, a variant of another type is so refused from its signature, before
+/// its value is read.
 enum Field<'f> {
     Path(ObjectPath<'f>),
     Interface(InterfaceName<'f>),
@@ -192,7 +192,9 @@ impl<'de> Visitor<'de> for FieldVisitor {
             FieldCode::ReplySerial => value(&mut visitor)?.map(Field::ReplySerial),
             FieldCode::Destination => value(&mut visitor)?.map(Field::Destination),
             FieldCode::Sender => value(&mut visitor)?.map(Field::Sender),
-            FieldCode::Signature => value(&mut visitor)?.map(Field::Signature),
+            FieldCode::Signature => {
+                value(&mut visitor)?.map(|BodySignature(signature)| Field::Signature(signature))
+            }
             FieldCode::UnixFDs => value(&mut visitor)?.map(Field::UnixFds),
         };
 
@@ -210,4 +212,41 @@ where
     let value = visitor.next_element::<as_variant::Deserialize<'de, T>>()?;
 
     Ok(value.map(|value| value.0))
+}
+
+/// The signature of a message body, as its signature field holds it: the signature of the body's
+/// values, parsed by [`Signature::from_message_body_bytes`], so that a body of one structure,
+/// `(su)`, keeps a signature apart from that of a body of its fields, `su`.
+struct BodySignature(Signature);
+
+impl Type for BodySignature {
+    const SIGNATURE: &'static Signature = &Signature::Signature;
+}
+
+impl<'de> Deserialize<'de> for BodySignature {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_str(BodySignatureVisitor)
+    }
+}
+
+struct BodySignatureVisitor;
+
+impl Visitor<'_> for BodySignatureVisitor {
+    type Value = BodySignature;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the signature of a D-Bus message body")
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<BodySignature, E>
+    where
+        E: Error,
+    {
+        Signature::from_message_body_bytes(value.as_bytes())
+            .map(BodySignature)
+            .map_err(Error::custom)
+    }
 }

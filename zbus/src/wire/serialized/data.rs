@@ -11,7 +11,8 @@ use serde::{Deserialize, de::DeserializeSeed};
 use crate::{
     Error, Result,
     wire::{
-        DynamicDeserialize, DynamicType, Signature, Type, de::Deserializer, serialized::Context,
+        DynamicDeserialize, DynamicType, Signature, Type, container_depths::ContainerDepths,
+        de::Deserializer, serialized::Context,
     },
 };
 
@@ -276,6 +277,19 @@ impl<'bytes, 'fds> Data<'bytes, 'fds> {
     where
         S: DeserializeSeed<'d> + DynamicType,
     {
+        self.deserialize_with_seed_in(seed, ContainerDepths::default())
+    }
+
+    /// Deserialize `T` from `self`, as [`Self::deserialize_with_seed`] does, in the containers of
+    /// `container_depths`.
+    pub(crate) fn deserialize_with_seed_in<'d, S>(
+        &'d self,
+        seed: S,
+        container_depths: ContainerDepths,
+    ) -> Result<(S::Value, usize)>
+    where
+        S: DeserializeSeed<'d> + DynamicType,
+    {
         let signature = S::signature(&seed);
 
         #[cfg(unix)]
@@ -296,6 +310,8 @@ impl<'bytes, 'fds> Data<'bytes, 'fds> {
             }
         }
         .map(Deserializer::DBus)?;
+        let Deserializer::DBus(dbus) = &mut de;
+        dbus.0.container_depths = container_depths;
 
         seed.deserialize(&mut de).map(|t| match de {
             Deserializer::DBus(de) => (t, de.0.pos),

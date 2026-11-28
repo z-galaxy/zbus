@@ -22,6 +22,12 @@ pub(super) fn parse(mut bytes: &[u8]) -> Result<Signature, Error> {
         .map_err(|()| Error::InvalidSignature)
 }
 
+/// Parse the signature string of a message body.
+pub(super) fn parse_body(mut bytes: &[u8]) -> Result<Signature, Error> {
+    body.parse_next(&mut bytes)
+        .map_err(|()| Error::InvalidSignature)
+}
+
 /// Check a signature string, without allocating.
 pub(super) fn validate(mut bytes: &[u8]) -> Result<(), Error> {
     signature
@@ -44,6 +50,24 @@ where
     }
 
     T::structure(first, input, Depth::default(), eof.void())
+}
+
+/// The signature of a message body, as [`signature`] parses it, but for a single structure, which
+/// is the only field of a structure: the signature of the body's values, written without its
+/// parentheses as the string of more than one value is.
+fn body(input: &mut &[u8]) -> PResult<Signature> {
+    if input.is_empty() {
+        return Ok(Signature::Unit);
+    }
+    let first = single_type(Depth::default()).parse_next(input)?;
+    if input.is_empty() {
+        return Ok(match first {
+            Signature::Structure(_) => Signature::structure(vec![first]),
+            first => first,
+        });
+    }
+
+    <Signature as Output>::structure(first, input, Depth::default(), eof.void())
 }
 
 /// What the parser makes of each type that it parses.

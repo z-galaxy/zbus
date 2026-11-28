@@ -129,7 +129,7 @@ fn body_signature(input: &mut Input<'_>) -> PResult<Field> {
     let len = any(input)?;
     let (pos, signature) = nul_terminated(input, len.into())?;
 
-    Signature::from_bytes(signature)
+    Signature::from_message_body_bytes(signature)
         .map(|signature| Field::signature(signature, pos))
         .map_err(|_| ParseError::Signature)
 }

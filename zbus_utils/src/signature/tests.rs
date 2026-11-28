@@ -164,6 +164,41 @@ fn invalid_strings() {
 }
 
 #[test]
+fn body_strings() {
+    let su = || Signature::structure([Signature::Str, Signature::U32]);
+    let cases = [
+        ("", Signature::Unit),
+        ("b", Signature::Bool),
+        ("ay", Signature::array(Signature::U8)),
+        ("by", Signature::structure([Signature::Bool, Signature::U8])),
+        // A single structure is the only field of the body's structure.
+        ("(su)", Signature::structure([su()])),
+        (
+            "((su))",
+            Signature::structure([Signature::structure([su()])]),
+        ),
+        ("(su)(su)", Signature::structure([su(), su()])),
+        ("(su)b", Signature::structure([su(), Signature::Bool])),
+        ("a(su)", Signature::array(su())),
+    ];
+
+    for (string, expected) in cases {
+        assert_eq!(
+            Signature::from_message_body_bytes(string.as_bytes()),
+            Ok(expected),
+            "{string:?}"
+        );
+    }
+    for string in ["(su", "su)", "()", "z", "a"] {
+        assert_eq!(
+            Signature::from_message_body_bytes(string.as_bytes()),
+            Err(Error::InvalidSignature),
+            "{string:?}"
+        );
+    }
+}
+
+#[test]
 fn recursion_limits() {
     // Deeply nested structs or arrays are rejected rather than overflowing the stack — the
     // parser fails as soon as the limit is passed, without recursing through the whole string.

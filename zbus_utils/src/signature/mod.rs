@@ -190,6 +190,28 @@ impl Signature {
         parser::parse(bytes)
     }
 
+    /// Parse the signature of a D-Bus message body, as its signature header field holds it: a list
+    /// of message arguments.
+    ///
+    /// An empty list becomes [`Signature::Unit`]. A single non-structure argument keeps its
+    /// signature; otherwise, the result is a [`Signature::Structure`] with one field per argument.
+    /// In particular, `(su)` is wrapped in an additional structure, unlike with
+    /// [`Signature::from_bytes`]:
+    ///
+    /// ```
+    /// use zbus_utils::signature::Signature;
+    ///
+    /// let fields = Signature::from_message_body_bytes(b"su").unwrap();
+    /// let one_structure = Signature::from_message_body_bytes(b"(su)").unwrap();
+    ///
+    /// assert_eq!(fields, Signature::structure([Signature::Str, Signature::U32]));
+    /// assert_eq!(one_structure, Signature::structure([fields.clone()]));
+    /// assert_eq!(Signature::from_bytes(b"(su)").unwrap(), fields);
+    /// ```
+    pub fn from_message_body_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        parser::parse_body(bytes)
+    }
+
     /// Create a `Signature::Structure` for a given set of field signatures.
     pub fn structure<F>(fields: F) -> Self
     where
