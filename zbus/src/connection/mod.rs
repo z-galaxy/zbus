@@ -1634,7 +1634,8 @@ impl Connection {
     ///
     /// # Caveats
     ///
-    /// Currently `linux_security_label` field is not populated.
+    /// Currently `linux_security_label` field is not populated. The `unix_group_ids` field is only
+    /// populated on Linux 4.13 and later, whose sockets alone tell the groups of the peer.
     pub async fn peer_creds(&self) -> io::Result<&Arc<ConnectionCredentials>> {
         if let Some(creds) = self.inner.credentials.get() {
             return Ok(creds);

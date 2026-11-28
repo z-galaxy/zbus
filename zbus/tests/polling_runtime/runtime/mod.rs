@@ -20,11 +20,10 @@
 //! connection runs a program: on macOS the session bus is found through `launchd`, which does.
 //!
 //! [`traits::Runtime::spawn_blocking`] keeps its default, which hands each call to zruntime's
-//! pool of threads for blocking work. On Linux and Android a connection looks its peer's
-//! supplementary groups up through it — [`zbus::Connection::peer_creds`] does, and so does the
-//! handshake of a peer-to-peer server, which `teardown` runs — and the default may start a thread
-//! for each such call. A runtime with a pool of its own should override the hook rather than copy
-//! this.
+//! pool of threads for blocking work, and may start a thread for each. A connection calls it for
+//! the work that has no async form, such as the host-name lookup of a `tcp:` address, but not for
+//! the credentials of the peer of a unix socket, which the socket tells at once. A runtime with a
+//! pool of its own should override the hook rather than copy this.
 
 use std::{
     collections::VecDeque,

@@ -253,13 +253,8 @@ impl ConnectionCredentials {
     ///
     /// They are those that [`ConnectionCredentials::from_socket`] gives, and so those that
     /// [`Connection::peer_creds`] gives for a connection over the socket. Where the socket doesn't
-    /// tell the groups of the peer, as on Linux before 4.13 and on Android, they come from the name
-    /// service (NSS).
-    ///
-    /// The name service may go to a file, a daemon or the network, so a lookup in it runs off the
-    /// calling thread: on the blocking pool of Tokio, if the `tokio` feature is enabled and a Tokio
-    /// runtime is current, as for a connection built there, and on the threads that zbus keeps for
-    /// blocking work otherwise, which need no runtime to be running.
+    /// tell the groups of the peer, as on Linux before 4.13 and on Android, the credentials leave
+    /// them out: [`Self::unix_group_ids`] is `None`.
     ///
     /// This method is only available on Unix platforms, when the `comms` feature is enabled.
     ///
@@ -272,7 +267,7 @@ impl ConnectionCredentials {
     /// [`Error::InputOutput`]: crate::Error::InputOutput
     #[cfg(all(unix, feature = "comms"))]
     pub async fn of_peer(socket: impl std::os::fd::AsFd) -> crate::Result<Self> {
-        Ok(crate::runtime::io::peer_credentials(socket.as_fd(), None).await?)
+        Ok(Self::from_socket(socket)?)
     }
 
     /// The numeric Unix user ID, as defined by POSIX.
