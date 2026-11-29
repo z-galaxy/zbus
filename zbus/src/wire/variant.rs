@@ -920,6 +920,22 @@ where
         self.visit_string(String::from(value))
     }
 
+    fn visit_string<E>(self, value: String) -> Result<Variant<'de>, E>
+    where
+        E: Error,
+    {
+        match &self.signature {
+            Signature::Str => Ok(Variant::Str(Str::from(value))),
+            Signature::Signature => Signature::try_from(value.as_str())
+                .map(Variant::Signature)
+                .map_err(Error::custom),
+            Signature::ObjectPath => ObjectPath::try_from(value)
+                .map(Variant::ObjectPath)
+                .map_err(Error::custom),
+            _ => Err(self.unexpected_string(&value)),
+        }
+    }
+
     fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E>
     where
         E: Error,
@@ -1054,6 +1070,31 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+    use crate::wire::as_variant::deserialize_for_property;
+
+    #[test]
+    fn strings_deserialize_where_they_cant_be_borrowed() {
+        // JSON hands a string with an escape out as one it can't borrow.
+        let value: Variant<'_> =
+            serde_json::from_str(r#"{"signature":"s","value":"a\nb"}"#).unwrap();
+        assert_eq!(value, Variant::from("a\nb"));
+        let value: Variant<'_> =
+            serde_json::from_str(r#"{"signature":"o","value":"\/a\/b"}"#).unwrap();
+        assert_eq!(value, Variant::from(ObjectPath::try_from("/a/b").unwrap()));
+        let value: Variant<'_> =
+            serde_json::from_str(r#"{"signature":"g","value":"a\u0079"}"#).unwrap();
+        assert_eq!(value, Variant::from(Signature::try_from("ay").unwrap()));
+        serde_json::from_str::<Variant<'_>>(r#"{"signature":"o","value":"not\/a path"}"#)
+            .unwrap_err();
+
+        // The property deserializer hands a signature out as a string of its own.
+        let signature = Variant::from(Signature::try_from("as").unwrap());
+        let owned = deserialize_for_property::<OwnedVariant>(&signature).unwrap();
+        assert_eq!(*owned, signature);
+        let dict = Variant::from(HashMap::from([("key", signature.try_clone().unwrap())]));
+        let map = deserialize_for_property::<HashMap<String, OwnedVariant>>(&dict).unwrap();
+        assert_eq!(*map["key"], signature);
+    }
 
     #[test]
     fn a_string_of_another_signature_is_refused_with_its_value() {
