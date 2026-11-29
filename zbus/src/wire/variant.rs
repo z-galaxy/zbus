@@ -18,7 +18,7 @@ use serde::{
 };
 
 use crate::wire::{
-    Array, Basic, Dict, DynamicType, ObjectPath, OwnedVariant, Signature, Str, Structure, Type,
+    Array, Dict, DynamicType, ObjectPath, OwnedVariant, Signature, Str, Structure, Type,
     array_display_fmt, dict_display_fmt, structure_display_fmt, utils::*,
 };
 
@@ -852,6 +852,15 @@ where
             .visit_map(visitor)
             .map(|v| Variant::Variant(Box::new(v)))
     }
+
+    /// Report a string where the signature requires another type.
+    #[inline]
+    fn unexpected_string<E>(&self, value: &str) -> E
+    where
+        E: Error,
+    {
+        E::invalid_type(Unexpected::Str(value), &ValueOf(self.signature))
+    }
 }
 
 macro_rules! value_seed_basic_method {
@@ -921,18 +930,7 @@ where
                 .map(Variant::Signature)
                 .map_err(Error::custom),
             Signature::ObjectPath => Ok(Variant::ObjectPath(ObjectPath::from_str_unchecked(v))),
-            _ => {
-                let expected = format!(
-                    "`{}`, `{}` or `{}`",
-                    <&str>::SIGNATURE_STR,
-                    Signature::SIGNATURE_STR,
-                    ObjectPath::SIGNATURE_STR,
-                );
-                Err(Error::invalid_type(
-                    Unexpected::Str(&self.signature.to_string()),
-                    &expected.as_str(),
-                ))
-            }
+            _ => Err(self.unexpected_string(v)),
         }
     }
 
@@ -1000,6 +998,17 @@ where
     }
 }
 
+/// A visitor that takes no value, for the errors of the values that aren't of `self.0`.
+struct ValueOf<'s>(&'s Signature);
+
+impl<'de> Visitor<'de> for ValueOf<'_> {
+    type Value = Variant<'de>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "a value of signature `{}`", self.0)
+    }
+}
+
 impl<'de, T> DeserializeSeed<'de> for ValueSeed<'_, T>
 where
     T: Deserialize<'de>,
@@ -1045,6 +1054,19 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn a_string_of_another_signature_is_refused_with_its_value() {
+        let error =
+            serde_json::from_str::<Variant<'_>>(r#"{"signature":"ai","value":"x"}"#).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .starts_with(r#"invalid type: string "x", expected a value of signature `ai`"#),
+            "{error}"
+        );
+    }
 
     #[test]
     fn value_display() {
