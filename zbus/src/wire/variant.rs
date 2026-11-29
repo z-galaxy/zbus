@@ -18,7 +18,7 @@ use serde::{
 };
 
 use crate::wire::{
-    Array, Basic, Dict, DynamicType, ObjectPath, OwnedVariant, Signature, Str, Structure, Type,
+    Array, Dict, DynamicType, ObjectPath, OwnedVariant, Signature, Str, Structure, Type,
     array_display_fmt, dict_display_fmt, structure_display_fmt, utils::*,
 };
 
@@ -743,7 +743,6 @@ impl SignatureSeed<'_> {
             signature: element_signature,
             phantom: PhantomData,
         })? {
-            elem.value_signature();
             array.append(elem).map_err(Error::custom)?;
         }
 
@@ -852,18 +851,15 @@ where
             .visit_map(visitor)
             .map(|v| Variant::Variant(Box::new(v)))
     }
-}
 
-macro_rules! value_seed_basic_method {
-    ($name:ident, $type:ty) => {
-        #[inline]
-        fn $name<E>(self, value: $type) -> Result<Variant<'static>, E>
-        where
-            E: serde::de::Error,
-        {
-            Ok(value.into())
-        }
-    };
+    /// Report a string where the signature requires another type.
+    #[inline]
+    fn unexpected_string<E>(&self, value: &str) -> E
+    where
+        E: Error,
+    {
+        E::invalid_type(Unexpected::Str(value), &ValueOf(self.signature))
+    }
 }
 
 impl<'de, T> Visitor<'de> for ValueSeed<'_, T>
@@ -876,31 +872,21 @@ where
         formatter.write_str("a Variant value")
     }
 
-    value_seed_basic_method!(visit_bool, bool);
-    value_seed_basic_method!(visit_i16, i16);
-    value_seed_basic_method!(visit_i64, i64);
-    value_seed_basic_method!(visit_u8, u8);
-    value_seed_basic_method!(visit_u16, u16);
-    value_seed_basic_method!(visit_u32, u32);
-    value_seed_basic_method!(visit_u64, u64);
-    value_seed_basic_method!(visit_f64, f64);
-
+    #[cfg(unix)]
     fn visit_i32<E>(self, value: i32) -> Result<Variant<'de>, E>
     where
         E: serde::de::Error,
     {
-        let v = match &self.signature {
-            #[cfg(unix)]
-            Signature::Fd => {
-                debug_assert!(value >= 0);
-                // SAFETY: The `'de` lifetimes will ensure the borrow won't outlive the raw FD.
-                let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(value) };
-                Fd::Borrowed(fd).into()
-            }
-            _ => value.into(),
-        };
+        // Numbers are deserialized as the types of their signatures, so only an FD comes here.
+        if self.signature != &Signature::Fd {
+            return Err(Error::invalid_type(Unexpected::Signed(value.into()), &self));
+        }
 
-        Ok(v)
+        debug_assert!(value >= 0);
+        // SAFETY: The `'de` lifetimes will ensure the borrow won't outlive the raw FD.
+        let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(value) };
+
+        Ok(Fd::Borrowed(fd).into())
     }
 
     #[inline]
@@ -909,6 +895,22 @@ where
         E: serde::de::Error,
     {
         self.visit_string(String::from(value))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Variant<'de>, E>
+    where
+        E: Error,
+    {
+        match &self.signature {
+            Signature::Str => Ok(Variant::Str(Str::from(value))),
+            Signature::Signature => Signature::try_from(value.as_str())
+                .map(Variant::Signature)
+                .map_err(Error::custom),
+            Signature::ObjectPath => ObjectPath::try_from(value)
+                .map(Variant::ObjectPath)
+                .map_err(Error::custom),
+            _ => Err(self.unexpected_string(&value)),
+        }
     }
 
     fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E>
@@ -921,18 +923,7 @@ where
                 .map(Variant::Signature)
                 .map_err(Error::custom),
             Signature::ObjectPath => Ok(Variant::ObjectPath(ObjectPath::from_str_unchecked(v))),
-            _ => {
-                let expected = format!(
-                    "`{}`, `{}` or `{}`",
-                    <&str>::SIGNATURE_STR,
-                    Signature::SIGNATURE_STR,
-                    ObjectPath::SIGNATURE_STR,
-                );
-                Err(Error::invalid_type(
-                    Unexpected::Str(&self.signature.to_string()),
-                    &expected.as_str(),
-                ))
-            }
+            _ => Err(self.unexpected_string(v)),
         }
     }
 
@@ -1000,6 +991,17 @@ where
     }
 }
 
+/// A visitor that takes no value, for the errors of the values that aren't of `self.0`.
+struct ValueOf<'s>(&'s Signature);
+
+impl<'de> Visitor<'de> for ValueOf<'_> {
+    type Value = Variant<'de>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "a value of signature `{}`", self.0)
+    }
+}
+
 impl<'de, T> DeserializeSeed<'de> for ValueSeed<'_, T>
 where
     T: Deserialize<'de>,
@@ -1010,7 +1012,27 @@ where
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_any(self)
+        // Request the signature's type explicitly: JSON object keys are strings, so numeric keys
+        // need the corresponding typed deserializer. Serde's implementations of the numeric types
+        // also convert a number that a format hands out as another type, such as JSON's `u64`s,
+        // checking its range.
+        match self.signature {
+            Signature::U8 => u8::deserialize(deserializer).map(Variant::U8),
+            Signature::Bool => bool::deserialize(deserializer).map(Variant::Bool),
+            Signature::I16 => i16::deserialize(deserializer).map(Variant::I16),
+            Signature::U16 => u16::deserialize(deserializer).map(Variant::U16),
+            Signature::I32 => i32::deserialize(deserializer).map(Variant::I32),
+            Signature::U32 => u32::deserialize(deserializer).map(Variant::U32),
+            Signature::I64 => i64::deserialize(deserializer).map(Variant::I64),
+            Signature::U64 => u64::deserialize(deserializer).map(Variant::U64),
+            Signature::F64 => f64::deserialize(deserializer).map(Variant::F64),
+            #[cfg(unix)]
+            Signature::Fd => deserializer.deserialize_i32(self),
+            Signature::Str | Signature::Signature | Signature::ObjectPath => {
+                deserializer.deserialize_str(self)
+            }
+            _ => deserializer.deserialize_any(self),
+        }
     }
 }
 
@@ -1045,6 +1067,89 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+    use crate::wire::as_variant::deserialize_for_property;
+
+    #[test]
+    fn strings_deserialize_where_they_cant_be_borrowed() {
+        // JSON hands a string with an escape out as one it can't borrow.
+        let value: Variant<'_> =
+            serde_json::from_str(r#"{"signature":"s","value":"a\nb"}"#).unwrap();
+        assert_eq!(value, Variant::from("a\nb"));
+        let value: Variant<'_> =
+            serde_json::from_str(r#"{"signature":"o","value":"\/a\/b"}"#).unwrap();
+        assert_eq!(value, Variant::from(ObjectPath::try_from("/a/b").unwrap()));
+        let value: Variant<'_> =
+            serde_json::from_str(r#"{"signature":"g","value":"a\u0079"}"#).unwrap();
+        assert_eq!(value, Variant::from(Signature::try_from("ay").unwrap()));
+        serde_json::from_str::<Variant<'_>>(r#"{"signature":"o","value":"not\/a path"}"#)
+            .unwrap_err();
+
+        // The property deserializer hands a signature out as a string of its own.
+        let signature = Variant::from(Signature::try_from("as").unwrap());
+        let owned = deserialize_for_property::<OwnedVariant>(&signature).unwrap();
+        assert_eq!(*owned, signature);
+        let dict = Variant::from(HashMap::from([("key", signature.try_clone().unwrap())]));
+        let map = deserialize_for_property::<HashMap<String, OwnedVariant>>(&dict).unwrap();
+        assert_eq!(*map["key"], signature);
+    }
+
+    #[test]
+    fn numbers_deserialize_as_the_types_of_their_signatures() {
+        // JSON hands out each integer as a `u64` or an `i64`, and each key of an object as a
+        // string.
+        let values = [
+            Variant::U8(1),
+            Variant::Bool(true),
+            Variant::I16(-2),
+            Variant::U16(3),
+            Variant::I32(-4),
+            Variant::U32(5),
+            Variant::I64(-6),
+            Variant::U64(7),
+            Variant::F64(1.5),
+            Variant::from(vec![1_i32, -2]),
+            Variant::from(vec![1_u16, 2]),
+            Variant::from(vec![0.5_f64]),
+            Variant::from((1_i32, 2_u32)),
+            Variant::from(HashMap::from([(1_u32, 2_u16)])),
+            Variant::from(HashMap::from([(-1_i64, true)])),
+            Variant::from(HashMap::from([("key", Variant::from(7_u32))])),
+            Variant::new(Variant::from(-8_i16)),
+        ];
+        for value in values {
+            let json = serde_json::to_string(&value).unwrap();
+            let decoded: Variant<'_> = serde_json::from_str(&json).unwrap();
+
+            assert_eq!(decoded, value, "{json}");
+        }
+
+        // An integer for a `d`, as serde takes one for an `f64`.
+        let value: Variant<'_> = serde_json::from_str(r#"{"signature":"d","value":2}"#).unwrap();
+        assert_eq!(value, Variant::F64(2.));
+        for json in [
+            r#"{"signature":"y","value":256}"#,
+            r#"{"signature":"u","value":-1}"#,
+            r#"{"signature":"i","value":1.5}"#,
+            r#"{"signature":"b","value":1}"#,
+            r#"{"signature":"s","value":5}"#,
+            r#"{"signature":"ai","value":[1,"x"]}"#,
+        ] {
+            serde_json::from_str::<Variant<'_>>(json).unwrap_err();
+        }
+    }
+
+    #[test]
+    fn a_string_of_another_signature_is_refused_with_its_value() {
+        let error =
+            serde_json::from_str::<Variant<'_>>(r#"{"signature":"ai","value":"x"}"#).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .starts_with(r#"invalid type: string "x", expected a value of signature `ai`"#),
+            "{error}"
+        );
+    }
 
     #[test]
     fn value_display() {
