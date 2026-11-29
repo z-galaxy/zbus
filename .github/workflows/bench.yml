@@ -189,7 +189,7 @@ jobs:
         env: *rustflags
         run: >-
           cargo codspeed build -m walltime --features zbus/bus-impl,zbus/serde_bytes
-          --bench runtime --bench connection
+          --bench connection
       # cargo-codspeed goes along, as the macro runner would otherwise install it too. A tarball
       # keeps the executable bits, which an artifact drops.
       - name: Pack the benchmarks
@@ -238,6 +238,6 @@ jobs:
           # runner, than within a run, so the longer ones bought little but minutes. No plots are
           # drawn, as nothing reads them.
           run: >-
-            cargo codspeed run -m walltime --bench runtime --bench connection --
+            cargo codspeed run -m walltime --bench connection --
             --warm-up-time 1 --measurement-time 2 --noplot
           token: ${{ secrets.CODSPEED_TOKEN }} # optional for public repos

@@ -256,11 +256,6 @@ harness = false
 required-features = ["comms"]
 
 [[bench]]
-name = "runtime"
-harness = false
-required-features = ["p2p"]
-
-[[bench]]
 name = "connection"
 harness = false
 required-features = ["default-rt", "bus-impl", "serde_bytes"]
