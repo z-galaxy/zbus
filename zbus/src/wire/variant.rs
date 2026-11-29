@@ -743,7 +743,6 @@ impl SignatureSeed<'_> {
             signature: element_signature,
             phantom: PhantomData,
         })? {
-            elem.value_signature();
             array.append(elem).map_err(Error::custom)?;
         }
 
