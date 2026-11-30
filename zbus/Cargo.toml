@@ -1,6 +1,6 @@
 [package]
 name = "zbus"
-version = "6.5.0"
+version = "6.6.0"
 authors = ["Zeeshan Ali Khan <zeeshanak@gnome.org>"]
 edition = { workspace = true }
 rust-version = { workspace = true }
@@ -129,11 +129,11 @@ bus-impl = ["p2p"]
 handover = ["comms", "dep:zoter"]
 
 [dependencies]
-zbus_macros = { path = "../zbus_macros", version = "6.5.0", default-features = false }
+zbus_macros = { path = "../zbus_macros", version = "6.6.0", default-features = false }
 zcheapstr.workspace = true
 endi.workspace = true
 # Without the code generation of the derives: only zbus_macros needs it, and it is what needs syn.
-zbus_utils = { path = "../zbus_utils", version = "6.1.0", default-features = false }
+zbus_utils = { path = "../zbus_utils", version = "6.2.0", default-features = false }
 
 serde.workspace = true
 serde_repr = { workspace = true, optional = true }

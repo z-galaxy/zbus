@@ -5,6 +5,68 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 6.6.0 - 2026-11-30
+
+### ✨ Added
+- Add the core feature, the D-Bus API that needs no connection, for programs that do their own I/O.
+- Add the core-p2p feature, with Guid::generate.
+- Add ConnectionCredentials::from_socket, the credentials of a unix socket's peer, which needs no
+  runtime, with comms or core-p2p.
+- Expose connection::handshake, the commands of the auth protocol.
+- Add PrimaryHeader::parse_with_len, to tell a message's length.
+- Add Message::from_parts, a message of its bytes, which takes the FDs that its header counts from
+  those that wait.
+- Make Body::validate available without bus-impl.
+- Add fdo::machine_id, the ID of the machine, with core.
+- Make connection::Builder::build_message_stream and ConnectionCredentials::of_peer available
+  without bus-impl.
+
+### 📦 Dependencies
+- Build syn only for zbus_macros, on the host, rather than for the target of zbus as well.
+
+### 🗑️ Deprecated
+- Deprecate the bus-impl feature, whose API buses implement themselves.
+- Deprecate connection::Builder::unique_name.
+- Deprecate connection::Builder::validate_bodies in favour of Body::validate.
+- Deprecate Connection::set_unique_name.
+- Deprecate Message::with_sender.
+- Deprecate Message::from_bytes in favour of from_parts, which is safe.
+
+### 📝 Documentation
+- List the process-token lookup of a Windows peer as blocking work.
+- Document the memory that a Variant takes for each value it holds.
+- Document the limits that the wire format enforces.
+
+### 🐛 Fixed
+- Deserialize each number of a Variant as the type of its signature, from formats such as JSON too.
+- Name the string, not the signature, when a Variant refuses one.
+- Tell a body of one structure, `(su)`, from a body of its fields, `su`, in a received message.
+- Refuse a received message whose header fields are longer than 64 MiB, the most that the
+  specification allows an array.
+- Check the lengths of a received message against their limits before adding them up, which
+  overflowed on 32-bit targets.
+- Refuse to serialize or deserialize an array longer than 64 MiB, the most that the specification
+  allows, and to build a message with one, its header fields included.
+- Refuse header fields longer than 64 MiB in the deprecated Message::from_bytes and
+  Message::with_sender, and messages longer than 128 MiB in from_bytes.
+
+### ⚡️ Performance
+- Parse the header of each received message once. #2175
+- Move a deserialized Variant into an OwnedVariant, not copy it. #2175
+- Hold an `ay` in a Variant as bytes rather than a Variant of each. #2175
+
+### 🔥 Removed
+- Drop the NSS lookup of peers' groups on Linux < 4.13 and Android, where their credentials now
+  leave the groups out.
+
+### 🔒️ Security
+- Don't overflow the stack on a string that a Variant can't borrow, such as a signature that a peer
+  sets a Variant property to.
+- Check each field's type before reading it in Header::deserialize. #2175
+
+### ✅ Testing
+- Move the peer-credentials benchmark to the `connection` target.
+
 ## 6.5.0 - 2026-11-20
 
 ### 🐛 Fixed
