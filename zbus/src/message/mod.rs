@@ -26,10 +26,10 @@ mod body;
 pub use body::Body;
 
 pub(crate) mod header;
-use header::PROTOCOL_VERSION;
-pub use header::{EndianSig, Flags, Header, NATIVE_ENDIAN_SIG, PrimaryHeader, Type};
 #[cfg(feature = "bus-impl")]
-use header::{MAX_MESSAGE_SIZE, PRIMARY_HEADER_SIZE};
+use header::PRIMARY_HEADER_SIZE;
+pub use header::{EndianSig, Flags, Header, NATIVE_ENDIAN_SIG, PrimaryHeader, Type};
+use header::{MAX_MESSAGE_SIZE, PROTOCOL_VERSION};
 
 pub(crate) mod parser;
 use parser::QuickFields;
@@ -309,6 +309,11 @@ impl Message {
         bytes: serialized::Data<'static, 'static>,
         recv_seq: u64,
     ) -> Result<Self> {
+        // The parser enforces the limits of the specification on the header, and this its limit on
+        // the message.
+        if bytes.len() > MAX_MESSAGE_SIZE {
+            return Err(Error::ExcessData);
+        }
         let (primary_header, header_len, quick_fields) = parser::parse(&bytes)?;
         if Endian::from(primary_header.endian_sig()) != bytes.context().endian() {
             return Err(Error::IncorrectEndian);
@@ -778,7 +783,7 @@ mod tests {
     use std::os::fd::{AsFd, AsRawFd, OwnedFd};
     use test_log::test;
 
-    use super::{Message, Sequence, Type, parser};
+    use super::{MAX_MESSAGE_SIZE, Message, Sequence, Type, parser};
     use crate::{
         Error,
         wire::{Endian, serialized::Data},
@@ -1119,6 +1124,22 @@ mod tests {
                 assert_eq!(error, expected);
             }
         }
+    }
+
+    /// Making a message of its bytes fails if they exceed the 128 MiB that the specification allows
+    /// a message, even where they aren't checked to end where the header says.
+    #[test]
+    fn from_bytes_longer_than_the_specification_allows() {
+        let msg = Message::method_call("/", "Test").build(&()).unwrap();
+        // Zeros past the message, which the allocator hands over without writing them.
+        let mut bytes = vec![0; MAX_MESSAGE_SIZE + 1];
+        bytes[..msg.data().len()].copy_from_slice(msg.data().bytes());
+        let data = Data::new(bytes, msg.data().context());
+
+        // SAFETY: Nothing in it is unsafe.
+        #[allow(deprecated)]
+        let error = unsafe { Message::from_bytes(data) }.unwrap_err();
+        assert_eq!(error, Error::ExcessData);
     }
 
     /// A message made of bytes takes as many of the first file descriptors as its header counts,
