@@ -58,16 +58,32 @@ fn get_platform_machine_id() -> Result<String> {
 
 #[cfg(target_os = "macos")]
 fn get_platform_machine_id() -> Result<String> {
+    use std::ffi::{c_int, c_long};
+
+    /// `struct timespec`, whose fields are both a `long` on macOS.
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: c_long,
+        tv_nsec: c_long,
+    }
+
+    // Declared here rather than taken from the libc crate, which a build with only zbus's `core`
+    // cargo feature would need for nothing else.
+    //
+    // SAFETY: This is the signature of `gethostuuid` on macOS, with `Timespec` laid out as its
+    // `struct timespec`.
     unsafe extern "C" {
-        fn gethostuuid(id: *mut u8, wait: *const libc::timespec) -> libc::c_int;
+        fn gethostuuid(id: *mut u8, wait: *const Timespec) -> c_int;
     }
 
     let mut uuid = [0u8; 16];
-    let timeout = libc::timespec {
+    let timeout = Timespec {
         tv_sec: 1,
         tv_nsec: 0,
     };
 
+    // SAFETY: `uuid` has room for the 16 bytes of a UUID that `gethostuuid` writes, and `timeout`
+    // lives through the call.
     let ret = unsafe { gethostuuid(uuid.as_mut_ptr(), &timeout) };
     if ret != 0 {
         return Err(Error::IOError(format!(
@@ -83,16 +99,32 @@ fn get_platform_machine_id() -> Result<String> {
 /// This returns a UUID that is typically generated at install time and persists across reboots.
 #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
 fn get_platform_machine_id() -> Result<String> {
-    use std::ffi::CStr;
+    use std::ffi::{CStr, c_char, c_int, c_void};
+
+    // Declared here rather than taken from the libc crate, which a build with only zbus's `core`
+    // cargo feature would need for nothing else.
+    //
+    // SAFETY: This is the signature of `sysctlbyname` on FreeBSD and DragonFly.
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const c_char,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *const c_void,
+            newlen: usize,
+        ) -> c_int;
+    }
 
     let mut buf = [0u8; 64];
     let mut len = buf.len();
 
     let mib_name = c"kern.hostuuid";
+    // SAFETY: The name is a C string, `buf` has room for the `len` bytes that the call may write,
+    // and no new value is set.
     let ret = unsafe {
-        libc::sysctlbyname(
+        sysctlbyname(
             mib_name.as_ptr(),
-            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.as_mut_ptr() as *mut c_void,
             &mut len,
             std::ptr::null(),
             0,
