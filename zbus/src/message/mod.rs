@@ -27,6 +27,8 @@ pub use body::Body;
 
 pub(crate) mod header;
 #[cfg(feature = "bus-impl")]
+use crate::wire::MAX_ARRAY_LEN;
+#[cfg(feature = "bus-impl")]
 use header::PRIMARY_HEADER_SIZE;
 pub use header::{EndianSig, Flags, Header, NATIVE_ENDIAN_SIG, PrimaryHeader, Type};
 use header::{MAX_MESSAGE_SIZE, PROTOCOL_VERSION};
@@ -497,7 +499,9 @@ impl Message {
         let body_offset = new_fields_end + padding_for_8_bytes(new_fields_end);
         let body = &bytes[self.inner.body_offset..];
         let len = body_offset + body.len();
-        if len > MAX_MESSAGE_SIZE {
+        // The specification limits a message to 128 MiB, and its header fields, an array, to 64
+        // MiB.
+        if len > MAX_MESSAGE_SIZE || new_fields_end - fields_start > MAX_ARRAY_LEN as usize {
             return Err(Error::ExcessData);
         }
 
@@ -862,6 +866,29 @@ mod tests {
             from_serial.body().signature(),
             from_header.body().signature()
         );
+    }
+
+    /// Adding a sender fails where it would take the header fields past the 64 MiB that the
+    /// specification allows an array.
+    #[cfg(feature = "bus-impl")]
+    #[test]
+    fn with_sender_past_the_limit_of_the_header_fields() {
+        use crate::{names::UniqueName, wire::MAX_ARRAY_LEN};
+
+        let max = MAX_ARRAY_LEN as usize;
+        // A path that leaves the header fields, with the member after it, 3 bytes short of 64 MiB.
+        let path = format!("/{}", "a".repeat(max - 26));
+        let msg = Message::method_call(path.as_str(), "Test")
+            .build(&())
+            .unwrap();
+        let bytes = msg.data().bytes();
+        let fields_len = msg.data().context().endian().read_u32(&bytes[12..16]) as usize;
+        assert_eq!(fields_len, max - 3);
+
+        let sender = UniqueName::try_from(":1.7").unwrap();
+        #[allow(deprecated)]
+        let error = msg.with_sender(&sender).unwrap_err();
+        assert_eq!(error, Error::ExcessData);
     }
 
     #[cfg(feature = "bus-impl")]
