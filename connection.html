@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "rust";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-0520894d.js";
+            window.path_to_searchindex_js = "searchindex-b09a84d9.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-0eac0ed4.js"></script>
@@ -185,6 +185,7 @@
 <li><a href="#connection-to-the-bus">Connection to the bus</a></li>
 <li><a href="#using-a-custom-bus-address">Using a custom bus address</a></li>
 <li><a href="#peer-to-peer-connection">Peer to peer connection</a></li>
+<li><a href="#doing-the-io-yourself">Doing the I/O yourself</a></li>
 <li><a href="#runtimes">Runtimes</a>
 <ul>
 <li><a href="#built-in-backends">Built-in backends</a></li>
@@ -246,6 +247,51 @@ up on. A stream of another kind is handed over as the socket it wraps: <code>int
 <a href="https://docs.rs/tokio/latest/tokio/net/struct.UnixStream.html"><code>tokio::net::UnixStream</code></a>.</p>
 <p><strong>Note:</strong> the <code>p2p</code> and <code>server</code> methods of <code>connection::Builder</code> are only available when <code>p2p</code>
 cargo feature of <code>zbus</code> is enabled.</p>
+<h2 id="doing-the-io-yourself"><a class="header" href="#doing-the-io-yourself">Doing the I/O yourself</a></h2>
+<p>A program with its own event loop, such as a bus, can read and write D-Bus messages on its sockets
+itself, without a zbus connection, and so without a zbus runtime either. The <code>core</code> cargo feature
+of <code>zbus</code> has only the part of the API that this needs:</p>
+<ul>
+<li><a href="https://docs.rs/zbus/latest/zbus/message/struct.PrimaryHeader.html#method.parse_with_len"><code>PrimaryHeader::parse_with_len</code></a> gives the length of a message from its first 16 bytes, so that
+the program can read up to its end.</li>
+<li><a href="https://docs.rs/zbus/latest/zbus/message/struct.Message.html#method.from_parts"><code>Message::from_parts</code></a> makes a message of its bytes once they are all in, and takes as many of
+the file descriptors that came in as its header counts, the first of them.</li>
+<li>A message goes out as the bytes and the file descriptors of <a href="https://docs.rs/zbus/latest/zbus/message/struct.Message.html#method.data"><code>Message::data</code></a>.</li>
+<li><a href="https://docs.rs/zbus/latest/zbus/connection/handshake/enum.Command.html"><code>connection::handshake::Command</code></a> parses and writes the commands of the authentication handshake,
+which comes before the messages.</li>
+<li>With the <code>core-p2p</code> cargo feature, <a href="https://docs.rs/zbus/latest/zbus/fdo/struct.ConnectionCredentials.html#method.from_socket"><code>ConnectionCredentials::from_socket</code></a> tells who the peer of
+a unix socket is, and <a href="https://docs.rs/zbus/latest/zbus/struct.Guid.html#method.generate"><code>Guid::generate</code></a> gives a server its own GUID.</li>
+</ul>
+<pre><code class="language-rust noplayground"><span class="boring">#[cfg(unix)]
+</span><span class="boring">fn main() -&gt; zbus::Result&lt;()&gt; {
+</span>use zbus::message::{Message, PrimaryHeader};
+
+// The bytes and the file descriptors that came in on a socket, not made into messages yet: here, a
+// call.
+let mut bytes = Message::method_call("/org/zbus/Example", "Ping").build(&amp;())?.data().to_vec();
+let mut fds = vec![];
+
+// The first 16 bytes of a message tell its length.
+if bytes.len() &gt;= 16 {
+    let (_, len) = PrimaryHeader::parse_with_len(&amp;bytes)?;
+    if bytes.len() &gt;= len {
+        // The call takes its bytes, and as many of the file descriptors as its header counts. If
+        // fewer came in, the call is an error.
+        let rest = bytes.split_off(len);
+        let call = Message::from_parts(std::mem::replace(&amp;mut bytes, rest), &amp;mut fds)?;
+        let reply = Message::method_return(&amp;call.header()).build(&amp;())?;
+        // What goes out on the socket: the bytes of `reply.data()`, and its `fds()` along with
+        // them.
+<span class="boring">      let _ = reply;
+</span>    }
+}
+<span class="boring">Ok(())
+</span><span class="boring">}
+</span><span class="boring">
+</span><span class="boring">#[cfg(not(unix))]
+</span><span class="boring">fn main() {}</span></code></pre>
+<p>The <a href="https://github.com/z-galaxy/zbus/tree/main/test_fixtures/own_io"><code>own_io</code></a> fixture of the zbus repository is a complete server built this way. In its test, a
+zbus connection talks to it as to a bus.</p>
 <h2 id="runtimes"><a class="header" href="#runtimes">Runtimes</a></h2>
 <p>A connection takes its readiness notifications, timers, spawned tasks and blocking work from one
 runtime, chosen once when it is built. A program with no async runtime of its own drives it with

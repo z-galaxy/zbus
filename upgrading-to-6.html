@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "rust";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-0520894d.js";
+            window.path_to_searchindex_js = "searchindex-b09a84d9.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-0eac0ed4.js"></script>
@@ -241,8 +241,14 @@ rename <code>zbus_names::</code> to <code>zbus::names::</code>.</li>
 <p>A lot of the API is now behind new Cargo features. Those marked as default are on with a plain
 <code>zbus = "6"</code>; the others have to be enabled explicitly:</p>
 <ul>
-<li><code>comms</code>: the D-Bus API, i.e. connections, messages and <code>fdo</code>. Every other D-Bus feature, such as
-<code>tokio</code>, <code>proxy</code> or <code>p2p</code>, enables it. Without it, zbus is the wire format and the name types.</li>
+<li><code>comms</code>: the D-Bus API, i.e. connections, messages and <code>fdo</code>. Every other D-Bus feature but
+<code>core</code> and <code>core-p2p</code>, such as <code>tokio</code>, <code>proxy</code> or <code>p2p</code>, enables it. Without it (or <code>core</code>),
+zbus is the wire format and the name types.</li>
+<li><code>core</code> (since 6.6): the part of the D-Bus API that needs no connection, i.e. messages, match
+rules, addresses, GUIDs, the commands of the authentication handshake
+(<code>zbus::connection::handshake</code>), the <code>fdo</code> errors and types, and <code>fdo::machine_id</code>, for a program
+that does its own I/O. <code>comms</code> enables it. <code>core-p2p</code> adds <code>Guid::generate</code> and, on Unix,
+<code>fdo::ConnectionCredentials::from_socket</code> to it, and <code>p2p</code> enables <code>core-p2p</code>.</li>
 <li><code>proxy</code> (default): the client-side API, i.e. <code>Proxy</code>, <code>#[proxy]</code> and the <code>fdo::*Proxy</code> types.</li>
 <li><code>service</code> (default): the service-side API, i.e. <code>ObjectServer</code> and <code>#[interface]</code>.</li>
 <li><code>object-manager</code> (default): the service-side <code>fdo::ObjectManager</code>.</li>
@@ -251,6 +257,11 @@ rename <code>zbus_names::</code> to <code>zbus::names::</code>.</li>
 <li><code>tokio-multithread</code>: runs <code>zbus::block_on</code> on a multi-threaded Tokio runtime.</li>
 <li><code>unixexec</code> and <code>ibus</code>: the <code>unixexec:</code> and <code>ibus:</code> transports. Without them, an address of that
 transport is rejected, including in <code>DBUS_SESSION_BUS_ADDRESS</code>.</li>
+<li><code>bus-impl</code> (deprecated since 6.6): the API for bus implementations, which implement it
+themselves: <code>connection::Builder::unique_name</code> and <code>validate_bodies</code>,
+<code>Connection::set_unique_name</code> and <code>Message::with_sender</code>. zbus 7 removes it along with the
+feature. Since 6.6, <code>message::Body::validate</code>, <code>connection::Builder::build_message_stream</code> and
+<code>fdo::ConnectionCredentials::of_peer</code> no longer need it.</li>
 </ul>
 <p>These features are gone and have to be removed from your dependency entry:</p>
 <ul>
@@ -303,7 +314,7 @@ keeps working. Besides that:</p>
 <li><code>Error::MissingFramingOffset</code> and <code>Error::IncompatibleFormat</code> are gone with GVariant.</li>
 <li><code>Error::Connection</code> holds a <code>Box&lt;Address&gt;</code>.</li>
 <li><code>Error::MethodError</code>, <code>Error::FDO</code>, <code>Error::Connection</code> and the new <code>Error::DBus</code> only exist
-with <code>comms</code>.</li>
+with <code>comms</code>, or, since 6.6, with <code>core</code>, which <code>comms</code> enables.</li>
 <li>The <code>Invalid*Name</code> variants that <code>zbus_names</code> 4.1 deprecated are gone; <code>Error::InvalidName</code> is
 what you get.</li>
 <li><code>zbus::Error</code> no longer implements <code>From&lt;hex::FromHexError&gt;</code>.</li>
