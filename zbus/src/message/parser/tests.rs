@@ -10,7 +10,7 @@ use crate::{
     message::{Fields, Header, Message, PrimaryHeader, Type, header::MIN_MESSAGE_SIZE},
     names::{BusName, UniqueName, WellKnownName},
     wire::{
-        BE, Endian, LE,
+        BE, Endian, LE, MAX_ARRAY_LEN,
         serialized::{Context, Data},
         to_bytes,
     },
@@ -196,6 +196,23 @@ fn fields_past_the_end() {
     // A string that claims to run past the end of the fields.
     let bytes = raw_header(&[3, 1, b's', 0, 5, 0, 0, 0, b'P', b'i', b'n', b'g', 0]);
     assert_eq!(parse(&bytes).unwrap_err(), Error::OutOfBounds);
+}
+
+/// The header fields are an array, so the specification limits them to 64 MiB. Parsing refuses
+/// longer ones by their length, before it reads them.
+#[test]
+fn fields_longer_than_the_specification_allows() {
+    for (len, expected) in [
+        (MAX_ARRAY_LEN + 1, Error::ExcessData),
+        (u32::MAX, Error::ExcessData),
+        // As long as the specification allows, which leaves fields to read that aren't there.
+        (MAX_ARRAY_LEN, Error::OutOfBounds),
+    ] {
+        let mut bytes = raw_header(&[]);
+        bytes[MIN_MESSAGE_SIZE - 4..].copy_from_slice(&len.to_le_bytes());
+
+        assert_eq!(parse(&bytes).unwrap_err(), expected, "{len}");
+    }
 }
 
 /// Check that parsing `bytes` finds what decoding a [`Header`] from them through serde does.

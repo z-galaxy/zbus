@@ -1,6 +1,7 @@
 #[macro_use]
 mod common;
 
+mod array_len;
 mod array_string_value;
 mod array_value;
 mod bitflags_value;

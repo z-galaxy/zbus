@@ -194,8 +194,9 @@ impl<'a> Builder<'a> {
     ///
     /// # Errors
     ///
-    /// Returns the first error recorded by a setter, then any error from serializing the body or
-    /// from the message exceeding the maximum message size.
+    /// Returns the first error recorded by a setter, or an error from serializing the body or the
+    /// header. Returns [`Error::ExcessData`] if the message exceeds 128 MiB, or if any array,
+    /// including the header fields, exceeds 64 MiB.
     pub fn build<B>(mut self, body: &B) -> Result<Message>
     where
         B: serde::ser::Serialize + DynamicType,
@@ -348,6 +349,7 @@ mod tests {
         Error, ObjectPath,
         message::Flags,
         names::{BusName, InterfaceName},
+        wire::MAX_ARRAY_LEN,
     };
     use test_log::test;
 
@@ -400,6 +402,25 @@ mod tests {
             .build(&())
             .unwrap_err();
         assert_eq!(error, Error::InvalidField);
+    }
+
+    /// Building a message fails if any array, including the header fields, exceeds the 64 MiB that
+    /// the specification allows.
+    #[test]
+    fn build_arrays_longer_than_the_specification_allows() {
+        let max = MAX_ARRAY_LEN as usize;
+
+        // In the body.
+        let body = vec![0u64; max / 8 + 1];
+        let error = Message::method_call("/", "Test").build(&body).unwrap_err();
+        assert_eq!(error, Error::ExcessData);
+
+        // In the header, whose fields hold a path that takes as much on its own.
+        let path = format!("/{}", "a".repeat(max));
+        let error = Message::method_call(path.as_str(), "Test")
+            .build(&())
+            .unwrap_err();
+        assert_eq!(error, Error::ExcessData);
     }
 
     #[test]

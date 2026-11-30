@@ -26,10 +26,12 @@ mod body;
 pub use body::Body;
 
 pub(crate) mod header;
-use header::PROTOCOL_VERSION;
-pub use header::{EndianSig, Flags, Header, NATIVE_ENDIAN_SIG, PrimaryHeader, Type};
 #[cfg(feature = "bus-impl")]
-use header::{MAX_MESSAGE_SIZE, PRIMARY_HEADER_SIZE};
+use crate::wire::MAX_ARRAY_LEN;
+#[cfg(feature = "bus-impl")]
+use header::PRIMARY_HEADER_SIZE;
+pub use header::{EndianSig, Flags, Header, NATIVE_ENDIAN_SIG, PrimaryHeader, Type};
+use header::{MAX_MESSAGE_SIZE, PROTOCOL_VERSION};
 
 pub(crate) mod parser;
 use parser::QuickFields;
@@ -309,6 +311,11 @@ impl Message {
         bytes: serialized::Data<'static, 'static>,
         recv_seq: u64,
     ) -> Result<Self> {
+        // The parser enforces the limits of the specification on the header, and this its limit on
+        // the message.
+        if bytes.len() > MAX_MESSAGE_SIZE {
+            return Err(Error::ExcessData);
+        }
         let (primary_header, header_len, quick_fields) = parser::parse(&bytes)?;
         if Endian::from(primary_header.endian_sig()) != bytes.context().endian() {
             return Err(Error::IncorrectEndian);
@@ -492,7 +499,9 @@ impl Message {
         let body_offset = new_fields_end + padding_for_8_bytes(new_fields_end);
         let body = &bytes[self.inner.body_offset..];
         let len = body_offset + body.len();
-        if len > MAX_MESSAGE_SIZE {
+        // The specification limits a message to 128 MiB, and its header fields, an array, to 64
+        // MiB.
+        if len > MAX_MESSAGE_SIZE || new_fields_end - fields_start > MAX_ARRAY_LEN as usize {
             return Err(Error::ExcessData);
         }
 
@@ -778,7 +787,7 @@ mod tests {
     use std::os::fd::{AsFd, AsRawFd, OwnedFd};
     use test_log::test;
 
-    use super::{Message, Sequence, Type, parser};
+    use super::{MAX_MESSAGE_SIZE, Message, Sequence, Type, parser};
     use crate::{
         Error,
         wire::{Endian, serialized::Data},
@@ -857,6 +866,29 @@ mod tests {
             from_serial.body().signature(),
             from_header.body().signature()
         );
+    }
+
+    /// Adding a sender fails where it would take the header fields past the 64 MiB that the
+    /// specification allows an array.
+    #[cfg(feature = "bus-impl")]
+    #[test]
+    fn with_sender_past_the_limit_of_the_header_fields() {
+        use crate::{names::UniqueName, wire::MAX_ARRAY_LEN};
+
+        let max = MAX_ARRAY_LEN as usize;
+        // A path that leaves the header fields, with the member after it, 3 bytes short of 64 MiB.
+        let path = format!("/{}", "a".repeat(max - 26));
+        let msg = Message::method_call(path.as_str(), "Test")
+            .build(&())
+            .unwrap();
+        let bytes = msg.data().bytes();
+        let fields_len = msg.data().context().endian().read_u32(&bytes[12..16]) as usize;
+        assert_eq!(fields_len, max - 3);
+
+        let sender = UniqueName::try_from(":1.7").unwrap();
+        #[allow(deprecated)]
+        let error = msg.with_sender(&sender).unwrap_err();
+        assert_eq!(error, Error::ExcessData);
     }
 
     #[cfg(feature = "bus-impl")]
@@ -1119,6 +1151,22 @@ mod tests {
                 assert_eq!(error, expected);
             }
         }
+    }
+
+    /// Making a message of its bytes fails if they exceed the 128 MiB that the specification allows
+    /// a message, even where they aren't checked to end where the header says.
+    #[test]
+    fn from_bytes_longer_than_the_specification_allows() {
+        let msg = Message::method_call("/", "Test").build(&()).unwrap();
+        // Zeros past the message, which the allocator hands over without writing them.
+        let mut bytes = vec![0; MAX_MESSAGE_SIZE + 1];
+        bytes[..msg.data().len()].copy_from_slice(msg.data().bytes());
+        let data = Data::new(bytes, msg.data().context());
+
+        // SAFETY: Nothing in it is unsafe.
+        #[allow(deprecated)]
+        let error = unsafe { Message::from_bytes(data) }.unwrap_err();
+        assert_eq!(error, Error::ExcessData);
     }
 
     /// A message made of bytes takes as many of the first file descriptors as its header counts,

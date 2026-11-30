@@ -9,10 +9,10 @@ use serde_repr::{Deserialize_repr, Serialize_repr};
 
 use crate::{
     Basic, Error, ObjectPath, OwnedVariant, Signature, Type as VariantType, Variant,
-    message::{Fields, parser::MAX_ARRAY_LEN},
+    message::Fields,
     names::{BusName, ErrorName, InterfaceName, MemberName, UniqueName},
     utils::fmt_bitflags,
-    wire::Endian,
+    wire::{Endian, MAX_ARRAY_LEN},
 };
 
 pub(crate) const PRIMARY_HEADER_SIZE: usize = 12;

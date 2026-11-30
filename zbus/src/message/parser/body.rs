@@ -26,7 +26,7 @@ use super::{
     Input,
     byte_order::{BigEndian, ByteOrder, LittleEndian},
 };
-use crate::{Error, MaxDepthExceeded, Result, message::EndianSig};
+use crate::{Error, MaxDepthExceeded, Result, message::EndianSig, wire::MAX_ARRAY_LEN};
 
 /// Check that `body`, from its first byte to its last, holds values of the types of `signature` in
 /// turn, in the byte order of `endian_sig`, with `fds` file descriptors for those among them to
@@ -611,9 +611,6 @@ impl Invalid {
 
 /// How many containers a value can be in, at most.
 const MAX_DEPTH: u8 = 64;
-
-/// The length of an array, at most, in bytes, as the specification has it.
-pub(crate) const MAX_ARRAY_LEN: u32 = 64 * 1024 * 1024;
 
 // What a step of the parser returns fits in two registers.
 const _: () = assert!(size_of::<Check<&[u8]>>() <= 16);
