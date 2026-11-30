@@ -168,11 +168,13 @@ where
     }
 
     fn serialize_bytes(self, v: &[u8]) -> Result<()> {
-        // The bytes are the elements of an array, which nests as any other does.
+        // The bytes are the elements of an array, so the limits of arrays on nesting and length
+        // apply.
         self.0.container_depths.inc_array(&Signature::U8)?;
+        let len = checked_array_len(v.len())?;
         self.0.add_padding(ARRAY_ALIGNMENT_DBUS)?;
         self.0
-            .write_u32(self.0.ctxt.endian(), v.len() as u32)
+            .write_u32(self.0.ctxt.endian(), len)
             .map_err(|e| Error::InputOutput(e.into()))?;
         self.0
             .write(v)
@@ -397,7 +399,7 @@ where
         if array_len > 0 {
             self.ser.0.container_depths.check()?;
         }
-        let len = usize_to_u32(array_len);
+        let len = checked_array_len(array_len)?;
         let total_array_len = (array_len + self.first_padding + 4) as i64;
         self.ser
             .0
@@ -724,3 +726,13 @@ macro_rules! serialize_struct_named_fields {
 }
 serialize_struct_named_fields!(SerializeStruct);
 serialize_struct_named_fields!(SerializeStructVariant);
+
+/// The length of an array whose elements take `len` bytes, as written before them.
+///
+/// Returns [`Error::ExcessData`] if `len` exceeds 64 MiB, the most that the specification allows.
+fn checked_array_len(len: usize) -> Result<u32> {
+    match u32::try_from(len) {
+        Ok(len) if len <= MAX_ARRAY_LEN => Ok(len),
+        _ => Err(Error::ExcessData),
+    }
+}

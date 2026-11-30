@@ -30,7 +30,7 @@ mod quick_fields;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use body::{MAX_ARRAY_LEN, validate as validate_body};
+pub(crate) use body::validate as validate_body;
 pub(crate) use quick_fields::QuickFields;
 
 use winnow::{LocatingSlice, Parser, binary::length_and_then};

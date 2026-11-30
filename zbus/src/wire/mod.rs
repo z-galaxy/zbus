@@ -26,6 +26,11 @@
 //! `comms` for connections and messages. Enable `proxy` for clients and `service` for the object
 //! server; both features are enabled by default.
 //!
+//! # Limits
+//!
+//! Encoding and decoding return [`Error::ExcessData`] if the elements of an array take more than
+//! 64 MiB, the most that the D-Bus specification allows.
+//!
 //! # Example
 //!
 //! Serialization and deserialization go through the [toplevel functions](#functions):
