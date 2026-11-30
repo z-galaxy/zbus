@@ -35,10 +35,7 @@ pub(crate) use quick_fields::QuickFields;
 
 use winnow::{LocatingSlice, Parser, binary::length_and_then};
 
-use crate::{
-    Error, Result,
-    message::{PrimaryHeader, header::MIN_MESSAGE_SIZE},
-};
+use crate::{Error, Result, message::PrimaryHeader, wire::MAX_ARRAY_LEN};
 use byte_order::{BigEndian, ByteOrder, LittleEndian};
 use error::ParseError;
 use fields::fields;
@@ -90,13 +87,17 @@ fn header<O: ByteOrder>(input: &mut Input<'_>) -> PResult<(PrimaryHeader, usize,
         .parse_next(input)
 }
 
-/// The length of the header fields, which may not have them end past what a `u32` holds, as where
-/// each field lies is kept in `u32`s.
+/// The length of the header fields. They are an array, so the specification limits them to 64 MiB,
+/// as it does any other array. That also keeps their end within a `u32`, in which the positions of
+/// the fields are kept.
 fn fields_len<O: ByteOrder>(input: &mut Input<'_>) -> PResult<u32> {
     O::u32
-        .try_map(|len| match len.checked_add(MIN_MESSAGE_SIZE as u32) {
-            Some(_) => Ok(len),
-            None => Err(ParseError::TooLarge),
+        .try_map(|len| {
+            if len > MAX_ARRAY_LEN {
+                return Err(ParseError::TooLarge);
+            }
+
+            Ok(len)
         })
         .parse_next(input)
 }

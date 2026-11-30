@@ -10,7 +10,7 @@ use crate::{Error, wire};
 pub(super) enum ParseError {
     /// The header ends past the end of the bytes.
     Truncated,
-    /// The header is too large for where its fields lie to be kept.
+    /// The header fields are longer than the 64 MiB that the specification allows an array.
     TooLarge,
     /// The first byte isn't an endian signature.
     Endian,
