@@ -47,10 +47,6 @@ core = [
     # `guid::validate_guid` parses GUIDs with `uuid` outside any `p2p` gate, so the dependency is
     # needed here. `dep:uuid` rather than `uuid` keeps the `Uuid` wire impls opt-in, as today.
     "dep:uuid",
-    # `fdo::machine_id` gets the ID of the machine through it on macOS, FreeBSD and DragonFly.
-    # With `core-p2p`, `fdo::ConnectionCredentials::from_socket` gets the credentials of a peer
-    # through it on Unix.
-    "dep:libc",
     # `fdo::machine_id` gets the ID of the machine through it on Windows.
     "dep:windows-sys",
     # `Address::session` asks for the user's ID through it on Unix.
@@ -62,7 +58,12 @@ core = [
 # `Guid::generate`, and on Unix `fdo::ConnectionCredentials::from_socket`. `p2p` enables it. It is
 # a separate feature because generating GUIDs needs the `v4` feature of `uuid`, which adds
 # `getrandom` to the build.
-core-p2p = ["core", "uuid?/v4"]
+core-p2p = [
+    "core",
+    "uuid?/v4",
+    # `fdo::ConnectionCredentials::from_socket` gets the credentials of a peer through it on Unix.
+    "dep:libc",
+]
 # The D-Bus API: connection, message, proxy, object server, fdo and friends (enables `core`, the
 # part of it that needs no connection).
 comms = [
