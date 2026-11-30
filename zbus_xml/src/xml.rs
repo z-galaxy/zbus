@@ -32,11 +32,13 @@ use crate::{
 
 /// The maximum element nesting depth accepted when parsing.
 ///
-/// Far deeper than any real introspection tree (four levels, plus one per nested `<node>`). The
-/// parser iterates rather than recurses over the two axes where a document can nest arbitrarily
-/// deep — nested `<node>`s and skipped-over foreign elements — so this cap only bounds the memory
-/// spent tracking the open elements, not the call stack.
-const MAX_DEPTH: usize = 1024;
+/// Far deeper than any real introspection tree (four levels, plus one per nested `<node>`, which
+/// nest no deeper than the object paths they stand for). The parser iterates rather than recurses
+/// over the two axes where a document can nest arbitrarily deep — nested `<node>`s and
+/// skipped-over foreign elements — but dropping, comparing, cloning, formatting and writing a tree
+/// recurse once per nested `<node>`, so this cap also bounds the stack that those take: about
+/// 280 KiB at most, measured for `{:#?}` in a debug build on s390x.
+const MAX_DEPTH: usize = 128;
 
 /// Parse a D-Bus introspection document into its [`Node`] tree.
 pub(crate) fn parse<'i>(document: &'i str) -> Result<Node<'i>> {
