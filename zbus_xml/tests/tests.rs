@@ -655,14 +655,14 @@ fn error_position() {
 
 #[test]
 fn deeply_nested_documents() -> Result<(), Box<dyn Error>> {
-    // The parser iterates over the axes where a document can nest arbitrarily deep, so any
-    // depth up to the cap parses even on a small stack. (Recursing instead overflows even
-    // multi-MiB stacks well before the cap in debug builds, whose stack frames are large.)
-    let deep_nodes = format!("{}{}", "<node>".repeat(1024), "</node>".repeat(1024));
+    // The parser iterates over the axes where a document can nest arbitrarily deep, and the cap
+    // keeps what recurses over a tree afterwards shallow, so a document as deep as the cap is
+    // handled even on a small stack.
+    let deep_nodes = format!("{}{}", "<node>".repeat(128), "</node>".repeat(128));
     let deep_foreign = format!(
         "<node><interface name=\"org.test.testinterface\">{}{}</interface></node>",
-        "<x>".repeat(1022),
-        "</x>".repeat(1022),
+        "<x>".repeat(126),
+        "</x>".repeat(126),
     );
 
     std::thread::Builder::new()
@@ -670,33 +670,39 @@ fn deeply_nested_documents() -> Result<(), Box<dyn Error>> {
         .spawn(move || {
             let node = Node::try_from(deep_nodes.as_str()).unwrap();
             let mut depth = 1;
-            let mut node = &node;
-            while let [child] = node.nodes() {
-                node = child;
+            let mut child = &node;
+            while let [grandchild] = child.nodes() {
+                child = grandchild;
                 depth += 1;
             }
-            assert_eq!(depth, 1024);
+            assert_eq!(depth, 128);
 
             // Detaching the tree from the document walks the same axis and must not recurse
             // either, and neither must the reader path, which detaches every tree it parses.
             let owned = Node::try_from(deep_nodes.as_str()).unwrap().into_owned();
             assert_eq!(owned, Node::from_reader(deep_nodes.as_bytes()).unwrap());
 
+            // Comparing, cloning, formatting, writing and dropping the tree recurse once per
+            // nested `<node>`, which the cap keeps within the stack.
+            assert_eq!(node.clone(), owned);
+            let _ = format!("{node:?}{node:#?}");
+            node.to_writer(std::io::sink()).unwrap();
+
             Node::try_from(deep_foreign.as_str()).unwrap();
         })?
         .join()
-        .expect("parsing deeply nested documents must not overflow the stack");
+        .expect("handling deeply nested documents must not overflow the stack");
 
     // One level past the cap is rejected cleanly, on both nesting axes.
-    let too_deep = format!("{}{}", "<node>".repeat(1025), "</node>".repeat(1025));
+    let too_deep = format!("{}{}", "<node>".repeat(129), "</node>".repeat(129));
     assert!(matches!(
         Node::try_from(too_deep.as_str()),
         Err(zbus_xml::Error::Xml(_))
     ));
     let too_deep_foreign = format!(
         "<node><interface name=\"org.test.I\">{}{}</interface></node>",
-        "<x>".repeat(1025),
-        "</x>".repeat(1025),
+        "<x>".repeat(129),
+        "</x>".repeat(129),
     );
     assert!(matches!(
         Node::try_from(too_deep_foreign.as_str()),
