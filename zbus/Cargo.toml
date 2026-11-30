@@ -49,8 +49,6 @@ core = [
     "dep:uuid",
     # `fdo::machine_id` gets the ID of the machine through it on Windows.
     "dep:windows-sys",
-    # `Address::session` asks for the user's ID through it on Unix.
-    "dep:rustix",
     # `connection::handshake::Command` hex-encodes the data of the handshake commands with it.
     "dep:hex",
 ]
@@ -77,6 +75,7 @@ comms = [
     "zruntime/unblock",
     "dep:async-trait",
     "dep:libc",
+    "dep:rustix",
     "dep:windows-sys",
     "dep:uds_windows",
     "dep:socket2",
@@ -229,6 +228,11 @@ polling.workspace = true
 bitflags.workspace = true
 socket2.workspace = true
 libc.workspace = true
+
+# Tests check what zbus gets from the system against what rustix gets, with or without the `comms`
+# feature, which zbus takes rustix with.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix.workspace = true
 
 # WASI is not among the targets: docs.rs builds with every feature on, and the `tokio` one needs
 # `--cfg tokio_unstable` to build for WASI.

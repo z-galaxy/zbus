@@ -16,7 +16,11 @@ resolver = "3"
 
 [workspace.lints.rust]
 # This optional cfg flag is used by tokio code to set task name
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(tokio_unstable)',
+    # A `target_os` that Rust 1.89, the MSRV, doesn't know of yet.
+    'cfg(target_os, values("qnx"))',
+] }
 
 [workspace.package]
 edition = "2024"
