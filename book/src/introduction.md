@@ -59,5 +59,5 @@ which runs a future to completion on the calling thread; the
 [following chapter](concepts.html#interfaces).
 
 <p align="center">
-  <img src="https://www.freedesktop.org/png/freedesktop-logo.png" height="32"/>
+  <img src="https://wiki.freedesktop.org/logo.svg" height="32"/>
 </p>
