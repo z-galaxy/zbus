@@ -3,6 +3,7 @@
 //! This module provides the transport information for D-Bus addresses.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     fmt::{Display, Formatter},
     str::from_utf8_unchecked,
@@ -185,41 +186,107 @@ impl Stream {
     }
 }
 
-fn decode_hex(c: char) -> Result<u8> {
-    match c {
-        '0'..='9' => Ok(c as u8 - b'0'),
-        'a'..='f' => Ok(c as u8 - b'a' + 10),
-        'A'..='F' => Ok(c as u8 - b'A' + 10),
+pub(crate) fn decode_percents(value: &str) -> Result<Vec<u8>> {
+    decode_value_inner::<true>(value).map(Cow::into_owned)
+}
+
+/// The bytes of an address value, with percent-escapes decoded.
+///
+/// Unlike [`decode_percents`], unescaped bytes outside the specification's optionally-escaped set
+/// (such as the `:` of `tcp:host=::1` or a space in a path) are kept as-is for compatibility.
+/// Display still escapes those bytes, and parsing that display gives the same value. A `%` not
+/// followed by two hex digits is an error, as it is for [`decode_percents`].
+#[inline]
+pub(crate) fn decode_value(value: &str) -> Result<Cow<'_, [u8]>> {
+    decode_value_inner::<false>(value)
+}
+
+/// `value` with its percent-escapes decoded, as a native Unix string.
+///
+/// The bytes need not be UTF-8, as for a nonce file path.
+#[cfg(unix)]
+#[inline]
+pub(super) fn os_from_value(value: &str) -> Result<std::ffi::OsString> {
+    use std::os::unix::ffi::OsStringExt;
+
+    match decode_value(value)? {
+        Cow::Borrowed(_) => Ok(std::ffi::OsString::from(value)),
+        Cow::Owned(bytes) => Ok(std::ffi::OsString::from_vec(bytes)),
+    }
+}
+
+#[inline]
+fn decode_value_inner<const STRICT: bool>(value: &str) -> Result<Cow<'_, [u8]>> {
+    match next_escape::<STRICT>(value) {
+        None => Ok(Cow::Borrowed(value.as_bytes())),
+        Some(first) => decode_percent_bytes::<STRICT>(value, first).map(Cow::Owned),
+    }
+}
+
+#[cold]
+fn decode_percent_bytes<const STRICT: bool>(mut rest: &str, mut pos: usize) -> Result<Vec<u8>> {
+    let mut decoded = Vec::with_capacity(rest.len());
+
+    loop {
+        let bytes = rest.as_bytes();
+        if STRICT && bytes[pos] != b'%' {
+            return Err(Error::Address("Invalid character in address".to_owned()));
+        }
+
+        let hi =
+            decode_hex(*bytes.get(pos + 1).ok_or_else(|| {
+                Error::Address("incomplete percent-encoded sequence".to_owned())
+            })?)?;
+        let lo =
+            decode_hex(*bytes.get(pos + 2).ok_or_else(|| {
+                Error::Address("incomplete percent-encoded sequence".to_owned())
+            })?)?;
+
+        decoded.extend_from_slice(&bytes[..pos]);
+        decoded.push((hi << 4) | lo);
+        rest = &rest[pos + 3..];
+
+        match next_escape::<STRICT>(rest) {
+            Some(next_pos) => pos = next_pos,
+            None => {
+                decoded.extend_from_slice(rest.as_bytes());
+                return Ok(decoded);
+            }
+        }
+    }
+}
+
+#[inline]
+fn next_escape<const STRICT: bool>(value: &str) -> Option<usize> {
+    if STRICT {
+        value.as_bytes().iter().position(|&b| {
+            !matches!(
+                b,
+                b'-' | b'0'..=b'9'
+                    | b'A'..=b'Z'
+                    | b'a'..=b'z'
+                    | b'_'
+                    | b'/'
+                    | b'.'
+                    | b'\\'
+                    | b'*'
+            )
+        })
+    } else {
+        value.find('%')
+    }
+}
+
+fn decode_hex(b: u8) -> Result<u8> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
 
         _ => Err(Error::Address(
             "invalid hexadecimal character in percent-encoded sequence".to_owned(),
         )),
     }
-}
-
-pub(crate) fn decode_percents(value: &str) -> Result<Vec<u8>> {
-    let mut iter = value.chars();
-    let mut decoded = Vec::new();
-
-    while let Some(c) = iter.next() {
-        if matches!(c, '-' | '0'..='9' | 'A'..='Z' | 'a'..='z' | '_' | '/' | '.' | '\\' | '*') {
-            decoded.push(c as u8)
-        } else if c == '%' {
-            decoded.push(
-                (decode_hex(iter.next().ok_or_else(|| {
-                    Error::Address("incomplete percent-encoded sequence".to_owned())
-                })?)?
-                    << 4)
-                    | decode_hex(iter.next().ok_or_else(|| {
-                        Error::Address("incomplete percent-encoded sequence".to_owned())
-                    })?)?,
-            );
-        } else {
-            return Err(Error::Address("Invalid character in address".to_owned()));
-        }
-    }
-
-    Ok(decoded)
 }
 
 pub(super) fn encode_percents(f: &mut Formatter<'_>, mut value: &[u8]) -> std::fmt::Result {
