@@ -525,6 +525,11 @@ jobs:
           # release, failing changes that need a minor one, such as a deprecation. The work towards
           # a major release sets `major` here instead.
           release-type: minor
+          # cargo-semver-checks 0.52.0, the first release that checks proc-macro crates, fails to
+          # find the rustdoc of one that it builds for a target
+          # (https://github.com/obi1kenobi/cargo-semver-checks/issues/1866), so stay on the release
+          # before it, which leaves them out, until a release fixes that.
+          version: '0.51.0'
 
   # The one check for the branch protection of `main` to require, so that the platforms above can
   # change without the protection having to. It runs whatever came of their jobs: a job that needs
