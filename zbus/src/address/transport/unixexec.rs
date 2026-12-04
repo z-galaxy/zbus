@@ -39,12 +39,16 @@ impl Unixexec {
             ));
         };
 
-        let arg0 = opts.get("argv0").map(OsString::from);
+        let path = super::decode_percents_os_string(path)?;
+        let arg0 = opts
+            .get("argv0")
+            .map(|arg| super::decode_percents_os_string(arg))
+            .transpose()?;
 
         let mut args: Vec<OsString> = Vec::new();
         let mut arg_index = 1;
         while let Some(arg) = opts.get(format!("argv{arg_index}").as_str()) {
-            args.push(OsString::from(arg));
+            args.push(super::decode_percents_os_string(arg)?);
             arg_index += 1;
         }
 

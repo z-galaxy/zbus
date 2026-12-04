@@ -45,11 +45,11 @@ impl Autolaunch {
     pub(super) fn from_options(opts: HashMap<&str, &str>) -> Result<Self> {
         opts.get("scope")
             .map(|scope| -> Result<_> {
-                let decoded = super::decode_percents(scope)?;
-                match decoded.as_slice() {
+                let decoded = super::decode_percents::<true>(scope)?;
+                match &*decoded {
                     b"install-path" => Ok(AutolaunchScope::InstallPath),
                     b"user" => Ok(AutolaunchScope::User),
-                    _ => String::from_utf8(decoded)
+                    _ => String::from_utf8(decoded.into_owned())
                         .map(AutolaunchScope::Other)
                         .map_err(|_| {
                             Error::Address("autolaunch scope is not valid UTF-8".to_owned())
