@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::HashMap,
     fmt::{Display, Formatter},
     str::FromStr,
@@ -108,8 +109,12 @@ impl Tcp {
 
         let host = opts
             .get("host")
-            .ok_or_else(|| Error::Address("tcp address is missing `host`".into()))?
-            .to_string();
+            .ok_or_else(|| Error::Address("tcp address is missing `host`".into()))?;
+        let host = match super::decode_value(host)? {
+            Cow::Borrowed(_) => (*host).to_owned(),
+            Cow::Owned(bytes) => String::from_utf8(bytes)
+                .map_err(|_| Error::Address("tcp `host` is invalid UTF-8".into()))?,
+        };
         let port = opts
             .get("port")
             .ok_or_else(|| Error::Address("tcp address is missing `port`".into()))?;
@@ -118,7 +123,15 @@ impl Tcp {
             .map_err(|_| Error::Address("invalid tcp `port`".into()))?;
         let family = opts
             .get("family")
-            .map(|f| TcpTransportFamily::from_str(f))
+            .map(|family| match super::decode_value(family)? {
+                Cow::Borrowed(_) => TcpTransportFamily::from_str(family),
+                Cow::Owned(decoded) => {
+                    let family = std::str::from_utf8(&decoded)
+                        .map_err(|_| Error::Address("tcp `family` is invalid UTF-8".into()))?;
+
+                    TcpTransportFamily::from_str(family)
+                }
+            })
             .transpose()?;
         let nonce_file = opts
             .get("noncefile")
