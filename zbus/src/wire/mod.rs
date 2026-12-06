@@ -196,6 +196,25 @@
 //! | `url` | `url::Url` |
 //! | `uuid` | `uuid::Uuid` |
 //!
+//! For large byte arrays, enable `serde_bytes` and use `serde_bytes::Bytes` or
+//! `serde_bytes::ByteBuf` to avoid the overhead of serializing every byte as a separate serde
+//! element. Existing `&[u8]` and `Vec<u8>` fields can instead use
+//! `#[serde(with = "serde_bytes")]`.
+//!
+//! ```
+//! # #[cfg(feature = "serde_bytes")]
+//! # {
+//! use serde_bytes::{ByteBuf, Bytes};
+//! use zbus::wire::{LE, serialized::Context, to_bytes};
+//!
+//! let context = Context::new(LE, 0);
+//! let bytes = Bytes::new(&[0, 1, 2, 3]);
+//! let encoded = to_bytes(context, &bytes).unwrap();
+//! let decoded: ByteBuf = encoded.deserialize().unwrap().0;
+//! assert_eq!(decoded.as_ref(), &[0, 1, 2, 3]);
+//! # }
+//! ```
+//!
 //! A set of bit flags needs no feature: make it a newtype over its integer, derive [`Type`] and
 //! the other traits on it, and let the `bitflags` crate add the flags, as [the FAQ][bit-flags]
 //! shows.
