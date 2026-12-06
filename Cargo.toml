@@ -107,7 +107,7 @@ rustix = { version = "1.1.2", default-features = false, features = [
 # FIXME: Remove when rustix provides the needed API. See `FIXME` comments in
 # `zbus::connection::socket::unix` module.
 libc = { version = "0.2", default-features = false }
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security_Authorization",
     "Win32_System_Memory",
