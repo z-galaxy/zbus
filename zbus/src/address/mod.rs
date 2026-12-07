@@ -77,11 +77,7 @@ impl Address {
 
                 #[cfg(all(unix, not(target_os = "macos")))]
                 {
-                    let runtime_dir = env::var("XDG_RUNTIME_DIR")
-                        .unwrap_or_else(|_| format!("/run/user/{}", geteuid()));
-                    let path = format!("unix:path={runtime_dir}/bus");
-
-                    Self::from_str(&path)
+                    Ok(default_session_address(env::var("XDG_RUNTIME_DIR").ok()))
                 }
 
                 #[cfg(target_os = "macos")]
@@ -126,6 +122,18 @@ impl Address {
     pub fn guid(&self) -> Option<&Guid<'_>> {
         self.guid.as_ref().map(|guid| guid.inner())
     }
+}
+
+/// Constructs the default Unix session bus address directly from `XDG_RUNTIME_DIR` (or
+/// `/run/user/<euid>`) so literal `%` characters in the filesystem path are not percent-decoded.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn default_session_address(runtime_dir: Option<String>) -> Address {
+    let runtime_dir = runtime_dir.unwrap_or_else(|| format!("/run/user/{}", geteuid()));
+    let path = format!("{runtime_dir}/bus");
+
+    Address::new(Transport::Unix(transport::Unix::new(
+        transport::UnixSocket::File(path.into()),
+    )))
 }
 
 // Declared here rather than taken from rustix, which a build with only zbus's `core` cargo feature
@@ -455,6 +463,164 @@ mod tests {
         assert_eq!(
             Address::from(Transport::Ibus(crate::address::transport::Ibus::new())).to_string(),
             "ibus:"
+        );
+    }
+
+    /// Percent-escapes in address values are decoded, and displaying an address then parsing that
+    /// display gives the same address. See <https://github.com/z-galaxy/zbus/issues/2140>.
+    #[test]
+    fn percent_decoded_address_values_round_trip() {
+        let parsed = Address::from_str("unix:path=/tmp/dbus%3dfoo").unwrap();
+        assert_eq!(
+            parsed,
+            Transport::Unix(Unix::new(UnixSocket::File("/tmp/dbus=foo".into()))).into(),
+        );
+        assert_eq!(parsed.to_string(), "unix:path=/tmp/dbus%3dfoo");
+        assert_eq!(Address::from_str(&parsed.to_string()).unwrap(), parsed);
+
+        #[cfg(target_os = "linux")]
+        {
+            let parsed = Address::from_str("unix:abstract=/tmp/a%20b").unwrap();
+            assert_eq!(
+                parsed,
+                Transport::Unix(Unix::new(UnixSocket::Abstract("/tmp/a b".into()))).into(),
+            );
+            assert_eq!(parsed.to_string(), "unix:abstract=/tmp/a%20b");
+            assert_eq!(Address::from_str(&parsed.to_string()).unwrap(), parsed);
+        }
+
+        let parsed = Address::from_str("unix:dir=/tmp/dbus%3dfoo").unwrap();
+        assert_eq!(
+            parsed,
+            Transport::Unix(Unix::new(UnixSocket::Dir("/tmp/dbus=foo".into()))).into(),
+        );
+        assert_eq!(parsed.to_string(), "unix:dir=/tmp/dbus%3dfoo");
+        assert_eq!(Address::from_str(&parsed.to_string()).unwrap(), parsed);
+
+        let parsed = Address::from_str("unix:tmpdir=/tmp/a%20b").unwrap();
+        assert_eq!(
+            parsed,
+            Transport::Unix(Unix::new(UnixSocket::TmpDir("/tmp/a b".into()))).into(),
+        );
+        assert_eq!(parsed.to_string(), "unix:tmpdir=/tmp/a%20b");
+        assert_eq!(Address::from_str(&parsed.to_string()).unwrap(), parsed);
+
+        // A drive letter's `:` is escaped on every platform, including Windows and WASI, where the
+        // path used to be written raw.
+        let parsed = Address::from_str(r"unix:path=C:\dbus%3dfoo").unwrap();
+        assert_eq!(
+            parsed,
+            Transport::Unix(Unix::new(UnixSocket::File(r"C:\dbus=foo".into()))).into(),
+        );
+        assert_eq!(parsed.to_string(), r"unix:path=C%3a\dbus%3dfoo");
+        assert_eq!(Address::from_str(&parsed.to_string()).unwrap(), parsed);
+        assert_eq!(
+            Address::from_str(r"unix:path=C:\dbus").unwrap(),
+            Transport::Unix(Unix::new(UnixSocket::File(r"C:\dbus".into()))).into(),
+        );
+
+        #[cfg(all(unix, feature = "unixexec"))]
+        {
+            let parsed = Address::from_str("unixexec:path=echo,argv1=a%20b").unwrap();
+            assert_eq!(
+                parsed,
+                Transport::Unixexec(Unixexec::new("echo".into(), None, vec!["a b".into()])).into(),
+            );
+            assert_eq!(parsed.to_string(), "unixexec:path=echo,argv1=a%20b");
+            assert_eq!(Address::from_str(&parsed.to_string()).unwrap(), parsed);
+
+            let parsed =
+                Address::from_str("unixexec:path=/bin/my%20prog,argv0=prog%3d0,argv1=a%3db")
+                    .unwrap();
+            assert_eq!(
+                parsed,
+                Transport::Unixexec(Unixexec::new(
+                    "/bin/my prog".into(),
+                    Some("prog=0".into()),
+                    vec!["a=b".into()],
+                ))
+                .into(),
+            );
+            assert_eq!(
+                parsed.to_string(),
+                "unixexec:path=/bin/my%20prog,argv0=prog%3d0,argv1=a%3db"
+            );
+            assert_eq!(Address::from_str(&parsed.to_string()).unwrap(), parsed);
+        }
+
+        // An IPv6 host is written with `:` unescaped, as it always has been, and escaped when
+        // displayed. Parsing that display gives the same host.
+        let parsed = Address::from_str("tcp:host=::1,port=4142").unwrap();
+        assert_eq!(parsed, Transport::Tcp(Tcp::new("::1", 4142)).into());
+        assert_eq!(parsed.to_string(), "tcp:host=%3a%3a1,port=4142");
+        assert_eq!(Address::from_str(&parsed.to_string()).unwrap(), parsed);
+        assert_eq!(
+            Address::from_str("tcp:host=%3a%3a1,port=4142").unwrap(),
+            parsed,
+        );
+        assert_eq!(
+            Address::from_str("tcp:host=localhost,port=4142,family=%69pv4").unwrap(),
+            Transport::Tcp(Tcp::new("localhost", 4142).set_family(Some(TcpTransportFamily::Ipv4)))
+                .into(),
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+
+            // A path may hold a byte that is not UTF-8, the same as a nonce file path.
+            let parsed = Address::from_str("unix:path=/tmp/dbus-%ff-foo").unwrap();
+            let Transport::Unix(unix) = parsed.transport() else {
+                panic!("unix address");
+            };
+            let UnixSocket::File(path) = unix.path() else {
+                panic!("file socket");
+            };
+            assert_eq!(path.as_os_str().as_bytes(), b"/tmp/dbus-\xff-foo");
+            assert_eq!(parsed.to_string(), "unix:path=/tmp/dbus-%ff-foo");
+            assert_eq!(Address::from_str(&parsed.to_string()).unwrap(), parsed);
+        }
+
+        assert!(Address::from_str("tcp:host=%ff,port=1").is_err());
+        assert!(Address::from_str("unix:path=/tmp/%2").is_err());
+        assert!(Address::from_str("unix:path=/tmp/%zz").is_err());
+        assert!(Address::from_str("nonce-tcp:host=localhost,port=1,noncefile=/tmp/a b").is_err());
+        assert!(Address::from_str("nonce-tcp:host=localhost,port=1,noncefile=/tmp/%2").is_err());
+        assert!(Address::from_str("nonce-tcp:host=localhost,port=1,noncefile=/tmp/%zz").is_err());
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn default_session_address_preserves_literal_percent() {
+        for (runtime_dir, expected_path, expected_display) in [
+            (
+                "/tmp/runtime%20dir",
+                "/tmp/runtime%20dir/bus",
+                "unix:path=/tmp/runtime%2520dir/bus",
+            ),
+            (
+                "/tmp/runtime%dir",
+                "/tmp/runtime%dir/bus",
+                "unix:path=/tmp/runtime%25dir/bus",
+            ),
+            ("", "/bus", "unix:path=/bus"),
+        ] {
+            let addr = super::default_session_address(Some(runtime_dir.into()));
+            assert_eq!(
+                addr,
+                Transport::Unix(Unix::new(UnixSocket::File(expected_path.into()))).into(),
+            );
+            assert_eq!(addr.to_string(), expected_display);
+            assert_eq!(Address::from_str(&addr.to_string()).unwrap(), addr);
+        }
+
+        let default_addr = super::default_session_address(None);
+        assert_eq!(
+            default_addr,
+            Transport::Unix(Unix::new(UnixSocket::File(
+                format!("/run/user/{}/bus", super::geteuid()).into()
+            )))
+            .into(),
         );
     }
 
