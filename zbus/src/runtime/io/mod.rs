@@ -777,7 +777,8 @@ fn send(source: &IoSource, buffers: &[IoSlice<'_>]) -> io::Result<usize> {
 /// The flags every send zbus makes on a socket carries.
 ///
 /// `MSG_NOSIGNAL` makes a write to a peer that has gone away an error rather than a signal.
-/// Apple's platforms and Redox have no such flag, so a send there goes without it.
+/// Apple's platforms have it from macOS 11 and iOS 14 on, though rustix doesn't name it there, and
+/// their earlier releases ignore it. Redox has no such flag, so a send there goes without it.
 #[cfg(all(
     unix,
     not(any(
@@ -790,15 +791,14 @@ fn send(source: &IoSource, buffers: &[IoSlice<'_>]) -> io::Result<usize> {
     ))
 ))]
 const SEND_FLAGS: rustix::net::SendFlags = rustix::net::SendFlags::NOSIGNAL;
-#[cfg(all(
-    unix,
-    any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "visionos",
-        target_os = "watchos",
-        target_os = "redox"
-    )
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "visionos",
+    target_os = "watchos"
 ))]
+const SEND_FLAGS: rustix::net::SendFlags =
+    rustix::net::SendFlags::from_bits_retain(libc::MSG_NOSIGNAL as u32);
+#[cfg(target_os = "redox")]
 const SEND_FLAGS: rustix::net::SendFlags = rustix::net::SendFlags::empty();

@@ -291,7 +291,7 @@ pub(super) fn send_credentials_byte(fd: std::os::fd::RawFd) -> io::Result<usize>
         }
     }
 
-    let ret = unsafe { libc::sendmsg(fd, &msg, 0) };
+    let ret = unsafe { libc::sendmsg(fd, &msg, SEND_FLAGS.bits() as libc::c_int) };
     if ret < 0 {
         Err(io::Error::last_os_error())
     } else {
