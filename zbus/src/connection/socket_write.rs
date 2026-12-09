@@ -264,6 +264,13 @@ impl SocketWrite {
         self.torn
     }
 
+    /// Whether a read of the socket was cut off in what came along with its bytes, if zbus drives
+    /// it, as [`PollSend::fds_dropped`] tells.
+    #[cfg(all(target_os = "linux", feature = "handover"))]
+    pub(super) fn fds_dropped(&self) -> bool {
+        matches!(&self.writes, Some(Writes::Driven(socket)) if socket.fds_dropped())
+    }
+
     /// Whether the connection was closed.
     #[cfg(all(target_os = "linux", feature = "handover"))]
     pub(super) fn is_shut_down(&self) -> bool {
@@ -1035,11 +1042,11 @@ mod tests {
         Connection, Error, Fd, Guid, Message, Result,
         connection::{
             Builder,
-            socket::{Channel, ReadHalf, RecvmsgResult, Socket, Split, WriteHalf},
+            socket::{Channel, ReadHalf, Socket, Split, WriteHalf},
         },
         runtime::{
             IoSource, Runtime,
-            io::{Reader, RegisteredIo, SocketOps, UnixOps, registered, tests::Recording},
+            io::{Reader, Recv, RegisteredIo, SocketOps, UnixOps, registered, tests::Recording},
             test_runtime::under_every_runtime,
         },
     };
@@ -2038,7 +2045,7 @@ mod tests {
     }
 
     impl SocketOps for FailingMidway {
-        fn recv(&self, source: &IoSource, buffer: &mut [u8]) -> RecvmsgResult {
+        fn recv(&self, source: &IoSource, buffer: &mut [u8]) -> io::Result<Recv> {
             UnixOps.recv(source, buffer)
         }
 

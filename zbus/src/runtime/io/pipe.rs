@@ -5,8 +5,8 @@ use std::{
     os::fd::BorrowedFd,
 };
 
-use super::SocketOps;
-use crate::{connection::socket::RecvmsgResult, runtime::IoSource};
+use super::{Recv, SocketOps};
+use crate::runtime::IoSource;
 
 /// The operations of one end of a pipe.
 ///
@@ -18,10 +18,10 @@ pub(crate) struct PipeOps;
 impl SocketOps for PipeOps {
     /// A read of nothing is the other end being gone, which ends the stream rather than failing
     /// it; a caller that needs more than it got says so itself.
-    fn recv(&self, source: &IoSource, buffer: &mut [u8]) -> RecvmsgResult {
+    fn recv(&self, source: &IoSource, buffer: &mut [u8]) -> io::Result<Recv> {
         let read = rustix::io::read(source, buffer)?;
 
-        Ok((read, vec![]))
+        Ok(Recv::bytes(read))
     }
 
     fn send(

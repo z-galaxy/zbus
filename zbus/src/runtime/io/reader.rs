@@ -37,6 +37,12 @@ use crate::{
 /// partly in the buffer, and those that the write that carries its end brings for the next one, so
 /// no more than three sets wait after it, and a read that leaves more waiting is an error.
 ///
+/// Where the kernel drops descriptors that come in, as Linux does those that the process has no
+/// room for, the reads after it hand out none, as [`RegisteredIo::fds_dropped`] tells, since there
+/// is no telling which messages they are for. Each message before the first one that then lacks
+/// descriptors is received as ever, and that one fails with an I/O error that says why, rather
+/// than take those of the messages after it.
+///
 /// [`WriteHalf::send_messages`]: crate::connection::socket::WriteHalf::send_messages
 #[derive(Debug)]
 pub(crate) struct Reader<O> {
@@ -179,6 +185,25 @@ where
         Ok(read)
     }
 
+    /// [`Received::check`] of the message of `bytes`, with the file descriptors that wait for it.
+    ///
+    /// Where the message counts more descriptors than wait for it, and the kernel dropped some
+    /// that came in over the socket ([`RegisteredIo::fds_dropped`]), this fails with an I/O error
+    /// that says so, rather than with [`Error::MissingParameter`](crate::Error::MissingParameter).
+    fn check(&self, bytes: &[u8]) -> crate::Result<Received> {
+        let checked = Received::check(
+            bytes,
+            #[cfg(unix)]
+            self.waiting_fds(),
+        );
+        #[cfg(unix)]
+        if matches!(checked, Err(crate::Error::MissingParameter(_))) && self.socket.fds_dropped() {
+            return Err(super::fds_dropped_error().into());
+        }
+
+        checked
+    }
+
     /// How many file descriptors wait for the messages to take them.
     #[cfg(unix)]
     fn waiting_fds(&self) -> usize {
@@ -236,11 +261,7 @@ where
                     let received = self.socket.recv(&mut self.long[self.long_filled..]).await;
                     self.long_filled += self.received(received)?;
                 }
-                let received = Received::check(
-                    &self.long,
-                    #[cfg(unix)]
-                    self.waiting_fds(),
-                )?;
+                let received = self.check(&self.long)?;
                 let bytes = mem::take(&mut self.long);
                 self.long_filled = 0;
 
@@ -251,11 +272,7 @@ where
             if buffered.len() >= MIN_MESSAGE_SIZE {
                 let (_, len) = PrimaryHeader::parse_with_len(buffered)?;
                 if buffered.len() >= len {
-                    let received = Received::check(
-                        &buffered[..len],
-                        #[cfg(unix)]
-                        self.waiting_fds(),
-                    )?;
+                    let received = self.check(&buffered[..len])?;
                     let bytes = buffered[..len].to_vec();
                     self.start += len;
                     if self.start == self.end {

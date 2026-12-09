@@ -2124,6 +2124,7 @@ dependencies = [
  "zbus_utils",
  "zbus_xml",
  "zcheapstr",
+ "zocket",
  "zoter",
  "zruntime",
 ]
@@ -2272,6 +2273,15 @@ name = "zmij"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6d6085d62852e35540689d1f97ad663e3971fc19cf5eceab364d62c646ea167"
+
+[[package]]
+name = "zocket"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e135c7bef2e32e630188d4cebaf2306b9e3a4cc5ce23998b5679ba4ef5398828"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "zoter"

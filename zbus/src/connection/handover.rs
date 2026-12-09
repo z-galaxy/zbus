@@ -209,7 +209,7 @@ use crate::{
     connection::socket::{BoxedSplit, ReadHalf, Split},
     message::{self, PrimaryHeader, header::MIN_MESSAGE_SIZE},
     names::OwnedUniqueName,
-    runtime::IoSource,
+    runtime::{IoSource, io::fds_dropped_error},
     wire::{
         Endian, LE,
         serialized::{Context, Data},
@@ -1204,13 +1204,13 @@ impl Connection {
     /// # A peer that closes its end
     ///
     /// The end of what the peer sends, as the peer closes its end of the connection, such as once
-    /// it sent a last message, fails no hand-over, whether the connection comes to it before the
-    /// hand-over starts or while the hand-over stops the connection reading, and whether or not a
-    /// send to the peer failed since, as sends do once the peer receives nothing more. The
-    /// hand-over then hands over what the connection read, part of a message included, with the
-    /// socket. The connection that takes over deals with the messages of what was read, then comes
-    /// to the same end of the socket, and ends as this one would have. A connection that ended on
-    /// anything else isn't handed over: see the errors below.
+    /// it sent a last message, fails no hand-over that nothing else fails, whether the connection
+    /// comes to it before the hand-over starts or while the hand-over stops the connection reading,
+    /// and whether or not a send to the peer failed since, as sends do once the peer receives
+    /// nothing more. The hand-over then hands over what the connection read, part of a message
+    /// included, with the socket. The connection that takes over deals with the messages of what
+    /// was read, then comes to the same end of the socket, and ends as this one would have. A
+    /// connection that ended on anything else isn't handed over: see the errors below.
     ///
     /// For that, a connection that comes to that end keeps the part of a message that it read, if
     /// any, and the file descriptors that came in that no message took, until it is handed over or
@@ -1258,6 +1258,11 @@ impl Connection {
     ///     this before anything is done to the connection, which reads on. A send that failed with
     ///     an I/O error of kind `BrokenPipe`, `ConnectionReset` or `ConnectionAborted`, as one to a
     ///     peer that closed its end does, doesn't count: the peer receives nothing that follows it;
+    ///   * the kernel dropped file descriptors that came in over the socket, as Linux does where
+    ///     the process has as many open as it may: the connection that takes over couldn't tell
+    ///     which messages those that come in after them are for. If they were dropped before the
+    ///     hand-over starts, and no send is under way then, it fails on this before anything is
+    ///     done to the connection, which reads on;
     ///   * the socket fails to be duplicated, as when the process has too many file descriptors
     ///     open.
     ///
@@ -1399,14 +1404,21 @@ impl Connection {
         taking(through, calls.idle()).await;
     }
 
-    /// Fail if a send that was cut off midway left part of a message in the socket, as `take_apart`
-    /// then does, but before the connection stops reading, so that it reads on. A send under way
-    /// holds the socket, and only `take_apart` finds out how it went, once it is through.
+    /// Fail if a send that was cut off midway left part of a message in the socket, or if the
+    /// kernel dropped file descriptors that came in over it, as `take_apart` then does, but before
+    /// the connection stops reading, so that it reads on. A send under way holds the socket, and
+    /// only `take_apart` finds out how it went, once it is through.
     async fn ensure_whole(&self) -> Result<()> {
         let mut lock = pin!(self.inner.socket_write.lock());
         let write = poll_fn(|cx| Poll::Ready(lock.as_mut().poll(cx))).await;
-        if matches!(write, Poll::Ready(write) if write.is_torn()) {
+        let Poll::Ready(write) = write else {
+            return Ok(());
+        };
+        if write.is_torn() {
             return Err(torn());
+        }
+        if write.fds_dropped() {
+            return Err(fds_dropped_error().into());
         }
 
         Ok(())
@@ -1496,6 +1508,11 @@ impl Connection {
         }
         if write.is_torn() {
             return Err(torn());
+        }
+        // The connection that takes over could give the descriptors that come in after those that
+        // the kernel dropped to the messages that were read here.
+        if write.fds_dropped() {
+            return Err(fds_dropped_error().into());
         }
         // The last step that can fail, so that a failure commits nothing. The messages keep their
         // descriptors, which the hand-over borrows from them, as other streams may hold them too.
@@ -2599,7 +2616,10 @@ mod tests {
         message::{Type, header::next_serial},
         runtime::{
             Runtime,
-            io::{Reader, RegisteredIo, UnixOps, registered},
+            io::{
+                Reader, RegisteredIo, UnixOps, registered,
+                tests::{DropsOne, assert_fds_dropped},
+            },
             test_runtime::{AbortingRuntime, GatedRuntime, TestRuntime, under_every_runtime},
         },
     };
@@ -3461,6 +3481,103 @@ mod tests {
                 "{e}"
             );
             assert_eq!(unread(&handed_over.unwrap()), queued);
+        });
+    }
+
+    /// A connection over a socket whose kernel dropped file descriptors that came in isn't handed
+    /// over, as the connection that takes over couldn't tell which messages those that come in
+    /// after them are for. The hand-over fails before anything is done to the connection, which
+    /// reads on: its stream yields the messages before the first one that lacks descriptors, and
+    /// fails on that one.
+    #[test]
+    #[timeout(15000)]
+    fn a_connection_whose_descriptors_the_kernel_dropped_is_not_handed_over() {
+        under_every_runtime(|runtime| async move {
+            let (peer, theirs) = UnixStream::pair().unwrap();
+            let socket = registered(&runtime, theirs, DropsOne::default()).unwrap();
+            let mut stream = on(
+                Builder::authenticated_socket(socket, Guid::generate()),
+                &runtime,
+            )
+            .p2p()
+            .build_message_stream()
+            .await
+            .unwrap();
+            let before = signal(1);
+            let lacking = with_fds(2);
+            let (start, end) = lacking.data().split_at(lacking.data().len() / 2);
+            // The descriptors of the second message come with the first, and the socket drops one
+            // of them.
+            let fds: Vec<_> = lacking.data().fds().iter().map(|fd| fd.as_fd()).collect();
+            let bytes = [IoSlice::new(&before.data()[..]), IoSlice::new(start)];
+            zocket::sendmsg(&peer, &bytes, &fds).unwrap();
+            let received = stream.next().await.unwrap().unwrap();
+            assert_eq!(&received.data()[..], &before.data()[..]);
+
+            let error = stream.hand_over().await.unwrap_err();
+
+            assert_fds_dropped(&error);
+            (&peer).write_all(end).unwrap();
+            let error = stream.next().await.unwrap().unwrap_err();
+            assert_fds_dropped(&error);
+            // The reader failed, rather than came to the end of the input, after which a hand-over
+            // would hand over what it read.
+            let conn = Connection::from(&stream);
+            wait_until(|| !conn.inner.socket_status.stop.reading());
+            let reader_end = conn.inner.socket_status.stop.reader_end.lock().unwrap();
+            assert!(
+                matches!(*reader_end, ReaderEnd::Failed),
+                "the reader {reader_end:?}"
+            );
+        });
+    }
+
+    /// The kernel dropping file descriptors that come in while a hand-over waits for the calls
+    /// under way fails the hand-over too, once the connection stopped reading.
+    #[cfg(feature = "service")]
+    #[test]
+    #[timeout(15000)]
+    fn descriptors_that_the_kernel_drops_while_a_hand_over_waits_fail_it() {
+        under_every_runtime(|runtime| async move {
+            let (peer, theirs) = UnixStream::pair().unwrap();
+            // What the reader is yet to take off the socket is read through a descriptor of its
+            // own.
+            let probe = theirs.try_clone().unwrap();
+            let socket = registered(&runtime, theirs, DropsOne::default()).unwrap();
+            let waiter = InlineWaiter::default();
+            let (started, released) = (waiter.started.clone(), waiter.released.clone());
+            let mut stream = on(
+                Builder::authenticated_socket(socket, Guid::generate()),
+                &runtime,
+            )
+            .p2p()
+            .serve_at(PATH, waiter)
+            .build_message_stream()
+            .await
+            .unwrap();
+            let wait = Message::method_call(PATH, "Wait")
+                .interface(INTERFACE)
+                .build(&())
+                .unwrap();
+            (&peer).write_all(&wait.data()[..]).unwrap();
+            started.passed().await;
+
+            let mut handing_over = pin!(stream.hand_over());
+            let handed_over = futures_lite::future::poll_once(handing_over.as_mut()).await;
+            assert!(
+                handed_over.is_none(),
+                "handed over with a call under way: {handed_over:?}"
+            );
+            // The descriptors of a message come with its start, and the socket drops one of them.
+            let msg = with_fds(1);
+            let start = &msg.data()[..msg.data().len() / 2];
+            let fds: Vec<_> = msg.data().fds().iter().map(|fd| fd.as_fd()).collect();
+            zocket::sendmsg(&peer, &[IoSlice::new(start)], &fds).unwrap();
+            wait_until(|| rustix::io::ioctl_fionread(&probe).unwrap() == 0);
+            released.open();
+
+            let error = handing_over.await.unwrap_err();
+            assert_fds_dropped(&error);
         });
     }
 
@@ -6320,6 +6437,13 @@ mod tests {
     fn with_fd(n: u32) -> Message {
         Message::signal(PATH, INTERFACE, "WithFd")
             .build(&(n, crate::Fd::from(&pipe())))
+            .unwrap()
+    }
+
+    /// A signal that carries `n` and the file descriptors of two pipes of their own.
+    fn with_fds(n: u32) -> Message {
+        Message::signal(PATH, INTERFACE, "WithFds")
+            .build(&(n, crate::Fd::from(&pipe()), crate::Fd::from(&pipe())))
             .unwrap()
     }
 

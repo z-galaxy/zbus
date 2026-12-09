@@ -4,15 +4,15 @@ use std::io::{self, IoSlice};
 #[cfg(unix)]
 use std::os::fd::BorrowedFd;
 
-use super::SocketOps;
-use crate::{connection::socket::RecvmsgResult, runtime::IoSource};
+use super::{Recv, SocketOps};
+use crate::runtime::IoSource;
 
 /// The operations of a TCP stream.
 #[derive(Debug)]
 pub(crate) struct TcpOps;
 
 impl SocketOps for TcpOps {
-    fn recv(&self, source: &IoSource, buffer: &mut [u8]) -> RecvmsgResult {
+    fn recv(&self, source: &IoSource, buffer: &mut [u8]) -> io::Result<Recv> {
         super::recv(source, buffer)
     }
 

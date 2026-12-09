@@ -127,3 +127,6 @@ zcheapstr = { version = "1.3.0", features = ["serde"] }
 # The traits through which a connection is handed over, as a record and file descriptors, to a
 # service's next instance through systemd's file descriptor store.
 zoter = { version = "0.2.0", default-features = false }
+# The reads and writes of unix sockets, with the file descriptors and credentials that go along
+# with the bytes, and the credentials of the peer of a socket.
+zocket = "0.1.0"
