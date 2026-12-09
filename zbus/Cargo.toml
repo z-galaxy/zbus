@@ -60,7 +60,7 @@ core-p2p = [
     "core",
     "uuid?/v4",
     # `fdo::ConnectionCredentials::from_socket` gets the credentials of a peer through it on Unix.
-    "dep:libc",
+    "dep:zocket",
 ]
 # The D-Bus API: connection, message, proxy, object server, fdo and friends (enables `core`, the
 # part of it that needs no connection).
@@ -76,6 +76,7 @@ comms = [
     "dep:async-trait",
     "dep:libc",
     "dep:rustix",
+    "dep:zocket",
     "dep:windows-sys",
     "dep:uds_windows",
     "dep:socket2",
@@ -174,6 +175,9 @@ uds_windows = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true, optional = true }
+# The reads and writes of unix sockets, with the file descriptors that go along with the bytes, and
+# the credentials of the peer of a socket.
+zocket = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zoter = { workspace = true, optional = true }

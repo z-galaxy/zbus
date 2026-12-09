@@ -616,9 +616,7 @@ where
         let socket = &**self;
 
         socket
-            .write_with(|| {
-                unix::send_credentials_byte(std::os::fd::AsRawFd::as_raw_fd(&socket.source))
-            })
+            .write_with(|| unix::send_credentials_byte(&socket.source))
             .await
             .map(Some)
     }

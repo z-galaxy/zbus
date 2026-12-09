@@ -53,223 +53,68 @@ impl ConnectionCredentials {
 }
 
 /// Everything about the peer of the socket `fd` that the socket reports.
+#[cfg(any(
+    target_os = "android",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
 fn socket_credentials(fd: BorrowedFd<'_>) -> io::Result<ConnectionCredentials> {
-    let mut creds = ConnectionCredentials::default();
+    let peer = zocket::peer_credentials(fd)?;
+    let creds = ConnectionCredentials::default().set_unix_user_id(peer.uid);
 
     #[cfg(any(target_os = "android", target_os = "linux"))]
-    {
-        let ucred = peer_ucred(fd)?;
-        // Where the socket holds no credentials of a peer, the kernel tells a user ID of -1, which
-        // no process has, rather than fail as `getpeereid(3)` does on the BSDs.
-        if ucred.uid == libc::uid_t::MAX {
-            return Err(no_peer(fd));
-        }
-        creds = creds.set_unix_user_id(ucred.uid);
-        // The kernel gives 0 for a peer whose process has no ID in the PID namespace of the caller,
-        // which names no process here. Its process descriptor, below, still does.
-        if let Some(pid) = u32::try_from(ucred.pid).ok().filter(|&pid| pid != 0) {
-            creds = creds.set_process_id(pid);
-        }
+    let creds = match peer.pid {
+        Some(pid) => creds.set_process_id(pid),
+        None => creds,
+    };
 
-        #[cfg(target_os = "linux")]
-        {
-            // FIXME: Replace with rustix API when it provides SO_PEERPIDFD sockopt:
-            // https://github.com/bytecodealliance/rustix/pull/1474
-            use libc::{c_int, socklen_t};
-            use std::{
-                mem::{MaybeUninit, size_of},
-                os::fd::{AsRawFd, FromRawFd, OwnedFd},
-            };
-
-            let mut pidfd = MaybeUninit::<c_int>::zeroed();
-            let mut len = size_of::<c_int>() as socklen_t;
-
-            // SAFETY: `pidfd` has room for the `len` bytes of the descriptor that `SO_PEERPIDFD`
-            // fills in, and `fd` stays open for as long as the call lasts.
-            let ret = unsafe {
-                libc::getsockopt(
-                    fd.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_PEERPIDFD,
-                    pidfd.as_mut_ptr().cast(),
-                    &mut len,
-                )
-            };
-
-            if ret == 0 {
-                // SAFETY: `pidfd` was zeroed, and any bytes make a valid `c_int`.
-                let pidfd = unsafe { pidfd.assume_init() };
-                // SAFETY: The call opened `pidfd` for this process, and nothing else owns it.
-                let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
-                creds = creds.set_process_fd(pidfd.into());
-            } else if ret < 0 {
-                let err = io::Error::last_os_error();
-                // The kernel may have no descriptor to give, which leaves it out, as dbus-broker
-                // does: one older than 6.5 has no such option (ENOPROTOOPT), the socket may have
-                // no peer process (ENODATA), and one older than 6.16 has none for a process that
-                // has exited (EINVAL or ESRCH), as one that connected and went may have.
-                if !matches!(
-                    err.raw_os_error(),
-                    Some(libc::ENOPROTOOPT | libc::ENODATA | libc::EINVAL | libc::ESRCH)
-                ) {
-                    return Err(err);
-                }
-            }
+    #[cfg(target_os = "linux")]
+    let creds = {
+        let mut creds = creds;
+        if let Some(pidfd) = peer.pidfd {
+            creds = creds.set_process_fd(pidfd.into());
         }
 
         // The groups that the process of the peer had as it connected, which the socket tells on
         // Linux from 4.13 on. Where it doesn't, the credentials leave them out, as the D-Bus
         // specification wants them complete or absent.
-        #[cfg(target_os = "linux")]
-        if let Some(groups) = peer_groups(fd, ucred.gid)? {
+        if let Some(mut groups) = peer.groups {
+            // The socket tells the supplementary groups alone, and the specification wants them
+            // sorted.
+            groups.push(peer.gid);
+            groups.sort_unstable();
+            groups.dedup();
             for group in groups {
                 creds = creds.add_unix_group_id(group);
             }
         }
-    }
 
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    ))]
-    {
-        use std::os::fd::AsRawFd;
-
-        // FIXME: Replace with rustix API when it provides the require API:
-        // https://github.com/bytecodealliance/rustix/issues/1533
-        let mut uid: libc::uid_t = 0;
-        let mut gid: libc::gid_t = 0;
-
-        // SAFETY: `uid` and `gid` are valid for the writes of the call, and `fd` stays open for as
-        // long as it lasts.
-        let ret = unsafe { libc::getpeereid(fd.as_raw_fd(), &mut uid, &mut gid) };
-        if ret != 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        creds = creds.set_unix_user_id(uid);
-
-        // FIXME: Handle pid fetching too
-    }
+        creds
+    };
 
     Ok(creds)
 }
 
-/// The credentials that the peer of the socket `fd` had as it connected, from `SO_PEERCRED`.
-///
-/// rustix has this call, but it holds the process ID in a type that has no 0, which the kernel
-/// gives for a peer in another PID namespace, and fails for such a peer.
-#[cfg(any(target_os = "android", target_os = "linux"))]
-fn peer_ucred(fd: BorrowedFd<'_>) -> io::Result<libc::ucred> {
-    use std::os::fd::AsRawFd;
-
-    let mut ucred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `ucred` has room for the `len` bytes that `SO_PEERCRED` fills in, and `fd` stays open
-    // for as long as the call lasts.
-    let ret = unsafe {
-        libc::getsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            std::ptr::from_mut(&mut ucred).cast(),
-            &mut len,
-        )
-    };
-    if ret < 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    Ok(ucred)
+/// Everything about the peer of the socket `fd` that the socket reports, which is nothing on the
+/// platforms not listed above.
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "openbsd",
+    target_os = "netbsd"
+)))]
+fn socket_credentials(_fd: BorrowedFd<'_>) -> io::Result<ConnectionCredentials> {
+    Ok(ConnectionCredentials::default())
 }
-
-/// The error for the socket `fd`, which holds no credentials of a peer, as FreeBSD's
-/// `getpeereid(3)` has it: `ENOTCONN` for a socket that connects to its peer, such as a stream
-/// socket, which isn't connected then, and `EINVAL` for a socket of datagrams.
-#[cfg(any(target_os = "android", target_os = "linux"))]
-fn no_peer(fd: BorrowedFd<'_>) -> io::Error {
-    use std::os::fd::AsRawFd;
-
-    let mut kind: libc::c_int = 0;
-    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    // SAFETY: `kind` has room for the `len` bytes that `SO_TYPE` fills in, and `fd` stays open for
-    // as long as the call lasts.
-    let ret = unsafe {
-        libc::getsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_TYPE,
-            std::ptr::from_mut(&mut kind).cast(),
-            &mut len,
-        )
-    };
-    let errno = match kind {
-        libc::SOCK_STREAM | libc::SOCK_SEQPACKET if ret == 0 => libc::ENOTCONN,
-        _ => libc::EINVAL,
-    };
-
-    io::Error::from_raw_os_error(errno)
-}
-
-/// The groups that the process of the peer of the socket `fd` had as it connected, from
-/// `SO_PEERGROUPS`, with `gid`, its primary group, numerically sorted as the D-Bus specification
-/// requires them: none if the kernel is older than 4.13, which has no such option, or holds no
-/// credentials of the peer.
-#[cfg(target_os = "linux")]
-fn peer_groups(fd: BorrowedFd<'_>, gid: libc::gid_t) -> io::Result<Option<Vec<u32>>> {
-    use std::{mem::size_of, os::fd::AsRawFd};
-
-    let mut groups: Vec<libc::gid_t> = vec![0; INITIAL_GROUPS];
-    loop {
-        let room = groups.len() * size_of::<libc::gid_t>();
-        let mut len = libc::socklen_t::try_from(room).unwrap_or(libc::socklen_t::MAX);
-        // SAFETY: `groups` has room for the `len` bytes that `SO_PEERGROUPS` fills in, and `fd`
-        // stays open for as long as the call lasts.
-        let ret = unsafe {
-            libc::getsockopt(
-                fd.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERGROUPS,
-                groups.as_mut_ptr().cast(),
-                &mut len,
-            )
-        };
-        let len = usize::try_from(len).unwrap_or(usize::MAX);
-        if ret == 0 {
-            groups.truncate(len / size_of::<libc::gid_t>());
-
-            break;
-        }
-        let err = io::Error::last_os_error();
-        match err.raw_os_error() {
-            // The peer has more groups than there is room for, and `len` is the room they take.
-            Some(libc::ERANGE) if len > room => {
-                groups.resize(len.div_ceil(size_of::<libc::gid_t>()), 0);
-            }
-            Some(libc::ENOPROTOOPT | libc::ENODATA) => return Ok(None),
-            _ => return Err(err),
-        }
-    }
-    // The kernel gives the supplementary groups alone.
-    groups.push(gid);
-    groups.sort_unstable();
-    groups.dedup();
-
-    Ok(Some(groups))
-}
-
-/// How many groups a lookup of the groups of a peer makes room for at first, which is enough for
-/// most users: it makes room for more if the user has more.
-#[cfg(target_os = "linux")]
-const INITIAL_GROUPS: usize = 64;
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {

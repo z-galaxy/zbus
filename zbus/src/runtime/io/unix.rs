@@ -7,17 +7,7 @@ use std::{
     io::{self, IoSlice},
 };
 
-#[cfg(unix)]
-use rustix::net::{
-    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
-    SendAncillaryMessage, recvmsg, sendmsg,
-};
-
-#[cfg(unix)]
-use super::SEND_FLAGS;
 use super::SocketOps;
-#[cfg(unix)]
-use crate::utils::FDS_MAX;
 use crate::{
     connection::socket::RecvmsgResult,
     fdo::ConnectionCredentials,
@@ -32,7 +22,9 @@ pub(crate) struct UnixOps;
 impl SocketOps for UnixOps {
     #[cfg(unix)]
     fn recv(&self, source: &IoSource, buffer: &mut [u8]) -> RecvmsgResult {
-        fd_recvmsg(source.as_fd(), buffer)
+        let received = zocket::recvmsg(source, buffer)?;
+
+        Ok((received.len, received.fds))
     }
 
     #[cfg(windows)]
@@ -47,7 +39,7 @@ impl SocketOps for UnixOps {
         buffers: &[IoSlice<'_>],
         fds: &[BorrowedFd<'_>],
     ) -> io::Result<usize> {
-        fd_sendmsg(source.as_fd(), buffers, fds)
+        zocket::sendmsg(source, buffers, fds)
     }
 
     #[cfg(windows)]
@@ -148,153 +140,13 @@ fn credentials_from_socket(
         .set_windows_sid(sid))
 }
 
-#[cfg(unix)]
-fn fd_recvmsg(fd: BorrowedFd<'_>, buffer: &mut [u8]) -> RecvmsgResult {
-    use std::{io::IoSliceMut, mem::MaybeUninit};
-
-    let mut iov = [IoSliceMut::new(buffer)];
-    let mut cmsg_buffer = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(FDS_MAX))];
-    let mut ancillary = RecvAncillaryBuffer::new(&mut cmsg_buffer);
-
-    // A read of nothing is the end of the input, as with any other socket, which the reader tells
-    // apart from an error. On Linux, a peer that closes its socket while bytes that it was sent
-    // are still unread in it makes a read fail with ECONNRESET instead, but only once the reads
-    // before it took all that the peer sent, and the reads after it read nothing: that is the
-    // end of the input too, with nothing lost.
-    let msg = match recvmsg(fd, &mut iov, &mut ancillary, RECV_FLAGS) {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        Err(e) if e == rustix::io::Errno::CONNRESET => return Ok((0, vec![])),
-        msg => msg?,
-    };
-    let mut fds = vec![];
-    for msg in ancillary.drain() {
-        match msg {
-            RecvAncillaryMessage::ScmRights(iter) => {
-                fds.extend(iter);
-            }
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            RecvAncillaryMessage::ScmCredentials(_) => {
-                // On Linux, credentials might be received. This shouldn't normally happen
-                // in our use case since we don't request them, but ignore if present.
-                continue;
-            }
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "unexpected CMSG kind",
-                ));
-            }
-        }
-    }
-    // Where the read can't make them close-on-exec, they are made so right after it: a program
-    // that another thread executes in between still inherits them.
-    if RECV_FLAGS.is_empty() {
-        for fd in &fds {
-            // This fails only for a descriptor that isn't open, and these are.
-            let _ = rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC);
-        }
-    }
-
-    Ok((msg.bytes, fds))
-}
-
-/// The flags of every read of a unix socket: the file descriptors that come along with the bytes
-/// are close-on-exec, so that no program that the process executes inherits them, where the
-/// platform can receive them so.
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd",
-    target_os = "openbsd"
-))]
-const RECV_FLAGS: RecvFlags = RecvFlags::CMSG_CLOEXEC;
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "netbsd",
-        target_os = "openbsd"
-    ))
-))]
-const RECV_FLAGS: RecvFlags = RecvFlags::empty();
-
-#[cfg(unix)]
-fn fd_sendmsg(
-    fd: BorrowedFd<'_>,
-    buffers: &[IoSlice<'_>],
-    fds: &[BorrowedFd<'_>],
-) -> io::Result<usize> {
-    use std::mem::MaybeUninit;
-
-    let mut cmsg_buffer = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(FDS_MAX))];
-    let mut ancillary = SendAncillaryBuffer::new(&mut cmsg_buffer);
-
-    if !fds.is_empty() && !ancillary.push(SendAncillaryMessage::ScmRights(fds)) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "too many file descriptors",
-        ));
-    }
-
-    let sent = sendmsg(fd, buffers, &mut ancillary, SEND_FLAGS)?;
-    if sent == 0 {
-        // can it really happen?
-        return Err(io::Error::new(
-            io::ErrorKind::WriteZero,
-            "failed to write to buffer",
-        ));
-    }
-
-    Ok(sent)
-}
-
-/// Sends the zero byte that opens the `EXTERNAL` handshake as an `SCM_CREDS` message of its own.
+/// Sends the zero byte that opens the `EXTERNAL` handshake, along with the credentials of the
+/// process (`SCM_CREDS`), which the kernel attaches.
 ///
 /// This is one attempt at a syscall like the rest of the family's operations: the descriptor is
 /// already non-blocking and the call runs inside a write the runtime has found the socket ready
 /// for, so a `WouldBlock` from here is waited on the same way any other send's is.
 #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
-pub(super) fn send_credentials_byte(fd: std::os::fd::RawFd) -> io::Result<usize> {
-    // FIXME: Replace with rustix API when it provides SCM_CREDS support for BSD.
-    // For now, use libc directly since rustix doesn't support sending SCM_CREDS on BSD.
-    use std::mem::MaybeUninit;
-
-    let mut iov = libc::iovec {
-        iov_base: c"".as_ptr() as *mut libc::c_void,
-        iov_len: 1,
-    };
-
-    let mut msg: libc::msghdr = unsafe { MaybeUninit::zeroed().assume_init() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-
-    // SCM_CREDS on BSD doesn't actually send data in the control message.
-    // Instead, it tells the kernel to attach credentials when receiving.
-    // We just need to allocate space for the cmsg header with no data.
-    let cmsg_space = unsafe { libc::CMSG_SPACE(0) as usize };
-    let mut cmsg_buf = vec![0u8; cmsg_space];
-
-    msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
-    msg.msg_controllen = cmsg_space as _;
-
-    let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
-    if !cmsg.is_null() {
-        unsafe {
-            (*cmsg).cmsg_level = libc::SOL_SOCKET;
-            (*cmsg).cmsg_type = libc::SCM_CREDS;
-            (*cmsg).cmsg_len = libc::CMSG_LEN(0) as _;
-        }
-    }
-
-    let ret = unsafe { libc::sendmsg(fd, &msg, SEND_FLAGS.bits() as libc::c_int) };
-    if ret < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(ret as usize)
-    }
+pub(super) fn send_credentials_byte(source: &IoSource) -> io::Result<usize> {
+    zocket::sendmsg_with_own_credentials(source, &[IoSlice::new(&[0])], &[])
 }
