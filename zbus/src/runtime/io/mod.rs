@@ -28,8 +28,6 @@ pub(crate) use connect::connect_blocking;
 #[cfg(all(test, any(unix, windows)))]
 pub(crate) mod tests;
 
-#[cfg(unix)]
-use std::os::fd::{AsFd, BorrowedFd};
 use std::{
     fmt,
     future::{Future, poll_fn},
@@ -38,6 +36,11 @@ use std::{
     slice,
     sync::Arc,
     task::{Context, Poll},
+};
+#[cfg(unix)]
+use std::{
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 #[cfg(not(target_os = "wasi"))]
@@ -71,6 +74,10 @@ pub(crate) struct RegisteredIo<O> {
     // supplementary groups, to the same runtime the rest of the connection runs on.
     runtime: Runtime,
     ops: O,
+    /// Whether a read was cut off in what came along with its bytes, as
+    /// [`RegisteredIo::fds_dropped`] tells.
+    #[cfg(unix)]
+    fds_dropped: AtomicBool,
 }
 
 impl<O> RegisteredIo<O>
@@ -84,6 +91,8 @@ where
             source,
             runtime: runtime.clone(),
             ops,
+            #[cfg(unix)]
+            fds_dropped: AtomicBool::new(false),
         })
     }
 
@@ -95,8 +104,45 @@ where
 
     /// Receives bytes, and on a unix socket the file descriptors that came with them, as soon as
     /// the socket has any.
+    ///
+    /// Once a read was cut off in what came along with its bytes, the descriptors of the reads
+    /// after it are closed, as [`RegisteredIo::fds_dropped`] tells.
     pub(crate) async fn recv(&self, buffer: &mut [u8]) -> RecvmsgResult {
-        self.read_with(|| self.ops.recv(&self.source, buffer)).await
+        let recv = self
+            .read_with(|| self.ops.recv(&self.source, buffer))
+            .await?;
+        #[cfg(unix)]
+        {
+            let Recv {
+                len,
+                mut fds,
+                control_truncated,
+            } = recv;
+            if self.fds_dropped() {
+                fds.clear();
+            } else if control_truncated {
+                self.fds_dropped.store(true, Ordering::Release);
+            }
+
+            Ok((len, fds))
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(recv.len)
+        }
+    }
+
+    /// Whether a read was cut off in what came along with its bytes (`MSG_CTRUNC`), as when the
+    /// kernel drops the file descriptors that the process has no room for, as Linux does where the
+    /// process has as many open as it may.
+    ///
+    /// The descriptors that such a read hands out are the first of those that came, and those of
+    /// the reads after it are closed, as there is no telling which messages they are for. So a
+    /// message whose descriptors the kernel dropped finds fewer waiting for it than its header
+    /// counts, rather than taking those of the messages after it.
+    #[cfg(unix)]
+    pub(crate) fn fds_dropped(&self) -> bool {
+        self.fds_dropped.load(Ordering::Acquire)
     }
 
     /// Runs `operation` as soon as the socket is readable.
@@ -173,6 +219,13 @@ pub(crate) trait PollSend: fmt::Debug + Send + Sync {
         buffers: &[IoSlice<'_>],
         #[cfg(unix)] fds: &[BorrowedFd<'_>],
     ) -> io::Result<usize>;
+
+    /// Whether a read of the socket was cut off in what came along with its bytes, as
+    /// [`RegisteredIo::fds_dropped`] tells, after which the connection isn't handed over.
+    #[cfg(all(target_os = "linux", feature = "handover"))]
+    fn fds_dropped(&self) -> bool {
+        false
+    }
 }
 
 impl<O> PollSend for RegisteredIo<O>
@@ -211,6 +264,11 @@ where
                 sent => return sent,
             }
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "handover"))]
+    fn fds_dropped(&self) -> bool {
+        RegisteredIo::fds_dropped(self)
     }
 }
 
@@ -475,6 +533,41 @@ type Owned = std::os::fd::OwnedFd;
 #[cfg(windows)]
 type Owned = std::os::windows::io::OwnedSocket;
 
+/// What one read of a socket took in.
+#[derive(Debug)]
+pub(crate) struct Recv {
+    /// How many bytes the read took in.
+    pub(crate) len: usize,
+    /// The file descriptors that came along with the bytes.
+    #[cfg(unix)]
+    pub(crate) fds: Vec<OwnedFd>,
+    /// Whether what came along with the bytes was cut off (`MSG_CTRUNC`), as when the kernel drops
+    /// the file descriptors that the process has no room for. Those of `fds` are then the first of
+    /// those that came.
+    #[cfg(unix)]
+    pub(crate) control_truncated: bool,
+}
+
+impl Recv {
+    /// A read of `len` bytes, with nothing along with them.
+    pub(crate) fn bytes(len: usize) -> Self {
+        Self {
+            len,
+            #[cfg(unix)]
+            fds: vec![],
+            #[cfg(unix)]
+            control_truncated: false,
+        }
+    }
+}
+
+/// The error of a message whose file descriptors the kernel dropped, and of a hand-over of a
+/// connection over a socket that it dropped some of, as [`RegisteredIo::fds_dropped`] tells.
+#[cfg(unix)]
+pub(crate) fn fds_dropped_error() -> io::Error {
+    io::Error::other("the kernel dropped file descriptors that came in over the socket")
+}
+
 /// The non-blocking operations of one family of socket: unix, TCP or a pipe.
 ///
 /// Every method here is one attempt at a syscall on a descriptor that is already non-blocking,
@@ -493,7 +586,7 @@ type Owned = std::os::windows::io::OwnedSocket;
 /// [`ReadHalf`]: crate::connection::socket::ReadHalf
 pub(crate) trait SocketOps: fmt::Debug + Send + Sync + 'static {
     /// Receives bytes, and on a unix socket the file descriptors that came with them.
-    fn recv(&self, source: &IoSource, buffer: &mut [u8]) -> RecvmsgResult;
+    fn recv(&self, source: &IoSource, buffer: &mut [u8]) -> io::Result<Recv>;
 
     /// Sends the bytes of `buffers`, in order, and on a unix socket `fds` along with them.
     fn send(
@@ -725,23 +818,23 @@ fn shutdown(source: &IoSource) -> io::Result<()> {
 }
 
 /// Receives bytes from a socket that carries no ancillary data of its own.
-fn recv(source: &IoSource, buffer: &mut [u8]) -> RecvmsgResult {
+fn recv(source: &IoSource, buffer: &mut [u8]) -> io::Result<Recv> {
     #[cfg(unix)]
     {
         let (read, _) = rustix::net::recv(source, buffer, rustix::net::RecvFlags::empty())?;
 
-        Ok((read, vec![]))
+        Ok(Recv::bytes(read))
     }
     #[cfg(windows)]
     {
         let socket = SockRef::from(source);
 
-        std::io::Read::read(&mut &*socket, buffer)
+        std::io::Read::read(&mut &*socket, buffer).map(Recv::bytes)
     }
     // rustix has no sockets on WASI, but a socket reads as any other descriptor does there.
     #[cfg(target_os = "wasi")]
     {
-        Ok(rustix::io::read(source, buffer)?)
+        Ok(Recv::bytes(rustix::io::read(source, buffer)?))
     }
 }
 

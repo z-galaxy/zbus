@@ -155,8 +155,11 @@ fn sasl_auth_id() -> Result<String> {
 #[cfg(all(test, unix, feature = "p2p"))]
 mod tests {
     use std::{
-        io::{self, Write},
-        os::{fd::BorrowedFd, unix::net::UnixStream},
+        io::{self, IoSlice, Write},
+        os::{
+            fd::{AsFd, BorrowedFd},
+            unix::net::UnixStream,
+        },
     };
 
     use futures_util::future::join;
@@ -165,11 +168,14 @@ mod tests {
 
     use super::*;
     use crate::{
-        Guid, Message,
+        Fd, Guid, Message,
         connection::socket::{BoxedSplit, Split},
         runtime::{
             Runtime,
-            io::{UnixOps, registered},
+            io::{
+                UnixOps, registered,
+                tests::{DropsOne, assert_fds_dropped},
+            },
             test_runtime::under_every_runtime,
         },
     };
@@ -298,6 +304,73 @@ mod tests {
             );
             assert_eq!(received, expected.as_bytes());
             assert!(authenticated.cap_unix_fd);
+        });
+    }
+
+    /// A message that the server sends along with the end of its side of the handshake, and whose
+    /// file descriptors the kernel drops some of, fails as any other such message does: the read
+    /// of the handshake notes that the kernel cut it off.
+    #[test]
+    #[timeout(15000)]
+    fn a_message_whose_descriptors_the_kernel_dropped_fails_after_the_handshake() {
+        under_every_runtime(|runtime| async move {
+            let (client, server) = UnixStream::pair().unwrap();
+            let guid = OwnedGuid::from(Guid::generate());
+            let (pipe, _) = io::pipe().unwrap();
+            let msg = Message::method_call("/", "Test")
+                .build(&(Fd::from(pipe.as_fd()), Fd::from(pipe.as_fd())))
+                .unwrap();
+
+            // A server that sends the message, and its descriptors, along with its answer, once it
+            // has read the whole of the client's side of the handshake.
+            let server = std::thread::spawn({
+                let guid = guid.clone();
+
+                move || {
+                    let mut received = vec![];
+                    while !received.ends_with(b"BEGIN\r\n") {
+                        let mut buffer = [0; 1024];
+                        let read = std::io::Read::read(&mut &server, &mut buffer).unwrap();
+                        assert_ne!(read, 0, "the client hung up halfway through the handshake");
+                        received.extend_from_slice(&buffer[..read]);
+                    }
+                    let answer = format!("OK {guid}\r\nAGREE_UNIX_FD\r\n");
+                    let bytes = [
+                        IoSlice::new(answer.as_bytes()),
+                        IoSlice::new(&msg.data()[..]),
+                    ];
+                    let fds: Vec<_> = msg.data().fds().iter().map(|fd| fd.as_fd()).collect();
+                    let sent = zocket::sendmsg(&server, &bytes, &fds).unwrap();
+                    assert_eq!(sent, answer.len() + msg.data().len());
+
+                    server
+                }
+            });
+
+            let client = Client::new(
+                registered(&runtime, client, DropsOne::default())
+                    .unwrap()
+                    .into(),
+                None,
+                Some(guid),
+                false,
+                None,
+            );
+            let mut authenticated = client.perform().await.unwrap();
+            let _server = server.join().unwrap();
+
+            let error = authenticated
+                .socket_read
+                .as_mut()
+                .unwrap()
+                .receive_message(
+                    0,
+                    &mut authenticated.already_received_bytes,
+                    &mut authenticated.already_received_fds,
+                )
+                .await
+                .unwrap_err();
+            assert_fds_dropped(&error);
         });
     }
 

@@ -7,9 +7,8 @@ use std::{
     io::{self, IoSlice},
 };
 
-use super::SocketOps;
+use super::{Recv, SocketOps};
 use crate::{
-    connection::socket::RecvmsgResult,
     fdo::ConnectionCredentials,
     runtime::{IoSource, Runtime},
 };
@@ -21,14 +20,18 @@ pub(crate) struct UnixOps;
 
 impl SocketOps for UnixOps {
     #[cfg(unix)]
-    fn recv(&self, source: &IoSource, buffer: &mut [u8]) -> RecvmsgResult {
+    fn recv(&self, source: &IoSource, buffer: &mut [u8]) -> io::Result<Recv> {
         let received = zocket::recvmsg(source, buffer)?;
 
-        Ok((received.len, received.fds))
+        Ok(Recv {
+            len: received.len,
+            fds: received.fds,
+            control_truncated: received.control_truncated,
+        })
     }
 
     #[cfg(windows)]
-    fn recv(&self, source: &IoSource, buffer: &mut [u8]) -> RecvmsgResult {
+    fn recv(&self, source: &IoSource, buffer: &mut [u8]) -> io::Result<Recv> {
         super::recv(source, buffer)
     }
 

@@ -11,7 +11,10 @@ use std::{
         fd::{AsFd, BorrowedFd, OwnedFd},
         unix::net::UnixStream,
     },
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use std::{
     io::{Read, Write},
@@ -20,11 +23,7 @@ use std::{
     sync::Arc,
 };
 #[cfg(all(target_os = "linux", feature = "handover"))]
-use std::{
-    pin::Pin,
-    sync::atomic::{AtomicBool, Ordering},
-    task::Poll,
-};
+use std::{pin::Pin, task::Poll};
 
 use ntest::timeout;
 
@@ -33,15 +32,12 @@ use socket2::{Domain, SockRef, Socket, Type};
 #[cfg(all(unix, any(feature = "default-rt", feature = "tokio")))]
 use super::unix_socket_address;
 #[cfg(unix)]
-use super::{Reader, SocketOps, UnixOps};
+use super::{Reader, Recv, SocketOps, UnixOps, fds_dropped_error};
 use super::{RegisteredIo, TcpOps};
 #[cfg(unix)]
 use crate::runtime::{Runtime, test_runtime::TestRuntime};
 #[cfg(unix)]
-use crate::{
-    Fd,
-    connection::socket::{ReadHalf, RecvmsgResult},
-};
+use crate::{Fd, connection::socket::ReadHalf};
 use crate::{
     Message,
     connection::socket::WriteHalf,
@@ -601,6 +597,97 @@ fn too_many_descriptors_that_no_header_counts_are_an_error() {
             }
         });
     }
+}
+
+/// Where the kernel drops file descriptors that come along with a read, the messages before the
+/// first one that then lacks some come out as ever, and that one fails with an error that says
+/// why, rather than as a message that counts more descriptors than came with it.
+#[cfg(unix)]
+#[test]
+#[timeout(15000)]
+fn a_message_whose_descriptors_the_kernel_dropped_fails() {
+    let pipe = pipe_with("");
+    let before = Message::method_call("/", "Test").build(&1u32).unwrap();
+    let lacking = Message::method_call("/", "Test")
+        .build(&(Fd::from(pipe.as_fd()), Fd::from(pipe.as_fd())))
+        .unwrap();
+    let bytes = [&before.data()[..], &lacking.data()[..]].concat();
+
+    under_every_runtime(|runtime| {
+        // Of the two descriptors that came with both messages, for the second, one is left.
+        let reads = VecDeque::from([(bytes.clone(), vec![pipe.try_clone().unwrap()])]);
+        let before = &before;
+
+        async move {
+            let (left, mut right) = UnixStream::pair().unwrap();
+            // The reads don't take this byte, so the socket stays readable for any runtime that
+            // waits for it to be before each read.
+            right.write_all(b"!").unwrap();
+            let mut receiver = Reader::new(half(&runtime, left, CutOff::new(reads)));
+
+            let received = receiver
+                .receive_message(0, &mut vec![], &mut vec![])
+                .await
+                .unwrap();
+            assert_eq!(&received.data()[..], &before.data()[..]);
+            let error = receiver
+                .receive_message(1, &mut vec![], &mut vec![])
+                .await
+                .unwrap_err();
+            assert_fds_dropped(&error);
+        }
+    });
+}
+
+/// Once the kernel dropped file descriptors that came along with a read, those that come with the
+/// reads after it are closed, as there is no telling which messages they are for: a message that
+/// lost some of its own fails, rather than take those of the message after it.
+#[cfg(unix)]
+#[test]
+#[timeout(15000)]
+fn the_descriptors_after_those_that_the_kernel_dropped_are_closed() {
+    let pipe = pipe_with("");
+    let lacking = Message::method_call("/", "Test")
+        .build(&(Fd::from(pipe.as_fd()), Fd::from(pipe.as_fd())))
+        .unwrap();
+    let next = Message::method_call("/", "Test")
+        .build(&Fd::from(pipe.as_fd()))
+        .unwrap();
+    let (start, end) = lacking.data().split_at(lacking.data().len() / 2);
+    let rest = [end, &next.data()[..]].concat();
+
+    under_every_runtime(|runtime| {
+        // The descriptor that comes with the next message is the only one of the read end of its
+        // pipe, so a write to the other end tells whether it was closed.
+        let (read_end, write_end) = std::io::pipe().unwrap();
+        // Of the two descriptors that came with the start of the first message, one is left, and
+        // that of the next message comes with the end of the first.
+        let reads = VecDeque::from([
+            (start.to_vec(), vec![pipe.try_clone().unwrap()]),
+            (rest.clone(), vec![read_end.into()]),
+        ]);
+
+        async move {
+            let (left, mut right) = UnixStream::pair().unwrap();
+            // The reads don't take this byte, so the socket stays readable for any runtime that
+            // waits for it to be before each read.
+            right.write_all(b"!").unwrap();
+            let mut receiver = Reader::new(half(&runtime, left, CutOff::new(reads)));
+
+            let error = receiver
+                .receive_message(0, &mut vec![], &mut vec![])
+                .await
+                .unwrap_err();
+
+            assert_fds_dropped(&error);
+            let error = (&write_end).write(b"!").unwrap_err();
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe,
+                "the descriptor of the next message is open",
+            );
+        }
+    });
 }
 
 /// What the handshake read past its end comes out first, and the rest from the socket after it,
@@ -1621,7 +1708,7 @@ struct Stalling(Scripted, Arc<AtomicBool>);
 
 #[cfg(all(target_os = "linux", feature = "handover"))]
 impl SocketOps for Stalling {
-    fn recv(&self, source: &IoSource, buffer: &mut [u8]) -> RecvmsgResult {
+    fn recv(&self, source: &IoSource, buffer: &mut [u8]) -> std::io::Result<Recv> {
         if self.0.0.lock().unwrap().is_empty() {
             self.1.store(true, Ordering::Relaxed);
 
@@ -1652,7 +1739,7 @@ struct Rooms(Scripted, Arc<Mutex<Vec<usize>>>);
 
 #[cfg(all(target_os = "linux", feature = "handover"))]
 impl SocketOps for Rooms {
-    fn recv(&self, source: &IoSource, buffer: &mut [u8]) -> RecvmsgResult {
+    fn recv(&self, source: &IoSource, buffer: &mut [u8]) -> std::io::Result<Recv> {
         self.1.lock().unwrap().push(buffer.len());
 
         self.0.recv(source, buffer)
@@ -1821,7 +1908,7 @@ pub(crate) struct Recording {
 
 #[cfg(unix)]
 impl SocketOps for Recording {
-    fn recv(&self, source: &IoSource, buffer: &mut [u8]) -> RecvmsgResult {
+    fn recv(&self, source: &IoSource, buffer: &mut [u8]) -> std::io::Result<Recv> {
         UnixOps.recv(source, buffer)
     }
 
@@ -1872,7 +1959,7 @@ impl Default for Trickle {
 
 #[cfg(unix)]
 impl SocketOps for Trickle {
-    fn recv(&self, source: &IoSource, buffer: &mut [u8]) -> RecvmsgResult {
+    fn recv(&self, source: &IoSource, buffer: &mut [u8]) -> std::io::Result<Recv> {
         let mut reads = self.reads.lock().unwrap();
         let len = buffer.len().min(self.sizes[*reads % self.sizes.len()]);
         let received = UnixOps.recv(source, &mut buffer[..len])?;
@@ -1907,10 +1994,10 @@ struct Scripted(Mutex<VecDeque<(Vec<u8>, Vec<OwnedFd>)>>);
 
 #[cfg(unix)]
 impl SocketOps for Scripted {
-    fn recv(&self, _source: &IoSource, buffer: &mut [u8]) -> RecvmsgResult {
+    fn recv(&self, _source: &IoSource, buffer: &mut [u8]) -> std::io::Result<Recv> {
         let mut reads = self.0.lock().unwrap();
         let Some((bytes, fds)) = reads.pop_front() else {
-            return Ok((0, vec![]));
+            return Ok(Recv::bytes(0));
         };
         let len = bytes.len().min(buffer.len());
         buffer[..len].copy_from_slice(&bytes[..len]);
@@ -1918,7 +2005,11 @@ impl SocketOps for Scripted {
             reads.push_front((bytes[len..].to_vec(), vec![]));
         }
 
-        Ok((len, fds))
+        Ok(Recv {
+            len,
+            fds,
+            control_truncated: false,
+        })
     }
 
     fn send(
@@ -1933,6 +2024,87 @@ impl SocketOps for Scripted {
     fn can_pass_unix_fd(&self) -> bool {
         true
     }
+}
+
+/// The operations of a [`Scripted`] socket whose first read is cut off in what came along with its
+/// bytes, as the kernel cuts off a read whose file descriptors it drops: the descriptors of that
+/// read of the script stand for the first of those that came.
+#[cfg(unix)]
+#[derive(Debug)]
+struct CutOff(Scripted, AtomicBool);
+
+#[cfg(unix)]
+impl CutOff {
+    /// The reads of `script`, the first of them cut off.
+    fn new(script: VecDeque<(Vec<u8>, Vec<OwnedFd>)>) -> Self {
+        Self(Scripted(Mutex::new(script)), AtomicBool::new(false))
+    }
+}
+
+#[cfg(unix)]
+impl SocketOps for CutOff {
+    fn recv(&self, source: &IoSource, buffer: &mut [u8]) -> std::io::Result<Recv> {
+        let mut recv = self.0.recv(source, buffer)?;
+        recv.control_truncated = !self.1.swap(true, Ordering::Relaxed);
+
+        Ok(recv)
+    }
+
+    fn send(
+        &self,
+        source: &IoSource,
+        buffers: &[IoSlice<'_>],
+        fds: &[BorrowedFd<'_>],
+    ) -> std::io::Result<usize> {
+        self.0.send(source, buffers, fds)
+    }
+
+    fn can_pass_unix_fd(&self) -> bool {
+        true
+    }
+}
+
+/// The operations of a unix socket whose first read that brings file descriptors drops the last of
+/// them, and is cut off in what came along with its bytes, as the kernel cuts off a read that
+/// brings more descriptors than the process has room for.
+#[cfg(all(unix, feature = "p2p"))]
+#[derive(Debug, Default)]
+pub(crate) struct DropsOne(AtomicBool);
+
+#[cfg(all(unix, feature = "p2p"))]
+impl SocketOps for DropsOne {
+    fn recv(&self, source: &IoSource, buffer: &mut [u8]) -> std::io::Result<Recv> {
+        let mut recv = UnixOps.recv(source, buffer)?;
+        if !recv.fds.is_empty() && !self.0.swap(true, Ordering::Relaxed) {
+            let _ = recv.fds.pop();
+            recv.control_truncated = true;
+        }
+
+        Ok(recv)
+    }
+
+    fn send(
+        &self,
+        source: &IoSource,
+        buffers: &[IoSlice<'_>],
+        fds: &[BorrowedFd<'_>],
+    ) -> std::io::Result<usize> {
+        UnixOps.send(source, buffers, fds)
+    }
+
+    fn can_pass_unix_fd(&self) -> bool {
+        true
+    }
+}
+
+/// Asserts that `error` is that of a message whose file descriptors the kernel dropped, or of a
+/// hand-over of a connection over a socket that it dropped some of.
+#[cfg(unix)]
+pub(crate) fn assert_fds_dropped(error: &crate::Error) {
+    let crate::Error::InputOutput(e) = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(e.to_string(), fds_dropped_error().to_string(), "{error:?}");
 }
 
 /// The read end of a pipe that holds `contents`, and nothing after them.
