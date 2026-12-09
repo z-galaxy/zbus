@@ -15,14 +15,14 @@ impl ConnectionCredentials {
     /// connected, with no connection over the socket and no runtime. The credentials are:
     ///
     /// * the user ID of the peer,
-    /// * on Linux and Android, its process ID, unless its process has none in the PID namespace of
-    ///   this one,
+    /// * its process ID, unless the socket doesn't tell it, as on DragonFly, on FreeBSD before 13,
+    ///   and on Apple's platforms once the peer closed its end, or its process has none in the PID
+    ///   namespace of this one,
     /// * on Linux 6.5 and later, a file descriptor that pins its process ([`Self::process_fd`]),
     ///   unless the kernel has none to give, as before Linux 6.16 for a process that has exited,
     /// * on Linux 4.13 and later, its groups, those that its process had as it connected.
     ///
-    /// On macOS and the BSDs, the socket tells the user ID alone. On Linux before 4.13 and on
-    /// Android, it doesn't tell the groups, so the credentials leave them out:
+    /// Elsewhere, the socket doesn't tell the groups, so the credentials leave them out:
     /// [`Self::unix_group_ids`] is `None`.
     ///
     /// The call only asks the socket, and doesn't block.
@@ -56,8 +56,7 @@ impl ConnectionCredentials {
 #[cfg(any(
     target_os = "android",
     target_os = "linux",
-    target_os = "macos",
-    target_os = "ios",
+    target_vendor = "apple",
     target_os = "freebsd",
     target_os = "dragonfly",
     target_os = "openbsd",
@@ -66,8 +65,6 @@ impl ConnectionCredentials {
 fn socket_credentials(fd: BorrowedFd<'_>) -> io::Result<ConnectionCredentials> {
     let peer = zocket::peer_credentials(fd)?;
     let creds = ConnectionCredentials::default().set_unix_user_id(peer.uid);
-
-    #[cfg(any(target_os = "android", target_os = "linux"))]
     let creds = match peer.pid {
         Some(pid) => creds.set_process_id(pid),
         None => creds,
@@ -105,8 +102,7 @@ fn socket_credentials(fd: BorrowedFd<'_>) -> io::Result<ConnectionCredentials> {
 #[cfg(not(any(
     target_os = "android",
     target_os = "linux",
-    target_os = "macos",
-    target_os = "ios",
+    target_vendor = "apple",
     target_os = "freebsd",
     target_os = "dragonfly",
     target_os = "openbsd",
