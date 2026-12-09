@@ -59,6 +59,11 @@ fn socket_credentials(fd: BorrowedFd<'_>) -> io::Result<ConnectionCredentials> {
     #[cfg(any(target_os = "android", target_os = "linux"))]
     {
         let ucred = peer_ucred(fd)?;
+        // Where the socket holds no credentials of a peer, the kernel tells a user ID of -1, which
+        // no process has, rather than fail as `getpeereid(3)` does on the BSDs.
+        if ucred.uid == libc::uid_t::MAX {
+            return Err(no_peer(fd));
+        }
         creds = creds.set_unix_user_id(ucred.uid);
         // The kernel gives 0 for a peer whose process has no ID in the PID namespace of the caller,
         // which names no process here. Its process descriptor, below, still does.
@@ -186,6 +191,34 @@ fn peer_ucred(fd: BorrowedFd<'_>) -> io::Result<libc::ucred> {
     Ok(ucred)
 }
 
+/// The error for the socket `fd`, which holds no credentials of a peer, as FreeBSD's
+/// `getpeereid(3)` has it: `ENOTCONN` for a socket that connects to its peer, such as a stream
+/// socket, which isn't connected then, and `EINVAL` for a socket of datagrams.
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn no_peer(fd: BorrowedFd<'_>) -> io::Error {
+    use std::os::fd::AsRawFd;
+
+    let mut kind: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `kind` has room for the `len` bytes that `SO_TYPE` fills in, and `fd` stays open for
+    // as long as the call lasts.
+    let ret = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            std::ptr::from_mut(&mut kind).cast(),
+            &mut len,
+        )
+    };
+    let errno = match kind {
+        libc::SOCK_STREAM | libc::SOCK_SEQPACKET if ret == 0 => libc::ENOTCONN,
+        _ => libc::EINVAL,
+    };
+
+    io::Error::from_raw_os_error(errno)
+}
+
 /// The groups that the process of the peer of the socket `fd` had as it connected, from
 /// `SO_PEERGROUPS`, with `gid`, its primary group, numerically sorted as the D-Bus specification
 /// requires them: none if the kernel is older than 4.13, which has no such option, or holds no
@@ -265,6 +298,34 @@ mod tests {
         let error = ConnectionCredentials::from_socket(&read).unwrap_err();
 
         assert_eq!(error.raw_os_error(), Some(libc::ENOTSOCK), "{error}");
+    }
+
+    /// A socket that isn't connected holds no credentials of a peer, nor does a socket of
+    /// datagrams that `connect(2)` connected, which keeps none of its peer: there are none to tell,
+    /// where the kernel tells a user and a group of -1.
+    #[test]
+    fn a_socket_with_no_peer_has_no_credentials() {
+        use std::os::{
+            fd::{FromRawFd, OwnedFd},
+            linux::net::SocketAddrExt,
+            unix::net::{SocketAddr, UnixDatagram},
+        };
+
+        // SAFETY: The call has no preconditions.
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: The call opened `fd` for this process, and nothing else owns it.
+        let unconnected = unsafe { OwnedFd::from_raw_fd(fd) };
+        let error = ConnectionCredentials::from_socket(&unconnected).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOTCONN), "{error}");
+
+        let name = format!("zbus-credentials-{}", std::process::id());
+        let address = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+        let _server = UnixDatagram::bind_addr(&address).unwrap();
+        let client = UnixDatagram::unbound().unwrap();
+        client.connect_addr(&address).unwrap();
+        let error = ConnectionCredentials::from_socket(&client).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EINVAL), "{error}");
     }
 
     /// The credentials of the peer of a socket that no connection runs over are those that a
