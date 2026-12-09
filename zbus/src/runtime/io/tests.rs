@@ -101,6 +101,27 @@ fn file_descriptors_cross_a_unix_socket() {
     });
 }
 
+/// The file descriptors that come in over a unix socket are close-on-exec, so that no program that
+/// the process executes inherits them.
+#[cfg(unix)]
+#[test]
+#[timeout(15000)]
+fn file_descriptors_come_in_close_on_exec() {
+    under_every_runtime(|runtime| async move {
+        let (left, right) = UnixStream::pair().unwrap();
+        let mut sender = half(&runtime, left, UnixOps);
+        let receiver = half(&runtime, right, UnixOps);
+        let (read_end, _write_end) = std::io::pipe().unwrap();
+
+        sender.sendmsg(b"!", &[read_end.as_fd()]).await.unwrap();
+        let (_, fds) = receiver.recv(&mut [0; 1]).await.unwrap();
+
+        assert_eq!(fds.len(), 1, "the descriptor did not come with the byte");
+        let flags = rustix::io::fcntl_getfd(&fds[0]).unwrap();
+        assert!(flags.contains(rustix::io::FdFlags::CLOEXEC), "{flags:?}");
+    });
+}
+
 /// A batch of messages goes in writes of several, each of which starts at a message, and a
 /// message with file descriptors goes in one of its own, which they go with. Each message comes
 /// out of the other end in order, with its own descriptors and no others.

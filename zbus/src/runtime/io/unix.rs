@@ -161,7 +161,7 @@ fn fd_recvmsg(fd: BorrowedFd<'_>, buffer: &mut [u8]) -> RecvmsgResult {
     // are still unread in it makes a read fail with ECONNRESET instead, but only once the reads
     // before it took all that the peer sent, and the reads after it read nothing: that is the
     // end of the input too, with nothing lost.
-    let msg = match recvmsg(fd, &mut iov, &mut ancillary, RecvFlags::empty()) {
+    let msg = match recvmsg(fd, &mut iov, &mut ancillary, RECV_FLAGS) {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         Err(e) if e == rustix::io::Errno::CONNRESET => return Ok((0, vec![])),
         msg => msg?,
@@ -186,9 +186,42 @@ fn fd_recvmsg(fd: BorrowedFd<'_>, buffer: &mut [u8]) -> RecvmsgResult {
             }
         }
     }
+    // Where the read can't make them close-on-exec, they are made so right after it: a program
+    // that another thread executes in between still inherits them.
+    if RECV_FLAGS.is_empty() {
+        for fd in &fds {
+            // This fails only for a descriptor that isn't open, and these are.
+            let _ = rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC);
+        }
+    }
 
     Ok((msg.bytes, fds))
 }
+
+/// The flags of every read of a unix socket: the file descriptors that come along with the bytes
+/// are close-on-exec, so that no program that the process executes inherits them, where the
+/// platform can receive them so.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+const RECV_FLAGS: RecvFlags = RecvFlags::CMSG_CLOEXEC;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))
+))]
+const RECV_FLAGS: RecvFlags = RecvFlags::empty();
 
 #[cfg(unix)]
 fn fd_sendmsg(
