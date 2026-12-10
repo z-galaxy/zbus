@@ -15,18 +15,14 @@
 #![cfg(unix)]
 
 use std::{
-    io::{self, IoSlice, IoSliceMut},
-    mem::{self, MaybeUninit},
+    io::{self, IoSlice},
+    mem,
     os::{
         fd::{AsFd, BorrowedFd, OwnedFd},
         unix::net::UnixStream,
     },
 };
 
-use rustix::net::{
-    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
-    SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
-};
 use zbus::{
     Fd, Guid,
     connection::handshake::{AuthMechanism, Command},
@@ -223,18 +219,10 @@ impl Client {
     fn recv(&mut self, max: usize) -> io::Result<usize> {
         let have = self.bytes.len();
         self.bytes.resize(have + max, 0);
-        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];
-        let mut control = RecvAncillaryBuffer::new(&mut space);
-        let mut buffers = [IoSliceMut::new(&mut self.bytes[have..])];
-        let received = recvmsg(&self.socket, &mut buffers, &mut control, RECV_FLAGS);
-        let read = received.as_ref().map_or(0, |received| received.bytes);
+        let received = zocket::recvmsg(&self.socket, &mut self.bytes[have..]);
+        let read = received.as_ref().map_or(0, |received| received.len);
         self.bytes.truncate(have + read);
-        received?;
-        for msg in control.drain() {
-            if let RecvAncillaryMessage::ScmRights(fds) = msg {
-                self.fds.extend(fds);
-            }
-        }
+        self.fds.extend(received?.fds);
 
         Ok(read)
     }
@@ -254,19 +242,9 @@ impl Client {
     fn write(&mut self, bytes: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<()> {
         let mut written = 0;
         while written < bytes.len() {
-            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];
-            let mut control = SendAncillaryBuffer::new(&mut space);
-            if written == 0
-                && !fds.is_empty()
-                && !control.push(SendAncillaryMessage::ScmRights(fds))
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "too many file descriptors",
-                ));
-            }
+            let fds = if written == 0 { fds } else { &[] };
             let buffers = [IoSlice::new(&bytes[written..])];
-            written += sendmsg(&self.socket, &buffers, &mut control, SEND_FLAGS)?;
+            written += zocket::sendmsg(&self.socket, &buffers, fds)?;
         }
 
         Ok(())
@@ -301,21 +279,3 @@ const MIN_MESSAGE_SIZE: usize = 16;
 /// zero-filled before each read, however much comes, and a header can announce a message of up to
 /// 128 MiB.
 const READ_MAX: usize = 64 * 1024;
-
-/// The most file descriptors that come with one read: the most that Linux passes in one write
-/// (`SCM_MAX_FD`).
-const MAX_FDS: usize = 253;
-
-/// The flags of each read: the file descriptors that come with it are closed on `exec`, where the
-/// platform has the flag for that.
-#[cfg(not(target_vendor = "apple"))]
-const RECV_FLAGS: RecvFlags = RecvFlags::CMSG_CLOEXEC;
-#[cfg(target_vendor = "apple")]
-const RECV_FLAGS: RecvFlags = RecvFlags::empty();
-
-/// The flags of each write: a write to a client that hung up fails, rather than raising a signal,
-/// where the platform has the flag for that.
-#[cfg(not(target_vendor = "apple"))]
-const SEND_FLAGS: SendFlags = SendFlags::NOSIGNAL;
-#[cfg(target_vendor = "apple")]
-const SEND_FLAGS: SendFlags = SendFlags::empty();

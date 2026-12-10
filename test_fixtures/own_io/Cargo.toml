@@ -14,11 +14,14 @@ description = "A server that does its own I/O with the core features of zbus, fo
 # Only the part of the D-Bus API that needs no connection. The server is built on it alone, to
 # show that a program that does its own I/O needs nothing else.
 zbus = { path = "../../zbus", default-features = false, features = ["core", "core-p2p"] }
-rustix = { workspace = true }
+# The reads and writes of the socket, with the file descriptors that go along with the bytes.
+zocket = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 # The client of the test: a connection to the server, as to a bus.
 zbus = { path = "../../zbus", default-features = false, features = ["default-rt"] }
+# The test checks the user ID that the server tells the client against the one that rustix gets.
+rustix = { workspace = true }
 
 [lints]
 workspace = true
