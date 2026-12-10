@@ -819,13 +819,7 @@ fn shutdown(source: &IoSource) -> io::Result<()> {
 
 /// Receives bytes from a socket that carries no ancillary data of its own.
 fn recv(source: &IoSource, buffer: &mut [u8]) -> io::Result<Recv> {
-    #[cfg(unix)]
-    {
-        let (read, _) = rustix::net::recv(source, buffer, rustix::net::RecvFlags::empty())?;
-
-        Ok(Recv::bytes(read))
-    }
-    #[cfg(windows)]
+    #[cfg(not(target_os = "wasi"))]
     {
         let socket = SockRef::from(source);
 
@@ -840,17 +834,13 @@ fn recv(source: &IoSource, buffer: &mut [u8]) -> io::Result<Recv> {
 
 /// Sends the bytes of `buffers` over a socket that carries no ancillary data of its own.
 fn send(source: &IoSource, buffers: &[IoSlice<'_>]) -> io::Result<usize> {
+    // zocket sends with `MSG_NOSIGNAL` where the platform has it, which makes a write to a peer
+    // that has gone away an error rather than a signal.
     #[cfg(unix)]
     {
-        let mut control = rustix::net::SendAncillaryBuffer::default();
-
-        Ok(rustix::net::sendmsg(
-            source,
-            buffers,
-            &mut control,
-            SEND_FLAGS,
-        )?)
+        zocket::sendmsg(source, buffers, &[])
     }
+    // Windows raises no such signal.
     #[cfg(windows)]
     {
         let socket = SockRef::from(source);
@@ -864,32 +854,3 @@ fn send(source: &IoSource, buffers: &[IoSlice<'_>]) -> io::Result<usize> {
         Ok(rustix::io::writev(source, buffers)?)
     }
 }
-
-/// The flags every send zbus makes on a socket carries.
-///
-/// `MSG_NOSIGNAL` makes a write to a peer that has gone away an error rather than a signal.
-/// Apple's platforms have it from macOS 11 and iOS 14 on, though rustix doesn't name it there, and
-/// their earlier releases ignore it. Redox has no such flag, so a send there goes without it.
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "visionos",
-        target_os = "watchos",
-        target_os = "redox"
-    ))
-))]
-const SEND_FLAGS: rustix::net::SendFlags = rustix::net::SendFlags::NOSIGNAL;
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "tvos",
-    target_os = "visionos",
-    target_os = "watchos"
-))]
-const SEND_FLAGS: rustix::net::SendFlags =
-    rustix::net::SendFlags::from_bits_retain(libc::MSG_NOSIGNAL as u32);
-#[cfg(target_os = "redox")]
-const SEND_FLAGS: rustix::net::SendFlags = rustix::net::SendFlags::empty();
