@@ -9,7 +9,6 @@ use std::{
 };
 
 use own_io_fixture::{ECHO_INTERFACE, UNIQUE_NAME};
-use rustix::process::geteuid;
 use zbus::{Connection, connection::Builder, fdo::ConnectionCredentials};
 
 /// The client gets its unique name, pings the server, gets its own credentials, and has a file
@@ -36,7 +35,9 @@ fn a_zbus_client_talks_to_a_server_that_does_its_own_io() {
 
         let reply = call_bus(&conn, "GetConnectionCredentials", UNIQUE_NAME).await;
         let credentials: ConnectionCredentials = reply.body().deserialize().unwrap();
-        assert_eq!(credentials.unix_user_id(), Some(geteuid().as_raw()));
+        // SAFETY: The call has no preconditions, and always succeeds.
+        let uid = unsafe { libc::geteuid() };
+        assert_eq!(credentials.unix_user_id(), Some(uid));
         // `ConnectionCredentials::from_socket` tells the process ID on Linux and Android only.
         #[cfg(any(target_os = "linux", target_os = "android"))]
         assert_eq!(credentials.process_id(), Some(std::process::id()));

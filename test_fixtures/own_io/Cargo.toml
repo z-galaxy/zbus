@@ -20,8 +20,9 @@ zocket = { workspace = true }
 [target.'cfg(unix)'.dev-dependencies]
 # The client of the test: a connection to the server, as to a bus.
 zbus = { path = "../../zbus", default-features = false, features = ["default-rt"] }
-# The test checks the user ID that the server tells the client against the one that rustix gets.
-rustix = { workspace = true }
+# The test checks the user ID that the server tells the client against the one that the C library
+# gives.
+libc = { workspace = true }
 
 [lints]
 workspace = true

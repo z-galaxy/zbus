@@ -16,7 +16,6 @@ fn issue_813() {
     // 1 FD each. Before a fix for this issue, the server handshake would fail with an
     // `Unexpected FDs during handshake` error.
     use futures_util::try_join;
-    use rustix::process::geteuid;
     use std::{
         os::{fd::AsFd, unix::net::UnixStream},
         vec,
@@ -71,9 +70,11 @@ fn issue_813() {
             Result::<()>::Ok(())
         };
         let client = async move {
+            // SAFETY: The call has no preconditions, and always succeeds.
+            let uid = unsafe { libc::geteuid() };
             let commands = format!(
                 "\0AUTH EXTERNAL {}\r\nNEGOTIATE_UNIX_FD\r\nBEGIN\r\n",
-                hex::encode(geteuid().as_raw().to_string())
+                hex::encode(uid.to_string())
             );
             let mut bytes: Vec<u8> = commands.bytes().collect();
             let fd = std::io::stdin();

@@ -2617,7 +2617,7 @@ mod tests {
             Runtime,
             io::{
                 Reader, RegisteredIo, UnixOps, registered,
-                tests::{DropsOne, assert_fds_dropped},
+                tests::{DropsOne, assert_fds_dropped, unread_len},
             },
             test_runtime::{AbortingRuntime, GatedRuntime, TestRuntime, under_every_runtime},
         },
@@ -2922,7 +2922,7 @@ mod tests {
                     .flat_map(|msg| msg.data().to_vec())
                     .collect();
                 (&peer).write_all(&rest).unwrap();
-                wait_until(|| rustix::io::ioctl_fionread(&probe).unwrap() == 0);
+                wait_until(|| unread_len(&probe) == 0);
                 for sent in &msgs[..taken] {
                     let received = stream.next().await.unwrap().unwrap();
                     assert_eq!(&received.data()[..], &sent.data()[..]);
@@ -2991,7 +2991,7 @@ mod tests {
                 wait_until(|| conn.inner.msg_receiver.len() == 2);
                 // The descriptors go with the first bytes of a message, as D-Bus has it.
                 send_with_fds(&peer, &msgs[2].data()[..20], &fds[2]);
-                wait_until(|| rustix::io::ioctl_fionread(&probe).unwrap() == 0);
+                wait_until(|| unread_len(&probe) == 0);
 
                 let handover = stream.hand_over().await.unwrap();
 
@@ -3175,7 +3175,7 @@ mod tests {
 
             // The descriptors go with the first bytes of the message, as D-Bus has it.
             send_with_fds(&peer, &msg.data()[..20], &fds);
-            wait_until(|| rustix::io::ioctl_fionread(&probe).unwrap() == 0);
+            wait_until(|| unread_len(&probe) == 0);
             let handover = stream.hand_over().await.unwrap();
 
             assert_eq!(unread(&handover), &msg.data()[..20]);
@@ -3572,7 +3572,7 @@ mod tests {
             let start = &msg.data()[..msg.data().len() / 2];
             let fds: Vec<_> = msg.data().fds().iter().map(|fd| fd.as_fd()).collect();
             zocket::sendmsg(&peer, &[IoSlice::new(start)], &fds).unwrap();
-            wait_until(|| rustix::io::ioctl_fionread(&probe).unwrap() == 0);
+            wait_until(|| unread_len(&probe) == 0);
             released.open();
 
             let error = handing_over.await.unwrap_err();
@@ -4073,7 +4073,7 @@ mod tests {
             (&peer).write_all(&sent).unwrap();
             let received = stream.next().await.unwrap().unwrap();
             assert_eq!(&received.data()[..], &msgs[0].data()[..]);
-            wait_until(|| rustix::io::ioctl_fionread(&probe).unwrap() == 0);
+            wait_until(|| unread_len(&probe) == 0);
             let handover = stream.hand_over().await.unwrap();
 
             assert_eq!(unread(&handover), &msgs[1].data()[..10]);
@@ -5165,7 +5165,7 @@ mod tests {
             ];
             send_with_fds(&peer, &msgs[0].data()[..], &[pipes[0].as_fd()]);
             send_with_fds(&peer, &msgs[1].data()[..20], &[pipes[1].as_fd()]);
-            wait_until(|| rustix::io::ioctl_fionread(&probe).unwrap() == 0);
+            wait_until(|| unread_len(&probe) == 0);
             let mut handover = stream.hand_over().await.unwrap();
             handover.unique_name = Some(UNIQUE_NAME.try_into().unwrap());
             let left = unread(&handover);
@@ -5476,7 +5476,7 @@ mod tests {
         let received = stream.next().await.unwrap().unwrap();
         assert_eq!(&received.data()[..], &whole.data()[..]);
         // The reader waits for the rest of the message.
-        wait_until(|| rustix::io::ioctl_fionread(&probe).unwrap() == 0);
+        wait_until(|| unread_len(&probe) == 0);
 
         let handover = stream.hand_over().await.unwrap();
 
@@ -5524,7 +5524,7 @@ mod tests {
 
         // The connection that took over is handed over in turn, in the middle of a message too.
         (&peer).write_all(&cut.data()[..at]).unwrap();
-        wait_until(|| rustix::io::ioctl_fionread(&probe).unwrap() == 0);
+        wait_until(|| unread_len(&probe) == 0);
         let handover = stream.hand_over().await.unwrap();
         assert_eq!(unread(&handover), &cut.data()[..at]);
         assert!(
@@ -5577,7 +5577,7 @@ mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         let probe = server.try_clone().unwrap();
         // The client's side of the handshake, all at once, which the server takes as it comes.
-        let id = hex::encode(rustix::process::geteuid().as_raw().to_string());
+        let id = hex::encode(crate::process::geteuid().to_string());
         let commands = format!("\0AUTH EXTERNAL {id}\r\nNEGOTIATE_UNIX_FD\r\nBEGIN\r\n");
         (&client).write_all(commands.as_bytes()).unwrap();
         let guid = Guid::generate();
@@ -5812,7 +5812,7 @@ mod tests {
     where
         F: Future<Output = Result<()>>,
     {
-        while rustix::io::ioctl_fionread(peer).unwrap() == 0 {
+        while unread_len(peer) == 0 {
             let sent = futures_lite::future::poll_once(sending.as_mut()).await;
             assert!(
                 sent.is_none(),
@@ -5858,7 +5858,9 @@ mod tests {
         );
         let msg = signal(1);
         peer.send(&msg).await.unwrap();
-        rustix::io::ioctl_fionbio(&socket, false).unwrap();
+        socket2::SockRef::from(&socket)
+            .set_nonblocking(false)
+            .unwrap();
         let mut received = vec![0; msg.data().len()];
         (&socket).read_exact(&mut received).unwrap();
         assert_eq!(received, &msg.data()[..]);

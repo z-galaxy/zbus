@@ -115,9 +115,7 @@ fn socket_credentials(_fd: BorrowedFd<'_>) -> io::Result<ConnectionCredentials> 
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use std::os::unix::net::UnixStream;
-
-    use rustix::process::{getegid, geteuid, getgroups};
+    use std::{os::unix::net::UnixStream, ptr};
 
     use crate::fdo::ConnectionCredentials;
 
@@ -200,16 +198,27 @@ mod tests {
     /// Asserts that `credentials` are those of this process, as the peer of a socket pair that it
     /// made has them.
     fn assert_ours(credentials: &ConnectionCredentials) {
-        assert_eq!(credentials.unix_user_id(), Some(geteuid().as_raw()));
+        assert_eq!(credentials.unix_user_id(), Some(crate::process::geteuid()));
         assert_eq!(credentials.process_id(), Some(std::process::id()));
-        let mut groups: Vec<_> = getgroups()
-            .unwrap()
-            .into_iter()
-            .map(|group| group.as_raw())
-            .chain([getegid().as_raw()])
-            .collect();
+        assert_eq!(credentials.unix_group_ids(), Some(&groups()));
+    }
+
+    /// The groups of the process, sorted: its supplementary groups and its effective group, which
+    /// can be among them.
+    fn groups() -> Vec<u32> {
+        // SAFETY: With a size of 0, the call only counts the groups, and writes none.
+        let count = unsafe { libc::getgroups(0, ptr::null_mut()) };
+        assert!(count >= 0, "{}", std::io::Error::last_os_error());
+        let mut groups = vec![0; usize::try_from(count).unwrap()];
+        // SAFETY: `groups` has room for `count` groups, as many as the call writes at most.
+        let count = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+        assert!(count >= 0, "{}", std::io::Error::last_os_error());
+        groups.truncate(usize::try_from(count).unwrap());
+        // SAFETY: The call has no preconditions, and always succeeds.
+        groups.push(unsafe { libc::getegid() });
         groups.sort_unstable();
         groups.dedup();
-        assert_eq!(credentials.unix_group_ids(), Some(&groups));
+
+        groups
     }
 }

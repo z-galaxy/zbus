@@ -1037,7 +1037,7 @@ dependencies = [
 name = "own_io_fixture"
 version = "0.0.0"
 dependencies = [
- "rustix",
+ "libc",
  "zbus",
  "zocket",
 ]

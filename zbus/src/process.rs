@@ -56,6 +56,15 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn effective_user_id() {
-        assert_eq!(super::geteuid(), rustix::process::geteuid().as_raw());
+        // The kernel lists the real, effective, saved and filesystem user IDs of the process, in
+        // that order, on the line of its status that starts with `Uid:`.
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let ids = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))
+            .expect("the status of the process has no user IDs");
+        let effective = ids.split_whitespace().nth(1).unwrap();
+
+        assert_eq!(super::geteuid(), effective.parse::<u32>().unwrap());
     }
 }
