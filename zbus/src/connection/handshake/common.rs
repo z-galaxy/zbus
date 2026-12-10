@@ -117,7 +117,7 @@ impl Common {
         let mut n_received_commands = 0;
         'outer: loop {
             while let Some(lf_index) = self.recv_buffer.iter().position(|b| *b == b'\n') {
-                if self.recv_buffer[lf_index - 1] != b'\r' {
+                if lf_index == 0 || self.recv_buffer[lf_index - 1] != b'\r' {
                     return Err(Error::Handshake("Invalid line ending in handshake".into()));
                 }
 
