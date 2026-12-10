@@ -227,11 +227,6 @@ bitflags.workspace = true
 socket2.workspace = true
 libc.workspace = true
 
-# Tests check what zbus gets from the system against what rustix gets, and make the system calls
-# that zbus has no use for itself.
-[target.'cfg(unix)'.dev-dependencies]
-rustix.workspace = true
-
 # WASI is not among the targets: docs.rs builds with every feature on, and the `tokio` one needs
 # `--cfg tokio_unstable` to build for WASI.
 [package.metadata.docs.rs]

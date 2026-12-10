@@ -2103,7 +2103,6 @@ dependencies = [
  "ordered-stream",
  "polling",
  "ron",
- "rustix",
  "serde",
  "serde_bytes",
  "serde_json",
