@@ -111,20 +111,9 @@ fn send_with_fds(
     bytes: &[u8],
     fds: &[std::os::fd::BorrowedFd<'_>],
 ) -> std::io::Result<()> {
-    use std::{io::IoSlice, mem::MaybeUninit};
+    use std::io::IoSlice;
 
-    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
-
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
-    let mut ancillary = SendAncillaryBuffer::new(&mut space);
-    assert!(ancillary.push(SendAncillaryMessage::ScmRights(fds)));
-
-    let sent = sendmsg(
-        socket,
-        &[IoSlice::new(bytes)],
-        &mut ancillary,
-        SendFlags::empty(),
-    )?;
+    let sent = zocket::sendmsg(socket, &[IoSlice::new(bytes)], fds)?;
     assert_eq!(
         sent,
         bytes.len(),
