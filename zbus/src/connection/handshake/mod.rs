@@ -276,4 +276,49 @@ mod tests {
             .unwrap();
         crate::utils::block_on(server.perform()).unwrap();
     }
+
+    /// A line feed that no carriage return precedes is an invalid line ending wherever the next
+    /// command begins: as the first byte of a client, or right after a line of its commands.
+    #[test]
+    #[timeout(15000)]
+    fn line_feed_without_carriage_return() {
+        let invalid_line_ending = "D-Bus handshake failed: Invalid line ending in handshake";
+        for commands in [&b"\n"[..], &b"\0AUTH EXTERNAL\r\n\nBEGIN\r\n"[..]] {
+            let error = server_greeted_with(commands).unwrap_err();
+
+            assert_eq!(error.to_string(), invalid_line_ending, "{commands:?}");
+        }
+    }
+
+    /// The client fails its handshake the same way when the first byte of the server's answer is a
+    /// line feed that no carriage return precedes.
+    #[test]
+    #[timeout(15000)]
+    fn line_feed_without_carriage_return_from_the_server() {
+        let (client, mut server) = create_async_socket_pair();
+        crate::utils::block_on(server.write_all(b"\n")).unwrap();
+
+        let client = Client::new(client.into(), None, None, false, None);
+        let error = crate::utils::block_on(client.perform()).unwrap_err();
+
+        let invalid_line_ending = "D-Bus handshake failed: Invalid line ending in handshake";
+        assert_eq!(error.to_string(), invalid_line_ending);
+    }
+
+    /// The handshake of a server whose client has already sent `commands`.
+    fn server_greeted_with(commands: &[u8]) -> Result<Authenticated> {
+        let (mut client, server) = create_async_socket_pair();
+        crate::utils::block_on(client.write_all(commands)).unwrap();
+
+        let server = Server::new(
+            server.into(),
+            Guid::generate().into(),
+            Some(geteuid().as_raw()),
+            None,
+            None,
+        )
+        .unwrap();
+
+        crate::utils::block_on(server.perform())
+    }
 }
