@@ -129,4 +129,4 @@ zcheapstr = { version = "1.3.0", features = ["serde"] }
 zoter = { version = "0.2.0", default-features = false }
 # The reads and writes of unix sockets, with the file descriptors and credentials that go along
 # with the bytes, and the credentials of the peer of a socket.
-zocket = "0.1.0"
+zocket = "0.2.0"
