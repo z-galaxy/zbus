@@ -234,11 +234,11 @@ async fn self_credentials() -> io::Result<ConnectionCredentials> {
 
     #[cfg(unix)]
     let creds = {
-        use rustix::process::{getegid, geteuid};
+        use crate::process::{getegid, geteuid};
 
         creds
-            .set_unix_user_id(geteuid().as_raw())
-            .add_unix_group_id(getegid().as_raw())
+            .set_unix_user_id(geteuid())
+            .add_unix_group_id(getegid())
     };
     #[cfg(windows)]
     let creds = {
