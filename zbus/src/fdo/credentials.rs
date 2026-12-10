@@ -64,9 +64,9 @@ impl ConnectionCredentials {
 ))]
 fn socket_credentials(fd: BorrowedFd<'_>) -> io::Result<ConnectionCredentials> {
     let peer = zocket::peer_credentials(fd)?;
-    let creds = ConnectionCredentials::default().set_unix_user_id(peer.uid);
+    let creds = ConnectionCredentials::default().set_unix_user_id(peer.uid.as_raw());
     let creds = match peer.pid {
-        Some(pid) => creds.set_process_id(pid),
+        Some(pid) => creds.set_process_id(pid.as_raw()),
         None => creds,
     };
 
@@ -80,10 +80,11 @@ fn socket_credentials(fd: BorrowedFd<'_>) -> io::Result<ConnectionCredentials> {
         // The groups that the process of the peer had as it connected, which the socket tells on
         // Linux from 4.13 on. Where it doesn't, the credentials leave them out, as the D-Bus
         // specification wants them complete or absent.
-        if let Some(mut groups) = peer.groups {
+        if let Some(groups) = peer.groups {
             // The socket tells the supplementary groups alone, and the specification wants them
             // sorted.
-            groups.push(peer.gid);
+            let mut groups: Vec<_> = groups.into_iter().map(zocket::Gid::as_raw).collect();
+            groups.push(peer.gid.as_raw());
             groups.sort_unstable();
             groups.dedup();
             for group in groups {
