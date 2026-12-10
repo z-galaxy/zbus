@@ -455,7 +455,6 @@ dependencies = [
  "hex",
  "libc",
  "ordered-stream",
- "rustix",
  "serde",
  "serde_repr",
  "socket2",
