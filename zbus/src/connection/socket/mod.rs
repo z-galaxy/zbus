@@ -965,7 +965,7 @@ mod tests {
     #[test]
     #[timeout(15000)]
     fn more_than_fds_max_waiting_fds_are_an_error() {
-        allow_open_fds(2 * FDS_MAX as u64);
+        allow_open_fds(2 * FDS_MAX as libc::rlim_t);
         let pipe = pipe();
         let msg = Message::method_call("/", "Test").build(&()).unwrap();
         let mut half = Scripted::default();
@@ -1112,13 +1112,24 @@ mod tests {
     /// lower: the limit of 1024 that many systems set leaves no room for a test that has that many
     /// open, besides those of the others.
     #[cfg(unix)]
-    fn allow_open_fds(count: u64) {
-        use rustix::process::{Resource, getrlimit, setrlimit};
-
-        let mut limit = getrlimit(Resource::Nofile);
-        if limit.current.is_some_and(|current| current < count) {
-            limit.current = Some(count);
-            setrlimit(Resource::Nofile, limit).expect("too low a hard limit on open descriptors");
+    fn allow_open_fds(count: libc::rlim_t) {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `limit` is the `rlimit` that the call writes.
+        let ret = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+        assert!(ret == 0, "{}", std::io::Error::last_os_error());
+        // `RLIM_INFINITY`, the limit of a process that has none, is above any count.
+        if limit.rlim_cur < count {
+            limit.rlim_cur = count;
+            // SAFETY: `limit` is the `rlimit` that the call reads.
+            let ret = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+            assert!(
+                ret == 0,
+                "too low a hard limit on open descriptors: {}",
+                std::io::Error::last_os_error(),
+            );
         }
     }
 }

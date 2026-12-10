@@ -75,7 +75,6 @@ comms = [
     "zruntime/unblock",
     "dep:async-trait",
     "dep:libc",
-    "dep:rustix",
     "dep:zocket",
     "dep:windows-sys",
     "dep:uds_windows",
@@ -182,11 +181,6 @@ zocket = { workspace = true, optional = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 zoter = { workspace = true, optional = true }
 
-# On WASI, rustix is what a socket is read from, written to and switched to non-blocking mode
-# through: it has no sockets there, but a socket is a descriptor like any other.
-[target.'cfg(any(unix, target_os = "wasi"))'.dependencies]
-rustix = { workspace = true, optional = true }
-
 # socket2 does not build for WASI's preview 1, and zbus has no use for it on either preview.
 [target.'cfg(not(target_os = "wasi"))'.dependencies]
 socket2 = { workspace = true, optional = true }
@@ -232,11 +226,6 @@ polling.workspace = true
 bitflags.workspace = true
 socket2.workspace = true
 libc.workspace = true
-
-# Tests check what zbus gets from the system against what rustix gets, with or without the `comms`
-# feature, which zbus takes rustix with.
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-rustix.workspace = true
 
 # WASI is not among the targets: docs.rs builds with every feature on, and the `tokio` one needs
 # `--cfg tokio_unstable` to build for WASI.

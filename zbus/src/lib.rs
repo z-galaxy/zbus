@@ -148,6 +148,15 @@ mod log;
 mod utils;
 #[cfg(feature = "core")]
 pub use utils::*;
+// The effective IDs of the process, for the credentials of connections and for the address of the
+// session bus where no environment variable gives it. A build without the `comms` feature doesn't
+// need them on macOS, where launchd gives that address.
+#[cfg(all(
+    unix,
+    feature = "core",
+    any(feature = "comms", not(target_os = "macos"))
+))]
+mod process;
 
 #[cfg(feature = "core")]
 #[macro_use]

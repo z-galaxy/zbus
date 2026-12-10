@@ -43,6 +43,9 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+#[cfg(target_os = "wasi")]
+use std::net::TcpStream;
+
 #[cfg(not(target_os = "wasi"))]
 use socket2::SockRef;
 
@@ -520,9 +523,10 @@ where
     // which a pipe takes as readily as a socket does, and `ioctlsocket` on a Windows one.
     #[cfg(not(target_os = "wasi"))]
     SockRef::from(&source).set_nonblocking(true)?;
-    // socket2 does not build for WASI, whose `FIONBIO` rustix reaches instead.
+    // socket2 doesn't support WASI preview 1, so on WASI std's TCP stream switches the socket over
+    // instead, on both previews.
     #[cfg(target_os = "wasi")]
-    rustix::io::ioctl_fionbio(&source, true)?;
+    with_std(&source, |stream: &TcpStream| stream.set_nonblocking(true))?;
 
     RegisteredIo::new(runtime, source, ops)
 }
@@ -798,59 +802,42 @@ fn shutdown(source: &IoSource) -> io::Result<()> {
 
 /// Shuts both directions of `source` down.
 ///
-/// Neither rustix nor socket2 has sockets on WASI, so the call goes through std's TCP stream, the
-/// one type std has a `shutdown` of there. That shuts down whatever kind of socket the descriptor
-/// is: a host may hand a WASI program a unix-domain one, which it then talks to as a stream.
+/// socket2 doesn't support WASI preview 1, so on both previews the call goes through std's TCP
+/// stream, the one type std has a `shutdown` of there. That shuts down whatever kind of socket the
+/// descriptor is: a host may hand a WASI program a unix-domain one, which it then talks to as a
+/// stream.
 #[cfg(target_os = "wasi")]
 fn shutdown(source: &IoSource) -> io::Result<()> {
-    use std::{
-        mem::ManuallyDrop,
-        net::TcpStream,
-        os::fd::{AsRawFd, FromRawFd},
-    };
-
-    // SAFETY: `source` keeps the descriptor open for at least as long as this call, which the
-    // stream does not outlive, and the stream is never dropped, so it never closes a descriptor
-    // that it does not own.
-    let stream = ManuallyDrop::new(unsafe { TcpStream::from_raw_fd(source.as_raw_fd()) });
-
-    stream.shutdown(Shutdown::Both)
+    with_std(source, |stream: &TcpStream| stream.shutdown(Shutdown::Both))
 }
 
 /// Receives bytes from a socket that carries no ancillary data of its own.
 fn recv(source: &IoSource, buffer: &mut [u8]) -> io::Result<Recv> {
-    #[cfg(unix)]
-    {
-        let (read, _) = rustix::net::recv(source, buffer, rustix::net::RecvFlags::empty())?;
-
-        Ok(Recv::bytes(read))
-    }
-    #[cfg(windows)]
+    #[cfg(not(target_os = "wasi"))]
     {
         let socket = SockRef::from(source);
 
         std::io::Read::read(&mut &*socket, buffer).map(Recv::bytes)
     }
-    // rustix has no sockets on WASI, but a socket reads as any other descriptor does there.
+    // As in `shutdown`, a socket is read as std's TCP stream on WASI, which reads one of any kind.
     #[cfg(target_os = "wasi")]
     {
-        Ok(Recv::bytes(rustix::io::read(source, buffer)?))
+        with_std(source, |mut stream: &TcpStream| {
+            io::Read::read(&mut stream, buffer)
+        })
+        .map(Recv::bytes)
     }
 }
 
 /// Sends the bytes of `buffers` over a socket that carries no ancillary data of its own.
 fn send(source: &IoSource, buffers: &[IoSlice<'_>]) -> io::Result<usize> {
+    // zocket sends with `MSG_NOSIGNAL` where the platform has it, which makes a write to a peer
+    // that has gone away an error rather than a signal.
     #[cfg(unix)]
     {
-        let mut control = rustix::net::SendAncillaryBuffer::default();
-
-        Ok(rustix::net::sendmsg(
-            source,
-            buffers,
-            &mut control,
-            SEND_FLAGS,
-        )?)
+        zocket::sendmsg(source, buffers, &[])
     }
+    // Windows raises no such signal.
     #[cfg(windows)]
     {
         let socket = SockRef::from(source);
@@ -861,35 +848,30 @@ fn send(source: &IoSource, buffers: &[IoSlice<'_>]) -> io::Result<usize> {
     // there whatever the flags.
     #[cfg(target_os = "wasi")]
     {
-        Ok(rustix::io::writev(source, buffers)?)
+        with_std(source, |mut stream: &TcpStream| {
+            io::Write::write_vectored(&mut stream, buffers)
+        })
     }
 }
 
-/// The flags every send zbus makes on a socket carries.
+/// Borrows the descriptor of `source` as std's `T` for the duration of `f`, without closing it.
 ///
-/// `MSG_NOSIGNAL` makes a write to a peer that has gone away an error rather than a signal.
-/// Apple's platforms have it from macOS 11 and iOS 14 on, though rustix doesn't name it there, and
-/// their earlier releases ignore it. Redox has no such flag, so a send there goes without it.
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "visionos",
-        target_os = "watchos",
-        target_os = "redox"
-    ))
-))]
-const SEND_FLAGS: rustix::net::SendFlags = rustix::net::SendFlags::NOSIGNAL;
+/// Pipes are read and written this way, as a `PipeReader` or a `PipeWriter`, and so are sockets on
+/// WASI, as a `TcpStream`: socket2 doesn't support WASI preview 1.
 #[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "tvos",
-    target_os = "visionos",
-    target_os = "watchos"
+    target_os = "wasi",
+    all(unix, any(feature = "unixexec", feature = "ibus", target_os = "macos"))
 ))]
-const SEND_FLAGS: rustix::net::SendFlags =
-    rustix::net::SendFlags::from_bits_retain(libc::MSG_NOSIGNAL as u32);
-#[cfg(target_os = "redox")]
-const SEND_FLAGS: rustix::net::SendFlags = rustix::net::SendFlags::empty();
+fn with_std<T, R>(source: &IoSource, f: impl FnOnce(&T) -> R) -> R
+where
+    T: std::os::fd::FromRawFd,
+{
+    use std::{mem::ManuallyDrop, os::fd::AsRawFd};
+
+    // SAFETY: `source` keeps the descriptor open for at least as long as this call, which `std`
+    // does not outlive, and `std` is never dropped, so it never closes a descriptor that it does
+    // not own.
+    let std = ManuallyDrop::new(unsafe { T::from_raw_fd(source.as_raw_fd()) });
+
+    f(&std)
+}

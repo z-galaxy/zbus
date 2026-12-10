@@ -27,11 +27,11 @@ mod server;
 
 #[cfg(feature = "comms")]
 use async_trait::async_trait;
-#[cfg(all(unix, feature = "comms"))]
-use rustix::process::geteuid;
 #[cfg(feature = "comms")]
 use std::fmt::Debug;
 
+#[cfg(all(unix, feature = "comms"))]
+use crate::process::geteuid;
 #[cfg(all(windows, feature = "comms"))]
 use crate::win32;
 #[cfg(feature = "comms")]
@@ -131,7 +131,7 @@ pub(crate) trait Handshake {
 fn sasl_auth_id() -> Result<String> {
     #[cfg(unix)]
     {
-        Ok(geteuid().as_raw().to_string())
+        Ok(geteuid().to_string())
     }
 
     #[cfg(windows)]
@@ -188,7 +188,7 @@ mod tests {
 
             let guid = OwnedGuid::from(Guid::generate());
             let client = Client::new(p0, None, Some(guid.clone()), false, None);
-            let server = Server::new(p1, guid, Some(geteuid().as_raw()), None, None).unwrap();
+            let server = Server::new(p1, guid, Some(geteuid()), None, None).unwrap();
 
             let (client, server) =
                 join(async move { client.perform().await.unwrap() }, async move {
@@ -210,7 +210,7 @@ mod tests {
 
             let guid = OwnedGuid::from(Guid::generate());
             let client = Client::new(p0, None, Some(guid.clone()), false, None);
-            let server = Server::new(p1, guid, Some(geteuid().as_raw()), None, None).unwrap();
+            let server = Server::new(p1, guid, Some(geteuid()), None, None).unwrap();
 
             // Neither side would see the other's commands if they stayed held.
             let (mut client, mut server) =
@@ -446,7 +446,7 @@ mod tests {
         let server = Server::new(
             registered(runtime, server, UnixOps).unwrap().into(),
             Guid::generate().into(),
-            Some(geteuid().as_raw()),
+            Some(geteuid()),
             mechanism,
             None,
         )

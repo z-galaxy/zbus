@@ -8,7 +8,7 @@ use std::{
     collections::VecDeque,
     io::IoSlice,
     os::{
-        fd::{AsFd, BorrowedFd, OwnedFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
         unix::net::UnixStream,
     },
     sync::{
@@ -52,7 +52,7 @@ fn a_partial_write_is_reported_as_success() {
         let (left, right) = UnixStream::pair().unwrap();
         // A send buffer far smaller than the write below is what makes the kernel take only part
         // of it.
-        rustix::net::sockopt::set_socket_send_buffer_size(&left, 1024).unwrap();
+        SockRef::from(&left).set_send_buffer_size(1024).unwrap();
         let mut socket = half(&runtime, left, UnixOps);
 
         let written = socket.sendmsg(&[b'z'; 64 * 1024], &[]).await.unwrap();
@@ -113,8 +113,10 @@ fn file_descriptors_come_in_close_on_exec() {
         let (_, fds) = receiver.recv(&mut [0; 1]).await.unwrap();
 
         assert_eq!(fds.len(), 1, "the descriptor did not come with the byte");
-        let flags = rustix::io::fcntl_getfd(&fds[0]).unwrap();
-        assert!(flags.contains(rustix::io::FdFlags::CLOEXEC), "{flags:?}");
+        // SAFETY: The call reads the flags of `fds[0]`, which stays open for as long as it lasts.
+        let flags = unsafe { libc::fcntl(fds[0].as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0, "{}", std::io::Error::last_os_error());
+        assert!(flags & libc::FD_CLOEXEC != 0, "{flags:#x}");
     });
 }
 
@@ -219,7 +221,7 @@ fn a_write_ends_with_the_message_that_brings_it_to_16_kib() {
 fn a_batch_larger_than_the_send_buffer_goes_through_in_order() {
     under_every_runtime(|runtime| async move {
         let (left, right) = UnixStream::pair().unwrap();
-        rustix::net::sockopt::set_socket_send_buffer_size(&left, 4096).unwrap();
+        SockRef::from(&left).set_send_buffer_size(4096).unwrap();
         let mut sender = half(&runtime, left, UnixOps);
         let mut receiver = Reader::new(half(&runtime, right, UnixOps));
         let msgs: Vec<_> = (0..40u8)
@@ -1529,7 +1531,7 @@ fn a_reader_that_handed_its_buffer_over_reads_into_a_new_one() {
         let (mut bytes, mut fds) = (vec![], vec![]);
         {
             let mut call = reader.receive_message(0, &mut bytes, &mut fds);
-            while rustix::io::ioctl_fionread(&probe).unwrap() > 0 {
+            while unread_len(&probe) > 0 {
                 let received = futures_lite::future::poll_once(&mut call).await;
                 assert!(received.is_none(), "a message came out of part of one");
                 runtime.sleep(std::time::Duration::from_millis(1)).await;
@@ -2105,6 +2107,22 @@ pub(crate) fn assert_fds_dropped(error: &crate::Error) {
         panic!("{error:?}");
     };
     assert_eq!(e.to_string(), fds_dropped_error().to_string(), "{error:?}");
+}
+
+/// How many bytes are in `socket`, yet to be read: what a peer that doesn't read was sent, or what
+/// a connection has yet to read of what its peer sent.
+#[cfg(all(
+    unix,
+    any(feature = "p2p", all(target_os = "linux", feature = "handover"))
+))]
+pub(crate) fn unread_len(socket: impl AsFd) -> usize {
+    let mut unread: libc::c_int = 0;
+    // SAFETY: `unread` is the `int` that the call writes, and `socket` stays open for as long as
+    // the call lasts.
+    let ret = unsafe { libc::ioctl(socket.as_fd().as_raw_fd(), libc::FIONREAD, &raw mut unread) };
+    assert!(ret >= 0, "{}", std::io::Error::last_os_error());
+
+    usize::try_from(unread).unwrap()
 }
 
 /// The read end of a pipe that holds `contents`, and nothing after them.

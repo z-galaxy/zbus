@@ -201,8 +201,6 @@ async fn test_freedesktop_api() -> Result<()> {
 #[timeout(15000)]
 #[instrument]
 async fn test_freedesktop_credentials() -> Result<()> {
-    use rustix::process::{getegid, geteuid};
-
     let connection = Connection::session().await?;
     let dbus = zbus::fdo::DBusProxy::new(&connection).await?;
     let credentials = dbus
@@ -224,13 +222,14 @@ async fn test_freedesktop_credentials() -> Result<()> {
     }
 
     assert_eq!(std::process::id(), credentials.process_id().unwrap());
-    assert_eq!(geteuid().as_raw(), credentials.unix_user_id().unwrap());
+    // SAFETY: The call has no preconditions, and always succeeds.
+    let uid = unsafe { libc::geteuid() };
+    assert_eq!(uid, credentials.unix_user_id().unwrap());
 
     if let Some(group_ids) = credentials.unix_group_ids() {
-        group_ids
-            .iter()
-            .find(|group| **group == getegid().as_raw())
-            .unwrap();
+        // SAFETY: The call has no preconditions, and always succeeds.
+        let gid = unsafe { libc::getegid() };
+        assert!(group_ids.contains(&gid), "{gid} is not among {group_ids:?}");
     }
 
     Ok(())

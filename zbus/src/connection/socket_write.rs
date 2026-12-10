@@ -1046,7 +1046,10 @@ mod tests {
         },
         runtime::{
             IoSource, Runtime,
-            io::{Reader, Recv, RegisteredIo, SocketOps, UnixOps, registered, tests::Recording},
+            io::{
+                Reader, Recv, RegisteredIo, SocketOps, UnixOps, registered,
+                tests::{Recording, unread_len},
+            },
             test_runtime::under_every_runtime,
         },
     };
@@ -1999,7 +2002,7 @@ mod tests {
     async fn served(runtime: &Runtime) -> (Connection, UnixStream) {
         let (client, server) = UnixStream::pair().unwrap();
         // The client's side of the handshake, all at once, which the server takes as it comes.
-        let id = hex::encode(rustix::process::geteuid().as_raw().to_string());
+        let id = hex::encode(crate::process::geteuid().to_string());
         let commands = format!("\0AUTH EXTERNAL {id}\r\nNEGOTIATE_UNIX_FD\r\nBEGIN\r\n");
         (&client).write_all(commands.as_bytes()).unwrap();
         let guid = Guid::generate();
@@ -2366,7 +2369,7 @@ mod tests {
     where
         F: Future<Output = Result<()>>,
     {
-        while rustix::io::ioctl_fionread(peer).unwrap() == 0 {
+        while unread_len(peer) == 0 {
             let sent = poll_once(sending.as_mut()).await;
             assert!(
                 sent.is_none(),

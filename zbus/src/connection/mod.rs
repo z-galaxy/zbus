@@ -2251,10 +2251,7 @@ mod p2p_tests {
 
             let _sending = server.inner.socket_write.lock().await;
             let credentials = server.peer_creds().await.unwrap();
-            assert_eq!(
-                credentials.unix_user_id(),
-                Some(rustix::process::geteuid().as_raw())
-            );
+            assert_eq!(credentials.unix_user_id(), Some(crate::process::geteuid()));
         });
     }
 

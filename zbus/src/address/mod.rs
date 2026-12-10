@@ -128,48 +128,14 @@ impl Address {
 /// `/run/user/<euid>`) so literal `%` characters in the filesystem path are not percent-decoded.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn default_session_address(runtime_dir: Option<String>) -> Address {
-    let runtime_dir = runtime_dir.unwrap_or_else(|| format!("/run/user/{}", geteuid()));
+    let runtime_dir =
+        runtime_dir.unwrap_or_else(|| format!("/run/user/{}", crate::process::geteuid()));
     let path = format!("{runtime_dir}/bus");
 
     Address::new(Transport::Unix(transport::Unix::new(
         transport::UnixSocket::File(path.into()),
     )))
 }
-
-// Declared here rather than taken from rustix, which a build with only zbus's `core` cargo feature
-// would need for nothing else.
-//
-// SAFETY: This is the signature of `geteuid` on these platforms, with `Uid` as their `uid_t`. It
-// takes no arguments and always succeeds, so it is safe to call.
-#[cfg(all(unix, not(target_os = "macos")))]
-unsafe extern "C" {
-    safe fn geteuid() -> Uid;
-}
-
-// `uid_t`, the type of a user ID: a `u32` on most platforms, but 16 bits wide on some and signed on
-// QNX.
-#[cfg(any(
-    target_os = "espidf",
-    target_os = "horizon",
-    target_os = "vita",
-    target_os = "vxworks"
-))]
-type Uid = std::ffi::c_ushort;
-#[cfg(any(target_os = "nto", target_os = "qnx"))]
-type Uid = std::ffi::c_int;
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "macos",
-        target_os = "espidf",
-        target_os = "horizon",
-        target_os = "vita",
-        target_os = "vxworks",
-        target_os = "nto",
-        target_os = "qnx"
-    ))
-))]
-type Uid = u32;
 
 /// The error of a bus address looked up through the unset environment variable `variable` on WASI,
 /// which has no default to fall back to.
@@ -618,7 +584,7 @@ mod tests {
         assert_eq!(
             default_addr,
             Transport::Unix(Unix::new(UnixSocket::File(
-                format!("/run/user/{}/bus", super::geteuid()).into()
+                format!("/run/user/{}/bus", crate::process::geteuid()).into()
             )))
             .into(),
         );
@@ -716,13 +682,5 @@ mod tests {
                 assert_eq!(&nonce[..], TEST_COOKIE, "the server saw a different nonce");
             }
         });
-    }
-
-    /// The effective user ID that the C library gives, which the session bus address falls back
-    /// on, is the one that the kernel has for the process.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn effective_user_id() {
-        assert_eq!(super::geteuid(), rustix::process::geteuid().as_raw());
     }
 }
