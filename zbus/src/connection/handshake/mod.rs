@@ -431,6 +431,47 @@ mod tests {
         });
     }
 
+    /// A line feed that no carriage return precedes is an invalid line ending wherever the next
+    /// command begins: as the first byte of a client, or right after a line of its commands.
+    #[test]
+    #[timeout(15000)]
+    fn line_feed_without_carriage_return() {
+        under_every_runtime(|runtime| async move {
+            let invalid_line_ending = Error::Handshake("Invalid line ending in handshake".into());
+            for commands in [&b"\n"[..], &b"\0AUTH EXTERNAL\r\n\nBEGIN\r\n"[..]] {
+                let error = server_greeted_with(&runtime, commands, None)
+                    .await
+                    .unwrap_err();
+
+                assert_eq!(error, invalid_line_ending, "{commands:?}");
+            }
+        });
+    }
+
+    /// The client fails its handshake the same way when the first byte of the server's answer is a
+    /// line feed that no carriage return precedes.
+    #[test]
+    #[timeout(15000)]
+    fn line_feed_without_carriage_return_from_the_server() {
+        under_every_runtime(|runtime| async move {
+            let (client, server) = UnixStream::pair().unwrap();
+            (&server).write_all(b"\n").unwrap();
+
+            let client = Client::new(
+                registered(&runtime, client, UnixOps).unwrap().into(),
+                None,
+                None,
+                false,
+                None,
+            );
+
+            let invalid_line_ending = Error::Handshake("Invalid line ending in handshake".into());
+            let error = client.perform().await.unwrap_err();
+
+            assert_eq!(error, invalid_line_ending);
+        });
+    }
+
     /// A server handshake over a socket a client has already sent `commands` down.
     ///
     /// Everything the client has to say is in the socket before the server reads a byte, which is
