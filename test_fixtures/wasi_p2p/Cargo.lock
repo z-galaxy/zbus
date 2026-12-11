@@ -501,11 +501,12 @@ dependencies = [
 
 [[package]]
 name = "zocket"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c5109afeb5fc81630256b730cafb257a7f240a7438df677340ebd981369aff6"
+checksum = "5c1011bb7a399425406a26c6f596feccb54832e0aa26faec7281561a5c514cc1"
 dependencies = [
  "libc",
+ "windows-sys",
 ]
 
 [[package]]
