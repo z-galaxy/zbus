@@ -219,7 +219,6 @@ async-executor.workspace = true
 async-task.workspace = true
 polling.workspace = true
 bitflags.workspace = true
-socket2.workspace = true
 libc.workspace = true
 
 # WASI is not among the targets: docs.rs builds with every feature on, and the `tokio` one needs
