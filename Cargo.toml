@@ -129,3 +129,11 @@ zocket = "0.2.0"
 [patch.crates-io.zocket]
 git = "https://github.com/z-galaxy/zocket"
 rev = "9bafd1cf099b306b98811b9d2c850484d72f0595"
+
+# zruntime connects its sockets through zocket, and depends on socket2 no more, since
+# https://github.com/z-galaxy/zruntime/pull/83, which no release has yet. It needs the connects of
+# the patch of zocket above. The patch goes, and the requirement above rises, once a release of
+# zruntime has it.
+[patch.crates-io.zruntime]
+git = "https://github.com/z-galaxy/zruntime"
+rev = "34b66414d6e56e967d531abc8d53e56febc998d4"
