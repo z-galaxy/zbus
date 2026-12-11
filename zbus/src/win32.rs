@@ -227,6 +227,33 @@ fn last_err() -> std::io::Error {
     std::io::Error::from_raw_os_error(err)
 }
 
+/// The address family of `socket`, as the address it is bound to says.
+#[cfg(feature = "tokio")]
+pub fn socket_family(socket: std::os::windows::io::BorrowedSocket<'_>) -> Result<u16, Error> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        SOCKADDR, SOCKADDR_STORAGE, SOCKET_ERROR, getsockname,
+    };
+
+    // SAFETY: `SOCKADDR_STORAGE` is plain old data, for which all zeroes are a valid value.
+    let mut address: SOCKADDR_STORAGE = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of_val(&address) as i32;
+    // SAFETY: `socket` is open for as long as it is borrowed, and `address` has room for the `len`
+    // bytes that `getsockname` may write.
+    let r = unsafe {
+        getsockname(
+            socket.as_raw_socket() as _,
+            ptr::addr_of_mut!(address).cast::<SOCKADDR>(),
+            &mut len,
+        )
+    };
+    if r == SOCKET_ERROR {
+        return Err(last_err());
+    }
+
+    Ok(address.ss_family)
+}
+
 /// Get the process ID of the connected peer.
 pub fn unix_stream_get_peer_pid(
     stream: &impl std::os::windows::io::AsRawSocket,

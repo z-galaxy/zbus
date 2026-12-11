@@ -78,7 +78,6 @@ comms = [
     "dep:zocket",
     "dep:windows-sys",
     "dep:uds_windows",
-    "dep:socket2",
 ]
 # The runtime zbus ships, provided by zruntime: one runtime per thread that runs
 # `zbus::block_on`, driven by that thread (default). The feature is named for the role, not for
@@ -181,10 +180,6 @@ zocket = { workspace = true, optional = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 zoter = { workspace = true, optional = true }
 
-# socket2 does not build for WASI's preview 1, and zbus has no use for it on either preview.
-[target.'cfg(not(target_os = "wasi"))'.dependencies]
-socket2 = { workspace = true, optional = true }
-
 [dev-dependencies]
 zbus_xml.workspace = true
 
@@ -224,7 +219,6 @@ async-executor.workspace = true
 async-task.workspace = true
 polling.workspace = true
 bitflags.workspace = true
-socket2.workspace = true
 libc.workspace = true
 
 # WASI is not among the targets: docs.rs builds with every feature on, and the `tokio` one needs

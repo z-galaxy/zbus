@@ -228,8 +228,9 @@ jobs:
         run: |
           dbus-run-session --config-file /tmp/dbus-session-abstract.conf -- \
             cargo --locked test --release --verbose -- basic_connection
-          # See CI/forbidden-deps.sh for what this guards against and why.
-          CI/forbidden-deps.sh default
+          # See CI/forbidden-deps.sh for what this guards against and why. socket2 is forbidden
+          # too: only Tokio's sockets need it.
+          FORBIDDEN_EXTRA=socket2 CI/forbidden-deps.sh default
       - name: Test the full zbus suite with zruntime but without Tokio
         if: matrix.suite == 'zruntime'
         run: |
@@ -280,8 +281,10 @@ jobs:
           dbus-run-session --config-file /tmp/dbus-session.conf -- \
             cargo --locked test --release --verbose -p zbus --no-default-features \
               --features $FEATURES --tests
-          # See CI/forbidden-deps.sh for what this guards against and why.
-          CI/forbidden-deps.sh external-only --no-default-features --features $FEATURES
+          # See CI/forbidden-deps.sh for what this guards against and why. socket2 is forbidden
+          # too: only Tokio's sockets need it.
+          FORBIDDEN_EXTRA=socket2 CI/forbidden-deps.sh external-only --no-default-features \
+            --features $FEATURES
       - name: Test the wire-format-only build
         if: matrix.suite == 'wire'
         run: |

@@ -53,8 +53,6 @@ use std::{
     time::Duration,
 };
 
-#[cfg(windows)]
-use socket2::{Domain, SockRef};
 #[cfg(unix)]
 use tokio::io::unix::AsyncFd;
 use tokio::runtime::Handle;
@@ -106,17 +104,20 @@ impl traits::Runtime for Tokio {
 
     #[cfg(windows)]
     fn register_io_source(&self, source: IoSource) -> io::Result<Registration> {
-        let socket = SockRef::from(&source);
+        use std::os::windows::io::AsSocket;
+        use windows_sys::Win32::Networking::WinSock::AF_UNIX;
+
+        let socket = source.as_socket();
         // A socket's address says which kind of socket it is, and every socket zbus registers is
         // connected, so it has one. Tokio cannot watch a unix-domain socket here: see the module
         // documentation.
-        if socket.local_addr()?.domain() == Domain::UNIX {
+        if crate::win32::socket_family(socket)? == AF_UNIX {
             return Err(io::Error::from(io::ErrorKind::Unsupported));
         }
         // Tokio's stream owns the socket it watches, so it is given a duplicate of the handle.
         // The socket is in non-blocking mode already, and the mode belongs to the socket, which
         // both handles refer to.
-        let stream = std::net::TcpStream::from(socket.try_clone()?);
+        let stream = std::net::TcpStream::from(socket.try_clone_to_owned()?);
         // A registration is made on the runtime of the calling thread, which is not necessarily
         // the one this connection belongs to.
         let _guard = self.handle.enter();
@@ -560,7 +561,7 @@ mod tests {
     fn a_tcp_connect_polled_outside_the_runtime_is_made_on_it() {
         use std::net::{Ipv4Addr, TcpListener};
 
-        use socket2::SockRef;
+        use crate::runtime::io::tests::local_addr;
 
         let (_tokio, runtime) = runtime_and_backend();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -571,10 +572,7 @@ mod tests {
 
         // The address the listener sees the connection come from is the socket's own.
         let (_accepted, peer) = listener.accept().unwrap();
-        assert_eq!(
-            SockRef::from(&source).local_addr().unwrap().as_socket(),
-            Some(peer),
-        );
+        assert_eq!(local_addr(&source), peer);
     }
 
     /// A unix connect polled from a thread with no Tokio runtime current is made on the runtime
@@ -583,9 +581,9 @@ mod tests {
     #[test]
     #[timeout(15000)]
     fn a_unix_connect_polled_outside_the_runtime_is_made_on_it() {
-        use std::{io::Write, mem::MaybeUninit, os::unix::net::UnixListener};
+        use std::{io::Write, os::unix::net::UnixListener};
 
-        use socket2::SockRef;
+        use crate::runtime::io::tests::read;
 
         let (_tokio, runtime) = runtime_and_backend();
         let directory = tempfile::tempdir().unwrap();
@@ -598,8 +596,7 @@ mod tests {
         // are joined, since neither end of a connection to a path names the other.
         let (mut accepted, _) = listener.accept().unwrap();
         accepted.write_all(b"!").unwrap();
-        let mut byte = [MaybeUninit::uninit(); 1];
-        assert_eq!(SockRef::from(&source).recv(&mut byte).unwrap(), 1);
+        assert_eq!(read(&source, &mut [0; 1]).unwrap(), 1);
     }
 
     /// A unix connect to a listener with no room left for it, polled from a thread with no Tokio
@@ -611,14 +608,12 @@ mod tests {
     #[test]
     #[timeout(15000)]
     fn a_unix_connect_to_a_full_backlog_polled_outside_the_runtime_waits_on_it() {
-        use socket2::{Domain, SockAddr, SockRef, Socket, Type};
+        use crate::runtime::io::tests::{listener_with_room_for_one, peer_addr};
 
         let (_tokio, runtime) = runtime_and_backend();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("socket");
-        let listener = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
-        listener.bind(&SockAddr::unix(&path).unwrap()).unwrap();
-        listener.listen(0).unwrap();
+        let listener = listener_with_room_for_one(&path);
 
         // The listener's one place is taken from here on, so a further connection has to wait
         // until it accepts this one.
@@ -633,7 +628,7 @@ mod tests {
         let _accepted = listener.accept().unwrap();
         let source = futures_lite::future::block_on(pending).unwrap();
 
-        assert!(SockRef::from(&source).peer_addr().is_ok());
+        assert!(peer_addr(&source).is_ok());
     }
 
     /// A process spawned, and waited for, from a thread with no Tokio runtime current is spawned

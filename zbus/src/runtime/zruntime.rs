@@ -125,14 +125,9 @@ impl traits::Runtime for ZRuntime {
     // thread for blocking work.
     #[cfg(windows)]
     async fn connect_unix(&self, path: &Path) -> io::Result<IoSource> {
-        use socket2::{Domain, SockAddr};
+        let path = path.to_owned();
 
-        let address = SockAddr::unix(path)?;
-
-        traits::Runtime::spawn_blocking(self, move || {
-            super::io::connect_blocking(Domain::UNIX, &address)
-        })
-        .await
+        traits::Runtime::spawn_blocking(self, move || super::io::connect_unix_blocking(&path)).await
     }
 
     #[cfg(unix)]

@@ -18,8 +18,9 @@
 # list either: on Windows, `uds_windows` brings it in through `tempfile`.
 #
 # A build that leaves connections out, such as one with only the `core` feature of the D-Bus API,
-# has no use for zruntime or for any other crate that only connections need, so the caller can
-# forbid those too, through `FORBIDDEN_EXTRA`, an alternation of crate names like `FORBIDDEN`'s.
+# has no use for zruntime or for any other crate that only connections need, and one without the
+# `tokio` feature has none for socket2, which only Tokio's sockets need, so the caller can forbid
+# those too, through `FORBIDDEN_EXTRA`, an alternation of crate names like `FORBIDDEN`'s.
 #
 # Usage: [FORBIDDEN_EXTRA=<names>] forbidden-deps.sh <label> [cargo tree arguments...]
 #

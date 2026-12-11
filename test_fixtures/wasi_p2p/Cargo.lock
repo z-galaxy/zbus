@@ -457,7 +457,6 @@ dependencies = [
  "ordered-stream",
  "serde",
  "serde_repr",
- "socket2",
  "tokio",
  "uds_windows",
  "uuid",

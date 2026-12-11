@@ -60,12 +60,7 @@ async fn peer_credentials(
     source: &IoSource,
     runtime: &crate::runtime::Runtime,
 ) -> io::Result<crate::fdo::ConnectionCredentials> {
-    let peer = socket2::SockRef::from(source)
-        .peer_addr()
-        .and_then(|peer| {
-            peer.as_socket()
-                .ok_or_else(|| io::Error::other("the peer of a TCP stream has no IP address"))
-        })?;
+    let peer = super::with_std(source, |stream: &std::net::TcpStream| stream.peer_addr())?;
 
     runtime
         .spawn_blocking(move || credentials_from_addr(&peer))
