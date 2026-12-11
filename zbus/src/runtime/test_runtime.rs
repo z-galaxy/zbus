@@ -25,11 +25,14 @@ use std::{
 
 use async_executor::Executor;
 use async_io::{Async, ReadableOwned, Timer, WritableOwned};
-use socket2::{Domain, SockAddr};
 
 #[cfg(unix)]
 use super::erased::BoxFuture;
-use super::{Interest, IoSource, Runtime, io::connect_blocking, traits};
+use super::{
+    Interest, IoSource, Runtime,
+    io::{connect_tcp_blocking, connect_unix_blocking},
+    traits,
+};
 
 /// Runs `body` once under every runtime this build can make.
 ///
@@ -146,16 +149,13 @@ impl traits::Runtime for TestRuntime {
         &self,
         address: SocketAddr,
     ) -> impl Future<Output = io::Result<IoSource>> + Send {
-        traits::Runtime::spawn_blocking(self, move || {
-            connect_blocking(Domain::for_address(address), &address.into())
-        })
+        traits::Runtime::spawn_blocking(self, move || connect_tcp_blocking(address))
     }
 
     async fn connect_unix(&self, path: &Path) -> io::Result<IoSource> {
-        let address = SockAddr::unix(path)?;
+        let path = path.to_owned();
 
-        traits::Runtime::spawn_blocking(self, move || connect_blocking(Domain::UNIX, &address))
-            .await
+        traits::Runtime::spawn_blocking(self, move || connect_unix_blocking(&path)).await
     }
 
     #[cfg(unix)]

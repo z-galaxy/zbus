@@ -21,8 +21,10 @@ mod tcp;
 // Windows, where zruntime has none of its own, and a socket through the test runtimes.
 #[cfg(any(test, all(windows, feature = "default-rt")))]
 mod connect;
+#[cfg(test)]
+pub(crate) use connect::connect_tcp_blocking;
 #[cfg(any(test, all(windows, feature = "default-rt")))]
-pub(crate) use connect::connect_blocking;
+pub(crate) use connect::connect_unix_blocking;
 
 // `RefusedPort`, which reserves the port the connection tests aim at, lives here.
 #[cfg(all(test, any(unix, windows)))]
@@ -32,7 +34,7 @@ use std::{
     fmt,
     future::{Future, poll_fn},
     io::{self, IoSlice},
-    net::Shutdown,
+    net::{Shutdown, TcpStream},
     slice,
     sync::Arc,
     task::{Context, Poll},
@@ -43,18 +45,12 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-#[cfg(target_os = "wasi")]
-use std::net::TcpStream;
-
-#[cfg(not(target_os = "wasi"))]
-use socket2::SockRef;
-
 #[cfg(all(unix, any(feature = "unixexec", feature = "ibus", target_os = "macos")))]
 pub(crate) use pipe::PipeOps;
 pub(crate) use tcp::TcpOps;
 #[cfg(any(unix, windows))]
 pub(crate) use unix::UnixOps;
-#[cfg(all(unix, any(feature = "default-rt", feature = "tokio")))]
+#[cfg(all(unix, any(test, feature = "default-rt", feature = "tokio")))]
 pub(crate) use unix::unix_socket_address;
 
 use super::{Interest, IoSource, Runtime, erased::ErasedRegistration, traits};
@@ -519,16 +515,44 @@ where
     O: SocketOps,
 {
     let source = IoSource::from(stream.into());
-    // socket2 is what gives one call for both platforms here: `fcntl` on a unix descriptor,
-    // which a pipe takes as readily as a socket does, and `ioctlsocket` on a Windows one.
-    #[cfg(not(target_os = "wasi"))]
-    SockRef::from(&source).set_nonblocking(true)?;
-    // socket2 doesn't support WASI preview 1, so on WASI std's TCP stream switches the socket over
-    // instead, on both previews.
-    #[cfg(target_os = "wasi")]
-    with_std(&source, |stream: &TcpStream| stream.set_nonblocking(true))?;
+    set_nonblocking(&source)?;
 
     RegisteredIo::new(runtime, source, ops)
+}
+
+/// Switches `source` to non-blocking mode.
+///
+/// `fcntl` switches a unix descriptor, which a pipe takes as readily as a socket does.
+#[cfg(unix)]
+fn set_nonblocking(source: &IoSource) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: `source` keeps the descriptor open for as long as the call lasts, which only reads
+    // the flags of its status.
+    let flags = unsafe { libc::fcntl(source.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if flags & libc::O_NONBLOCK != 0 {
+        return Ok(());
+    }
+    // SAFETY: As above, and the call sets the flags of its status that the descriptor had, and
+    // `O_NONBLOCK`.
+    let ret = unsafe { libc::fcntl(source.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(())
+}
+
+/// Switches `source` to non-blocking mode.
+///
+/// Elsewhere, the descriptor is a socket, which std's TCP stream switches whatever its kind: on
+/// Windows, a unix-domain one as readily as a TCP one, and on WASI, whatever the host handed in.
+#[cfg(not(unix))]
+fn set_nonblocking(source: &IoSource) -> io::Result<()> {
+    with_std(source, |stream: &TcpStream| stream.set_nonblocking(true))
 }
 
 /// What this platform owns a socket or pipe as.
@@ -795,38 +819,23 @@ where
 }
 
 /// Shuts both directions of `source` down.
-#[cfg(not(target_os = "wasi"))]
-fn shutdown(source: &IoSource) -> io::Result<()> {
-    SockRef::from(source).shutdown(Shutdown::Both)
-}
-
-/// Shuts both directions of `source` down.
 ///
-/// socket2 doesn't support WASI preview 1, so on both previews the call goes through std's TCP
-/// stream, the one type std has a `shutdown` of there. That shuts down whatever kind of socket the
-/// descriptor is: a host may hand a WASI program a unix-domain one, which it then talks to as a
-/// stream.
-#[cfg(target_os = "wasi")]
+/// The call goes through std's TCP stream, the one type std has a `shutdown` of on every platform.
+/// That shuts down whatever kind of socket the descriptor is: a unix-domain one as readily as a
+/// TCP one, and on WASI, whatever the host handed in, which may be a unix-domain one that the
+/// program talks to as a stream.
 fn shutdown(source: &IoSource) -> io::Result<()> {
     with_std(source, |stream: &TcpStream| stream.shutdown(Shutdown::Both))
 }
 
 /// Receives bytes from a socket that carries no ancillary data of its own.
+///
+/// As in `shutdown`, the socket is read as std's TCP stream, which reads one of any kind.
 fn recv(source: &IoSource, buffer: &mut [u8]) -> io::Result<Recv> {
-    #[cfg(not(target_os = "wasi"))]
-    {
-        let socket = SockRef::from(source);
-
-        std::io::Read::read(&mut &*socket, buffer).map(Recv::bytes)
-    }
-    // As in `shutdown`, a socket is read as std's TCP stream on WASI, which reads one of any kind.
-    #[cfg(target_os = "wasi")]
-    {
-        with_std(source, |mut stream: &TcpStream| {
-            io::Read::read(&mut stream, buffer)
-        })
-        .map(Recv::bytes)
-    }
+    with_std(source, |mut stream: &TcpStream| {
+        io::Read::read(&mut stream, buffer)
+    })
+    .map(Recv::bytes)
 }
 
 /// Sends the bytes of `buffers` over a socket that carries no ancillary data of its own.
@@ -837,16 +846,9 @@ fn send(source: &IoSource, buffers: &[IoSlice<'_>]) -> io::Result<usize> {
     {
         zocket::sendmsg(source, buffers, &[])
     }
-    // Windows raises no such signal.
-    #[cfg(windows)]
-    {
-        let socket = SockRef::from(source);
-
-        std::io::Write::write_vectored(&mut &*socket, buffers)
-    }
-    // As for `recv`. WASI has no signals, so a write to a peer that has gone away is an error
-    // there whatever the flags.
-    #[cfg(target_os = "wasi")]
+    // As for `recv`. Windows and WASI raise no such signal, so a write to a peer that has gone
+    // away is an error there whatever the flags.
+    #[cfg(not(unix))]
     {
         with_std(source, |mut stream: &TcpStream| {
             io::Write::write_vectored(&mut stream, buffers)
@@ -856,12 +858,10 @@ fn send(source: &IoSource, buffers: &[IoSlice<'_>]) -> io::Result<usize> {
 
 /// Borrows the descriptor of `source` as std's `T` for the duration of `f`, without closing it.
 ///
-/// Pipes are read and written this way, as a `PipeReader` or a `PipeWriter`, and so are sockets on
-/// WASI, as a `TcpStream`: socket2 doesn't support WASI preview 1.
-#[cfg(any(
-    target_os = "wasi",
-    all(unix, any(feature = "unixexec", feature = "ibus", target_os = "macos"))
-))]
+/// Sockets are shut down and read this way, as a `TcpStream` whatever their kind, and on WASI also
+/// switched to non-blocking mode and written. Pipes are read and written as a `PipeReader` or a
+/// `PipeWriter`.
+#[cfg(any(unix, target_os = "wasi"))]
 fn with_std<T, R>(source: &IoSource, f: impl FnOnce(&T) -> R) -> R
 where
     T: std::os::fd::FromRawFd,
@@ -872,6 +872,24 @@ where
     // does not outlive, and `std` is never dropped, so it never closes a descriptor that it does
     // not own.
     let std = ManuallyDrop::new(unsafe { T::from_raw_fd(source.as_raw_fd()) });
+
+    f(&std)
+}
+
+/// Borrows the socket of `source` as std's `T` for the duration of `f`, without closing it.
+///
+/// Sockets are switched to non-blocking mode, shut down, read and written this way, as a
+/// `TcpStream`, whatever their kind.
+#[cfg(windows)]
+fn with_std<T, R>(source: &IoSource, f: impl FnOnce(&T) -> R) -> R
+where
+    T: std::os::windows::io::FromRawSocket,
+{
+    use std::{mem::ManuallyDrop, os::windows::io::AsRawSocket};
+
+    // SAFETY: `source` keeps the socket open for at least as long as this call, which `std` does
+    // not outlive, and `std` is never dropped, so it never closes a socket that it does not own.
+    let std = ManuallyDrop::new(unsafe { T::from_raw_socket(source.as_raw_socket()) });
 
     f(&std)
 }

@@ -53,8 +53,6 @@ use std::{
     time::Duration,
 };
 
-#[cfg(windows)]
-use socket2::{Domain, SockRef};
 #[cfg(unix)]
 use tokio::io::unix::AsyncFd;
 use tokio::runtime::Handle;
@@ -106,17 +104,20 @@ impl traits::Runtime for Tokio {
 
     #[cfg(windows)]
     fn register_io_source(&self, source: IoSource) -> io::Result<Registration> {
-        let socket = SockRef::from(&source);
+        use std::os::windows::io::AsSocket;
+        use windows_sys::Win32::Networking::WinSock::AF_UNIX;
+
+        let socket = source.as_socket();
         // A socket's address says which kind of socket it is, and every socket zbus registers is
         // connected, so it has one. Tokio cannot watch a unix-domain socket here: see the module
         // documentation.
-        if socket.local_addr()?.domain() == Domain::UNIX {
+        if crate::win32::socket_family(socket)? == AF_UNIX {
             return Err(io::Error::from(io::ErrorKind::Unsupported));
         }
         // Tokio's stream owns the socket it watches, so it is given a duplicate of the handle.
         // The socket is in non-blocking mode already, and the mode belongs to the socket, which
         // both handles refer to.
-        let stream = std::net::TcpStream::from(socket.try_clone()?);
+        let stream = std::net::TcpStream::from(socket.try_clone_to_owned()?);
         // A registration is made on the runtime of the calling thread, which is not necessarily
         // the one this connection belongs to.
         let _guard = self.handle.enter();

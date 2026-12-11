@@ -89,7 +89,7 @@ impl SocketOps for UnixOps {
 /// one that is too long for an address, is an [`InvalidInput`](io::ErrorKind::InvalidInput) error.
 ///
 /// [`Runtime::connect_unix`]: crate::runtime::traits::Runtime::connect_unix
-#[cfg(all(unix, any(feature = "default-rt", feature = "tokio")))]
+#[cfg(all(unix, any(test, feature = "default-rt", feature = "tokio")))]
 pub(crate) fn unix_socket_address(
     path: &std::path::Path,
 ) -> io::Result<std::os::unix::net::SocketAddr> {
