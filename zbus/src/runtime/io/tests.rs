@@ -18,16 +18,14 @@ use std::{
 };
 use std::{
     io::{Read, Write},
-    mem::MaybeUninit,
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, ToSocketAddrs},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     sync::Arc,
 };
 #[cfg(all(target_os = "linux", feature = "handover"))]
 use std::{pin::Pin, task::Poll};
 
 use ntest::timeout;
-
-use socket2::{Domain, SockRef, Socket, Type};
+use tokio::net::TcpSocket;
 
 #[cfg(all(unix, any(feature = "default-rt", feature = "tokio")))]
 use super::unix_socket_address;
@@ -52,7 +50,7 @@ fn a_partial_write_is_reported_as_success() {
         let (left, right) = UnixStream::pair().unwrap();
         // A send buffer far smaller than the write below is what makes the kernel take only part
         // of it.
-        SockRef::from(&left).set_send_buffer_size(1024).unwrap();
+        set_send_buffer_size(&left, 1024);
         let mut socket = half(&runtime, left, UnixOps);
 
         let written = socket.sendmsg(&[b'z'; 64 * 1024], &[]).await.unwrap();
@@ -221,7 +219,7 @@ fn a_write_ends_with_the_message_that_brings_it_to_16_kib() {
 fn a_batch_larger_than_the_send_buffer_goes_through_in_order() {
     under_every_runtime(|runtime| async move {
         let (left, right) = UnixStream::pair().unwrap();
-        SockRef::from(&left).set_send_buffer_size(4096).unwrap();
+        set_send_buffer_size(&left, 4096);
         let mut sender = half(&runtime, left, UnixOps);
         let mut receiver = Reader::new(half(&runtime, right, UnixOps));
         let msgs: Vec<_> = (0..40u8)
@@ -805,8 +803,8 @@ fn a_tcp_connect_reaches_the_listener_in_non_blocking_mode() {
         // The address the listener sees the connection come from is the socket's own.
         let (_accepted, peer) = listener.accept().unwrap();
         assert_eq!(
-            SockRef::from(&source).local_addr().unwrap().as_socket(),
-            Some(peer),
+            local_addr(&source),
+            peer,
             "the connection reached some other socket",
         );
         assert_non_blocking(&source);
@@ -900,8 +898,7 @@ fn a_unix_connect_reaches_the_listener_in_non_blocking_mode() {
         // are joined, since neither end of a connection to a path names the other.
         let (mut accepted, _) = listener.accept().unwrap();
         accepted.write_all(b"!").unwrap();
-        let mut byte = [MaybeUninit::uninit(); 1];
-        assert_eq!(SockRef::from(&source).recv(&mut byte).unwrap(), 1);
+        assert_eq!(read(&source, &mut [0; 1]).unwrap(), 1);
         assert_non_blocking(&source);
     });
 }
@@ -1000,8 +997,8 @@ fn a_unix_connect_reaches_an_abstract_socket() {
             .unwrap();
 
         listener.accept().unwrap();
-        let peer = SockRef::from(&source).peer_addr().unwrap();
-        assert_eq!(peer.as_abstract_namespace(), Some(name.as_bytes()));
+        let peer = peer_addr(&source).unwrap();
+        assert_eq!(peer.as_abstract_name(), Some(name.as_bytes()));
     });
 }
 
@@ -1013,14 +1010,10 @@ fn a_unix_connect_reaches_an_abstract_socket() {
 #[test]
 #[timeout(15000)]
 fn a_unix_connect_to_a_full_backlog_is_made_once_the_listener_accepts() {
-    use socket2::SockAddr;
-
     under_every_runtime(|runtime| async move {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("socket");
-        let listener = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
-        listener.bind(&SockAddr::unix(&path).unwrap()).unwrap();
-        listener.listen(0).unwrap();
+        let listener = listener_with_room_for_one(&path);
 
         // The listener's one place is taken from here on, so a further connection has to wait
         // until it accepts this one.
@@ -1037,7 +1030,7 @@ fn a_unix_connect_to_a_full_backlog_is_made_once_the_listener_accepts() {
         let source = pending.await.unwrap();
 
         assert!(
-            SockRef::from(&source).peer_addr().is_ok(),
+            peer_addr(&source).is_ok(),
             "the connection was reported without a peer at the other end",
         );
     });
@@ -1766,15 +1759,46 @@ impl SocketOps for Rooms {
 /// A read on a socket with nothing to read is how it shows: a socket that blocks would wait for
 /// something that never comes, and the test's timeout is what ends it.
 fn assert_non_blocking(source: &IoSource) {
-    let error = SockRef::from(source)
-        .recv(&mut [MaybeUninit::uninit(); 1])
-        .unwrap_err();
+    let error = read(source, &mut [0; 1]).unwrap_err();
 
     assert_eq!(
         error.kind(),
         std::io::ErrorKind::WouldBlock,
         "the connected socket is not in non-blocking mode",
     );
+}
+
+/// Reads what the socket of `source` holds into `buffer`, as std's TCP stream, which reads a socket
+/// of any kind.
+pub(crate) fn read(source: &IoSource, buffer: &mut [u8]) -> std::io::Result<usize> {
+    super::with_std(source, |mut stream: &TcpStream| stream.read(buffer))
+}
+
+/// The address that the TCP stream of `source` is bound to.
+pub(crate) fn local_addr(source: &IoSource) -> SocketAddr {
+    super::with_std(source, |stream: &TcpStream| stream.local_addr()).unwrap()
+}
+
+/// The address of the peer of the unix-domain stream of `source`.
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub(crate) fn peer_addr(source: &IoSource) -> std::io::Result<std::os::unix::net::SocketAddr> {
+    super::with_std(source, |stream: &UnixStream| stream.peer_addr())
+}
+
+/// A unix-domain listener bound to `path`, with room in its backlog for one connection.
+///
+/// std listens with a backlog of its own, and listening again sets it anew. On Linux and Android, a
+/// backlog of zero has room for one connection, and a connect waits for room once that is taken.
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub(crate) fn listener_with_room_for_one(
+    path: &std::path::Path,
+) -> std::os::unix::net::UnixListener {
+    let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+    // SAFETY: `listener` keeps its descriptor open for as long as the call lasts.
+    let ret = unsafe { libc::listen(listener.as_raw_fd(), 0) };
+    assert_eq!(ret, 0, "{}", std::io::Error::last_os_error());
+
+    listener
 }
 
 /// A loopback TCP port that refuses every connection made to it.
@@ -1785,7 +1809,7 @@ fn assert_non_blocking(source: &IoSource) {
 /// dropped.
 pub(crate) struct RefusedPort {
     // Holding the bound sockets is what holds the port; nothing else is ever done with them.
-    _bound: Vec<Socket>,
+    _bound: Vec<TcpSocket>,
     addresses: Vec<SocketAddr>,
 }
 
@@ -1849,8 +1873,6 @@ impl RefusedPort {
         let port = first
             .local_addr()
             .expect("a bound socket reports the address it was given")
-            .as_socket()
-            .expect("a bound TCP socket has an IP address")
             .port();
 
         let mut sockets = vec![first];
@@ -1882,10 +1904,16 @@ impl RefusedPort {
 const PORT_ATTEMPTS: usize = 8;
 
 /// A TCP socket bound to `address` and listened on by nobody.
-fn bound(address: SocketAddr) -> std::io::Result<Socket> {
-    let socket = Socket::new(Domain::for_address(address), Type::STREAM, None)?;
+///
+/// std binds a TCP socket only to listen on it, and Tokio's socket binds one without listening. It
+/// makes the socket and binds it with a call each, and needs no runtime for either.
+fn bound(address: SocketAddr) -> std::io::Result<TcpSocket> {
+    let socket = match address {
+        SocketAddr::V4(_) => TcpSocket::new_v4(),
+        SocketAddr::V6(_) => TcpSocket::new_v6(),
+    }?;
 
-    socket.bind(&address.into()).map(|()| socket)
+    socket.bind(address).map(|()| socket)
 }
 
 /// `stream`, registered on `runtime` as one half of a socket with `ops`.
@@ -2123,6 +2151,23 @@ pub(crate) fn unread_len(socket: impl AsFd) -> usize {
     assert!(ret >= 0, "{}", std::io::Error::last_os_error());
 
     usize::try_from(unread).unwrap()
+}
+
+/// Sets the size of the send buffer of `socket` to `size` bytes, as the kernel rounds it.
+#[cfg(unix)]
+fn set_send_buffer_size(socket: &impl AsFd, size: libc::c_int) {
+    // SAFETY: The value is the `int` whose size the call is given, and `socket` stays open for as
+    // long as the call lasts.
+    let ret = unsafe {
+        libc::setsockopt(
+            socket.as_fd().as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&raw const size).cast(),
+            std::mem::size_of_val(&size) as libc::socklen_t,
+        )
+    };
+    assert_eq!(ret, 0, "{}", std::io::Error::last_os_error());
 }
 
 /// The read end of a pipe that holds `contents`, and nothing after them.

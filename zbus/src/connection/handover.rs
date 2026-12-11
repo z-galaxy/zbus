@@ -5858,7 +5858,9 @@ mod tests {
         );
         let msg = signal(1);
         peer.send(&msg).await.unwrap();
-        socket2::SockRef::from(&socket)
+        // The mode belongs to the socket, which a duplicate of its descriptor shares, and std's TCP
+        // stream switches a socket of any kind.
+        TcpStream::from(socket.as_fd().try_clone_to_owned().unwrap())
             .set_nonblocking(false)
             .unwrap();
         let mut received = vec![0; msg.data().len()];
