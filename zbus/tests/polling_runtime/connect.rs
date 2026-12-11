@@ -4,10 +4,13 @@
 //! connection to a bus nearly always meets; these two aim at a listener with none, and at what the
 //! runtime then waits on.
 
-use std::pin::pin;
+use std::{
+    net::{Ipv4Addr, TcpListener, TcpStream},
+    os::fd::{AsFd, AsRawFd},
+    pin::pin,
+};
 
 use ntest::timeout;
-use socket2::{SockAddr, SockRef, Socket, Type};
 use zbus::runtime::traits;
 
 use crate::runtime::Runtime;
@@ -18,11 +21,8 @@ use crate::runtime::Runtime;
 fn a_tcp_connect_the_kernel_takes_over_is_waited_for_on_the_poller() {
     let runtime = Runtime::new().unwrap();
     let handle = runtime.handle();
-    let listener = listener(&SockAddr::from(std::net::SocketAddr::from((
-        [127, 0, 0, 1],
-        0,
-    ))));
-    let address = listener.local_addr().unwrap().as_socket().unwrap();
+    let listener = with_room_for_one(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+    let address = listener.local_addr().unwrap();
 
     runtime.run(async {
         // The listener's one place is taken from here on, so the kernel leaves the next
@@ -41,8 +41,9 @@ fn a_tcp_connect_the_kernel_takes_over_is_waited_for_on_the_poller() {
         let _accepted = listener.accept().unwrap();
         let source = pending.await.unwrap();
 
+        let stream = TcpStream::from(source.as_fd().try_clone_to_owned().unwrap());
         assert!(
-            SockRef::from(&source).peer_addr().is_ok(),
+            stream.peer_addr().is_ok(),
             "the connection was reported without a peer at the other end",
         );
         // Zbus registers the socket again for its traffic, which the poller would turn away if it
@@ -56,11 +57,13 @@ fn a_tcp_connect_the_kernel_takes_over_is_waited_for_on_the_poller() {
 #[test]
 #[timeout(15000)]
 fn a_unix_connect_turned_away_by_a_full_backlog_is_retried_on_the_timer() {
+    use std::os::unix::net::{UnixListener, UnixStream};
+
     let runtime = Runtime::new().unwrap();
     let handle = runtime.handle();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("socket");
-    let listener = listener(&SockAddr::unix(&path).unwrap());
+    let listener = with_room_for_one(UnixListener::bind(&path).unwrap());
 
     runtime.run(async {
         let _queued = traits::Runtime::connect_unix(&handle, &path).await.unwrap();
@@ -80,8 +83,9 @@ fn a_unix_connect_turned_away_by_a_full_backlog_is_retried_on_the_timer() {
         let _accepted = listener.accept().unwrap();
         let source = pending.await.unwrap();
 
+        let stream = UnixStream::from(source.as_fd().try_clone_to_owned().unwrap());
         assert!(
-            SockRef::from(&source).peer_addr().is_ok(),
+            stream.peer_addr().is_ok(),
             "the connection was reported without a peer at the other end",
         );
     });
@@ -89,11 +93,17 @@ fn a_unix_connect_turned_away_by_a_full_backlog_is_retried_on_the_timer() {
     assert_eq!(runtime.pending_timers(), 0, "the retry left a timer behind");
 }
 
-/// A listening socket at `address` with room for a single connection at a time.
-fn listener(address: &SockAddr) -> Socket {
-    let listener = Socket::new(address.domain(), Type::STREAM, None).unwrap();
-    listener.bind(address).unwrap();
-    listener.listen(0).unwrap();
+/// `listener`, with room for a single connection at a time.
+///
+/// std listens with a backlog of its own, and listening again sets it anew: a backlog of zero has
+/// room for one connection.
+fn with_room_for_one<L>(listener: L) -> L
+where
+    L: AsRawFd,
+{
+    // SAFETY: `listener` keeps its descriptor open for as long as the call lasts.
+    let ret = unsafe { libc::listen(listener.as_raw_fd(), 0) };
+    assert_eq!(ret, 0, "{}", std::io::Error::last_os_error());
 
     listener
 }
