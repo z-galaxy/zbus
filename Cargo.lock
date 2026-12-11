@@ -2294,8 +2294,9 @@ dependencies = [
 
 [[package]]
 name = "zruntime"
-version = "0.2.4"
-source = "git+https://github.com/z-galaxy/zruntime?rev=34b66414d6e56e967d531abc8d53e56febc998d4#34b66414d6e56e967d531abc8d53e56febc998d4"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "48c0667dd8e1db295f4b839a567215743351653ab1668026f47bf8ebc848eb23"
 dependencies = [
  "futures-core",
  "futures-io",
