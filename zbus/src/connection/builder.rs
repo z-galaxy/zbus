@@ -76,18 +76,9 @@ type Interfaces<'a> = HashMap<ObjectPath<'a>, HashMap<InterfaceName<'static>, Ar
 ///
 /// 1. There is no indication given to the caller of [`Self::build`] that the name(s) request was
 ///    enqueued and that the requested name might not be available right after building.
-#[cfg_attr(
-    feature = "proxy",
-    doc = "2. The name may be acquired in between the time the name is requested and the",
-    doc = "   [`crate::fdo::NameAcquiredStream`] is constructed. As a result the service can miss",
-    doc = "   the [`crate::fdo::NameAcquired`] signal."
-)]
-#[cfg_attr(
-    not(feature = "proxy"),
-    doc = "2. The name may be acquired in between the time the name is requested and the",
-    doc = "   `fdo::NameAcquiredStream` (requires the `proxy` feature) is constructed. As a result",
-    doc = "   the service can miss the `NameAcquired` signal."
-)]
+/// 2. The name may be acquired in between the time the name is requested and the
+///    `fdo::NameAcquiredStream` (requires the `proxy` feature) is constructed. As a result the
+///    service can miss the `NameAcquired` signal.
 ///
 /// The constructors and setters take the same loosely typed values as the rest of the API and
 /// convert them right away, but they never fail: the first error one hits is recorded — a later
@@ -538,17 +529,9 @@ impl<'a> Builder<'a> {
     /// Register a well-known name for this connection on the bus.
     ///
     /// This is similar to [`zbus::Connection::request_name`], except the name is requested as part
-    /// of the connection setup ([`Builder::build`]), immediately after interfaces
-    #[cfg_attr(
-        feature = "service",
-        doc = "registered (through [`Builder::serve_at`]) are advertised. Typically this is"
-    )]
-    #[cfg_attr(
-        not(feature = "service"),
-        doc = "registered (through `Builder::serve_at`, which requires the `service` feature) are",
-        doc = "advertised. Typically this is"
-    )]
-    /// exactly what you want.
+    /// of the connection setup ([`Builder::build`]), immediately after interfaces registered
+    /// (through `Builder::serve_at`, which requires the `service` feature) are advertised.
+    /// Typically this is exactly what you want.
     ///
     /// The methods [`Builder::allow_name_replacements`] and [`Builder::replace_existing_names`]
     /// allow to set the [`zbus::fdo::RequestNameFlags`] used to request the name.

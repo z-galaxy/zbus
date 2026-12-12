@@ -147,8 +147,8 @@ mod tests {
 
     /// A bus connection over the standard I/O of a helper process, on a runtime of the caller's.
     ///
-    /// `systemd-stdio-bridge` is what plays that helper here; a machine without it has nothing
-    /// to say about this and the test passes.
+    /// `systemd-stdio-bridge` is what plays that helper here, connected to the session bus; a
+    /// machine without it has nothing to say about this and the test passes.
     #[test]
     #[timeout(15000)]
     fn a_bus_connection_over_a_helper_process() {
@@ -157,7 +157,7 @@ mod tests {
         };
 
         let built = futures_lite::future::block_on(
-            Builder::address("unixexec:path=systemd-stdio-bridge")
+            Builder::address(stdio_bridge_to_the_session_bus())
                 .runtime(TestRuntime::new())
                 .build(),
         );
@@ -183,5 +183,22 @@ mod tests {
         let fdo::Error::Failed(_) = *e else {
             panic!("got {e:?}");
         };
+    }
+
+    /// The address of `systemd-stdio-bridge`, connected to the session bus that the tests run on
+    /// rather than to the system bus, which a machine that has the bridge may not run.
+    fn stdio_bridge_to_the_session_bus() -> Address {
+        // Built rather than parsed, so that the session bus address needs no escaping.
+        let bridge = super::Unixexec::new(
+            "systemd-stdio-bridge".into(),
+            None,
+            // Without the variable, the bridge connects to the system bus.
+            std::env::var("DBUS_SESSION_BUS_ADDRESS")
+                .map(|bus| format!("--bus-path={bus}").into())
+                .into_iter()
+                .collect(),
+        );
+
+        Address::new(Transport::Unixexec(bridge))
     }
 }

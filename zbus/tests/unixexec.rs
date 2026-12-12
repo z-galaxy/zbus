@@ -9,7 +9,12 @@
 use ntest::timeout;
 use test_log::test;
 
-use zbus::{Result, block_on, conn::Builder};
+use zbus::{
+    Address, Result,
+    address::transport::{Transport, Unixexec},
+    block_on,
+    conn::Builder,
+};
 
 #[test]
 #[timeout(15000)]
@@ -17,14 +22,24 @@ fn unixexec_connection_async() {
     block_on(test_unixexec_connection()).unwrap();
 }
 
-/// A bus connection over the standard I/O of `systemd-stdio-bridge`.
+/// A bus connection over the standard I/O of `systemd-stdio-bridge`, connected to the session
+/// bus that the tests run on rather than to the system bus, which a machine that has the bridge
+/// may not run.
 ///
 /// A machine without that program has nothing to say about this, so the test passes there.
 async fn test_unixexec_connection() -> Result<()> {
-    let connection = match Builder::address("unixexec:path=systemd-stdio-bridge")
-        .build()
-        .await
-    {
+    // Built rather than parsed, so that the session bus address needs no escaping.
+    let bridge = Unixexec::new(
+        "systemd-stdio-bridge".into(),
+        None,
+        // Without the variable, the bridge connects to the system bus.
+        std::env::var("DBUS_SESSION_BUS_ADDRESS")
+            .map(|bus| format!("--bus-path={bus}").into())
+            .into_iter()
+            .collect(),
+    );
+    let address = Address::new(Transport::Unixexec(bridge));
+    let connection = match Builder::address(address).build().await {
         Ok(connection) => connection,
         Err(zbus::Error::Connection(e, _)) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(());

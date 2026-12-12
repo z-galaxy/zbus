@@ -2137,6 +2137,27 @@ pub(crate) fn assert_fds_dropped(error: &crate::Error) {
     assert_eq!(e.to_string(), fds_dropped_error().to_string(), "{error:?}");
 }
 
+/// Polls `sending` until it wrote part of its message to the socket of `peer`, which doesn't
+/// read, and waits for room for the rest.
+#[cfg(all(unix, feature = "p2p"))]
+pub(crate) async fn stuck<F>(
+    runtime: &Runtime,
+    mut sending: std::pin::Pin<&mut F>,
+    peer: &UnixStream,
+) where
+    F: Future<Output = crate::Result<()>>,
+{
+    while unread_len(peer) == 0 {
+        let sent = futures_lite::future::poll_once(sending.as_mut()).await;
+        assert!(
+            sent.is_none(),
+            "the socket took the whole message: {sent:?}"
+        );
+        // For the runtime to see the socket writable, if it waits for that first.
+        runtime.sleep(std::time::Duration::from_millis(1)).await;
+    }
+}
+
 /// How many bytes are in `socket`, yet to be read: what a peer that doesn't read was sent, or what
 /// a connection has yet to read of what its peer sent.
 #[cfg(all(

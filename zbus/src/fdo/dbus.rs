@@ -24,14 +24,7 @@ use crate::{
     proxy,
 };
 
-#[cfg_attr(
-    feature = "proxy",
-    doc = "The flags used by the [`DBusProxy::request_name`] method."
-)]
-#[cfg_attr(
-    not(feature = "proxy"),
-    doc = "The flags used by `DBusProxy::request_name` (requires the `proxy` feature)."
-)]
+/// The flags used by `DBusProxy::request_name` (requires the `proxy` feature).
 ///
 /// This is a [`bitflags`](https://docs.rs/bitflags) type: a set of zero or more of the flags
 /// below, combined with `|`. Bits that none of the flags define are retained, not rejected, when
@@ -58,14 +51,7 @@ pub struct RequestNameFlags(u32);
 bitflags::bitflags! {
     impl RequestNameFlags: u32 {
         /// If an application A specifies this flag and succeeds in becoming the owner of the name,
-        #[cfg_attr(
-            feature = "proxy",
-            doc = "and another application B later calls [`DBusProxy::request_name`] with the"
-        )]
-        #[cfg_attr(
-            not(feature = "proxy"),
-            doc = "and another application B later calls `DBusProxy::request_name` with the"
-        )]
+        /// and another application B later calls `DBusProxy::request_name` with the
         /// `REPLACE_EXISTING` flag, then application A will lose ownership and receive a
         /// `org.freedesktop.DBus.NameLost` signal, and application B will become the new owner. If
         /// `ALLOW_REPLACEMENT` is not specified by application A, or `REPLACE_EXISTING` is not
@@ -105,14 +91,7 @@ impl Basic for RequestNameFlags {
     const SIGNATURE_STR: &'static str = u32::SIGNATURE_STR;
 }
 
-#[cfg_attr(
-    feature = "proxy",
-    doc = "The return code of the [`DBusProxy::request_name`] method."
-)]
-#[cfg_attr(
-    not(feature = "proxy"),
-    doc = "The return code of `DBusProxy::request_name` (requires the `proxy` feature)."
-)]
+/// The return code of `DBusProxy::request_name` (requires the `proxy` feature).
 #[repr(u32)]
 #[derive(Deserialize_repr, Serialize_repr, Type, Debug, PartialEq, Eq)]
 pub enum RequestNameReply {
@@ -143,14 +122,7 @@ impl std::fmt::Display for RequestNameReply {
     }
 }
 
-#[cfg_attr(
-    feature = "proxy",
-    doc = "The return code of the [`DBusProxy::release_name`] method."
-)]
-#[cfg_attr(
-    not(feature = "proxy"),
-    doc = "The return code of `DBusProxy::release_name` (requires the `proxy` feature)."
-)]
+/// The return code of `DBusProxy::release_name` (requires the `proxy` feature).
 #[repr(u32)]
 #[derive(Deserialize_repr, Serialize_repr, Type, Debug, PartialEq, Eq)]
 pub enum ReleaseNameReply {
@@ -176,14 +148,7 @@ impl std::fmt::Display for ReleaseNameReply {
     }
 }
 
-#[cfg_attr(
-    feature = "proxy",
-    doc = "The return code of the [`DBusProxy::start_service_by_name`] method."
-)]
-#[cfg_attr(
-    not(feature = "proxy"),
-    doc = "The return code of `DBusProxy::start_service_by_name` (requires the `proxy` feature)."
-)]
+/// The return code of `DBusProxy::start_service_by_name` (requires the `proxy` feature).
 #[repr(u32)]
 #[derive(Deserialize_repr, Serialize_repr, Type, Debug, PartialEq, Eq)]
 pub enum StartServiceReply {
