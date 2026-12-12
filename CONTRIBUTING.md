@@ -26,27 +26,63 @@ Same rules apply here as for bug reports and feature requests. Plus:
   [this excellent blog post](https://www.aleksandrhovhannisyan.com/blog/atomic-git-commits/) for
   more information, including the rationale. For larger changes addressing several packages
   consider splitting your pull request, using a single commit for each package changed.
-* Please try your best to follow
-  [these guidelines](https://handbook.gnome.org/development/commit-messages.html) for commit
-  messages.
-* We also prefer adding emoji prefixes to commit messages. You can either use
-  [`gimoji`](https://github.com/zeenix/gimoji) CLI tool (which can be installed as a commit hook) or
-  pick one directly from [here](https://zeenix.github.io/gimoji/) (please remember to copy the emoji
-  itself and not the `:emoji-code:` string, by just clicking on it).
-  **NOTE:** This is a curated list of emojis that have specific meanings. Please use one of the
-  methods recommended here to select/fetch the most appropriate one. 🙏
-* Add a prefix indicating the packages being changed. Use either the package name or an abbreviation
-  (for example, `zb` for `zbus`, `zm` for `zbus_macros` etc). If a commit touches multiple packages,
-  separate with a comma. For example, for a commit changing the packages `zbus` and `zbus_macros`,
-  prefix the commit message with `zb,zm: `.
-* Add details to each commit about the changes it contains. PR description is for summarizing the
-  overall changes in the PR, while commit logs are for describing the specific changes of the
-  commit in question.
+* Please follow the [guidelines for commit messages](#commit-messages) below.
 * When addressesing review comments, fix the existing commits in the PR (rather than adding
   additional commits) and force push (as in `git push -f`) to your branch. You may find
   [`git-absorb`](https://github.com/tummychow/git-absorb) and
   [`git-revise`](https://github.com/mystor/git-revise) extremely useful, especially if you're not
   very familiar with interactive rebasing and modifying commits in git.
+
+### Commit messages
+
+A commit message gives the reviewers, and whoever reads the history later, the context that the
+diff can't. It consists of a summary line, a body and, where the commit fixes an issue, a reference
+to it, separated by blank lines. For example:
+
+```text
+💣 zb: Check the length of a buffer before reading from it
+
+Return an error when the buffer is empty. Previously, trying to read
+its first byte caused a panic.
+
+Fixes #1234
+```
+
+The summary line:
+
+* Starts with an emoji, followed by a space. You can either use the
+  [`gimoji`](https://github.com/zeenix/gimoji) CLI tool (which can be installed as a commit hook) or
+  pick one directly from [here](https://zeenix.github.io/gimoji/) (please remember to copy the emoji
+  itself and not the `:emoji-code:` string, by just clicking on it).
+  **NOTE:** This is a curated list of emojis that have specific meanings. Please use one of the
+  methods recommended here to select/fetch the most appropriate one. 🙏 Where possible, please
+  choose the most specific emoji over a generic one. For example, use 💣 rather than 🐛 for the
+  fix of a crash.
+* Then names the packages being changed, followed by a colon and a space. Use either the package
+  name or an abbreviation (for example, `zb` for `zbus`, `zm` for `zbus_macros` etc). If a commit
+  touches multiple packages, separate them with a comma: for a commit changing the packages `zbus`
+  and `zbus_macros`, the prefix is `zb,zm: `. A commit that changes no package, such as one to CI or
+  the book, can name what it changes instead (`CI`, `book`).
+* Then summarizes the change. The summary is a single sentence in the imperative ("Add", not "Added"
+  or "Adds"), starts with a capital letter and has no period at the end. It describes the change
+  itself, not the issue that it addresses or its benefits, which go in the body. It also becomes the
+  entry of the change in the changelog, so make it precise.
+* Is at most 72 characters long, emoji and prefix included. CI rejects a longer one, and counts most
+  emojis as two or three characters.
+
+The body:
+
+* Explains what the commit changes and why, in plain prose. There's no need to explain how: the diff
+  shows that. Think of it as an email to the other developers, or to yourself months from now. A PR
+  description summarizes the PR as a whole, while each commit message describes its own commit.
+* Is wrapped at 72 characters. CI rejects lines longer than 74 characters. Lines containing
+  HTTP or HTTPS URLs are exempt, as are Git trailers with an email address.
+* Says why, when the commit reverts another: the message that `git revert` writes only says which
+  commit it reverts.
+
+If the commit fixes an issue, add a line such as `Fixes #1234` in its own paragraph after the body
+and before any Git trailers. GitHub closes the issue when the commit reaches the default branch.
+The changelog entry includes the issue number.
 
 ### Code layout
 
