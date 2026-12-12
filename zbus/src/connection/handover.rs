@@ -2617,7 +2617,7 @@ mod tests {
             Runtime,
             io::{
                 Reader, RegisteredIo, UnixOps, registered,
-                tests::{DropsOne, assert_fds_dropped, unread_len},
+                tests::{DropsOne, assert_fds_dropped, stuck, unread_len},
             },
             test_runtime::{AbortingRuntime, GatedRuntime, TestRuntime, under_every_runtime},
         },
@@ -5804,23 +5804,6 @@ mod tests {
             matches!(&read, Err(e) if e.kind() == ErrorKind::WouldBlock),
             "the peer got {read:?}",
         );
-    }
-
-    /// Polls `sending` until it wrote part of its message to the socket of `peer`, which doesn't
-    /// read, and waits for room for the rest.
-    async fn stuck<F>(runtime: &Runtime, mut sending: Pin<&mut F>, peer: &UnixStream)
-    where
-        F: Future<Output = Result<()>>,
-    {
-        while unread_len(peer) == 0 {
-            let sent = futures_lite::future::poll_once(sending.as_mut()).await;
-            assert!(
-                sent.is_none(),
-                "the socket took the whole message: {sent:?}"
-            );
-            // For the runtime to see the socket writable, if it waits for that first.
-            runtime.sleep(Duration::from_millis(1)).await;
-        }
     }
 
     /// Writes `bytes` to `socket`, with `fds` along with them.

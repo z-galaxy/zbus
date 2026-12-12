@@ -1000,26 +1000,26 @@ mod tests {
     #[cfg(feature = "unixexec")]
     use std::path::Path;
     use std::{
-        future::Future,
         io::{self, ErrorKind, IoSlice, Read, Write},
         os::{
             fd::{AsFd, BorrowedFd, OwnedFd},
             unix::net::UnixStream,
         },
-        pin::{Pin, pin},
+        pin::pin,
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
         },
         thread::{self, JoinHandle},
-        time::Duration,
     };
 
     #[cfg(all(target_os = "linux", feature = "handover"))]
     use std::{
         collections::VecDeque,
+        future::Future,
         sync::{Mutex, atomic::AtomicBool},
         task::{Context, Poll, Wake, Waker},
+        time::Duration,
     };
 
     use futures_lite::future::poll_once;
@@ -1048,7 +1048,7 @@ mod tests {
             IoSource, Runtime,
             io::{
                 Reader, Recv, RegisteredIo, SocketOps, UnixOps, registered,
-                tests::{Recording, unread_len},
+                tests::{Recording, stuck},
             },
             test_runtime::under_every_runtime,
         },
@@ -2360,23 +2360,6 @@ mod tests {
     impl WriteHalf for Unused {
         async fn close(&mut self) -> io::Result<()> {
             Ok(())
-        }
-    }
-
-    /// Polls `sending` until it wrote part of its message to the socket of `peer`, which doesn't
-    /// read, and waits for room for the rest, then drops it.
-    async fn stuck<F>(runtime: &Runtime, mut sending: Pin<&mut F>, peer: &UnixStream)
-    where
-        F: Future<Output = Result<()>>,
-    {
-        while unread_len(peer) == 0 {
-            let sent = poll_once(sending.as_mut()).await;
-            assert!(
-                sent.is_none(),
-                "the socket took the whole message: {sent:?}"
-            );
-            // For the runtime to see the socket writable, if it waits for that first.
-            runtime.sleep(Duration::from_millis(1)).await;
         }
     }
 
