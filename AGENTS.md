@@ -153,14 +153,12 @@ commands of the authentication handshake in `connection/handshake/`, the parsing
 ## Development Guidelines
 
 - **MSRV**: 1.89.0
-- **Commit style**: Emoji prefix + package abbreviation (e.g., "🐛 zb: Fix connection timeout")
 - **Commit emoji**: copy the emoji that starts a commit message byte for byte from gimoji's
   [`emojis.json`](https://raw.githubusercontent.com/zeenix/gimoji/refs/heads/main/emojis.json)
   rather than typing it: some end with an invisible variation selector (U+FE0F), and commitlint
   fails CI where the summary line doesn't start with one of them, byte for byte.
 - **Changelog**: `CHANGELOG.md` files are managed by [release-plz] — do **not** hand-edit
-  them. Write a good commit message (conventional-commits-ish) and release-plz will
-  generate the entry at release time.
+  them. Write a good commit message and release-plz will generate the entry at release time.
 - **Changelog-skip trailer**: end a commit message with a `Changelog: skip` git trailer to
   keep it out of the user-facing changelog (use for AI-workflow artifacts such as design docs
   and implementation plans).
