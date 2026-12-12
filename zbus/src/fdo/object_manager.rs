@@ -17,15 +17,8 @@ use crate::{Connection, ObjectServer, interface, message::Header, object_server:
 use crate::{ObjectPath, Variant, names::InterfaceName};
 use crate::{OwnedObjectPath, OwnedVariant, names::OwnedInterfaceName};
 
-#[cfg_attr(
-    feature = "proxy",
-    doc = "The type returned by the [`ObjectManagerProxy::get_managed_objects`] method."
-)]
-#[cfg_attr(
-    not(feature = "proxy"),
-    doc = "The type returned by `ObjectManagerProxy::get_managed_objects` (requires the `proxy`",
-    doc = "feature)."
-)]
+/// The type returned by `ObjectManagerProxy::get_managed_objects` (requires the `proxy`
+/// feature).
 pub type ManagedObjects =
     HashMap<OwnedObjectPath, HashMap<OwnedInterfaceName, HashMap<String, OwnedVariant>>>;
 

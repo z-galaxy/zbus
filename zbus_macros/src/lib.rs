@@ -226,19 +226,9 @@ pub fn proxy(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///     methods when this setting is false, as it may lead to deadlocks under certain conditions.
 ///
 /// * `proxy` - If specified, a proxy type will also be generated for the interface. This attribute
-#[cfg_attr(
-    feature = "proxy",
-    doc = "  supports all the [`macro@proxy`]-specific sub-attributes (e.g `async_name`). The",
-    doc = "  common sub-attributes (e.g `name`) are automatically forwarded to the",
-    doc = "  [`macro@proxy`] macro."
-)]
-#[cfg_attr(
-    not(feature = "proxy"),
-    doc = "  supports all the `proxy` macro-specific sub-attributes (e.g `async_name`). The common",
-    doc = "  sub-attributes (e.g `name`) are automatically forwarded to the `proxy` macro."
-)]
-///   If the `proxy` cargo feature of `zbus` is disabled, the attribute is accepted but no proxy
-///   type is generated.
+///   supports all the `proxy` macro-specific sub-attributes (e.g `async_name`). The common
+///   sub-attributes (e.g `name`) are automatically forwarded to the `proxy` macro. If the `proxy`
+///   cargo feature of `zbus` is disabled, the attribute is accepted but no proxy type is generated.
 ///
 /// * `introspection_docs` - whether to include the documentation in the introspection data
 ///   (Default: `true`). If your interface is well-known or well-documented, you may want to set
@@ -277,20 +267,10 @@ pub fn proxy(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///
 /// * `out_args` - When returning multiple values from a method, naming the out arguments become
 ///   important. You can use `out_args` to specify their names.
-#[cfg_attr(
-    feature = "proxy",
-    doc = "* `proxy` - Use this to specify the [`macro@proxy`]-specific method sub-attributes (e.g",
-    doc = "  `object`). The common sub-attributes (e.g `name`) are automatically forwarded to the",
-    doc = "  [`macro@proxy`] macro. Moreover, you can use `visibility` sub-attribute to specify the",
-    doc = "  visibility of the generated proxy type(s)."
-)]
-#[cfg_attr(
-    not(feature = "proxy"),
-    doc = "* `proxy` - Use this to specify the `proxy` macro-specific method sub-attributes (e.g",
-    doc = "  `object`). The common sub-attributes (e.g `name`) are automatically forwarded to the",
-    doc = "  `proxy` macro. Moreover, you can use `visibility` sub-attribute to specify the",
-    doc = "  visibility of the generated proxy type(s)."
-)]
+/// * `proxy` - Use this to specify the `proxy` macro-specific method sub-attributes (e.g `object`).
+///   The common sub-attributes (e.g `name`) are automatically forwarded to the `proxy` macro.
+///   Moreover, you can use `visibility` sub-attribute to specify the visibility of the generated
+///   proxy type(s).
 ///
 ///   In such case, your method must return a tuple containing
 ///   your out arguments, in the same order as passed to `out_args`.

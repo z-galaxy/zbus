@@ -175,30 +175,13 @@ pub(crate) type MsgBroadcaster = Broadcaster<Result<Message>>;
 ///
 /// For higher-level message handling (typed functions, introspection, documentation reasons etc),
 /// it is recommended to wrap the low-level D-Bus messages into Rust functions with the
-#[cfg_attr(
-    all(feature = "proxy", feature = "service"),
-    doc = "[`macro@crate::proxy`] and [`macro@crate::interface`] macros instead of doing it",
-    doc = "directly on a `Connection`."
-)]
-#[cfg_attr(
-    not(all(feature = "proxy", feature = "service")),
-    doc = "`proxy` and `interface` macros (requiring the `proxy` and `service` features",
-    doc = "respectively) instead of doing it directly on a `Connection`."
-)]
+/// `proxy` and `interface` macros (requiring the `proxy` and `service` features respectively)
+/// instead of doing it directly on a `Connection`.
 ///
 /// Typically, a connection is made to the session bus with [`Connection::session`], or to the
-#[cfg_attr(
-    all(feature = "proxy", feature = "service"),
-    doc = "system bus with [`Connection::system`]. Then the connection is used with",
-    doc = "[`crate::Proxy`] instances or the on-demand [`ObjectServer`] instance that can be",
-    doc = "accessed through [`Connection::object_server`]."
-)]
-#[cfg_attr(
-    not(all(feature = "proxy", feature = "service")),
-    doc = "system bus with [`Connection::system`]. Then the connection is used with `Proxy`",
-    doc = "instances (requires the `proxy` feature) or the on-demand `ObjectServer` instance that",
-    doc = "can be accessed through `Connection::object_server` (requires the `service` feature)."
-)]
+/// system bus with [`Connection::system`]. Then the connection is used with `Proxy` instances
+/// (requires the `proxy` feature) or the on-demand `ObjectServer` instance that can be accessed
+/// through `Connection::object_server` (requires the `service` feature).
 ///
 /// `Connection` implements [`Clone`] and cloning it is a very cheap operation, as the underlying
 /// data is not cloned. This makes it very convenient to share the connection between different
@@ -794,29 +777,14 @@ impl Connection {
     ///
     /// This is the same as [`Connection::request_name`] but allows to specify the flags to use when
     /// requesting the name.
-    #[cfg_attr(
-        feature = "proxy",
-        doc = "If the [`RequestNameFlags::DO_NOT_QUEUE`] flag is not specified and request ends",
-        doc = "up in the queue, you can use [`crate::fdo::NameAcquiredStream`] to be notified",
-        doc = "when the name is acquired. A queued name request can be cancelled using",
-        doc = "[`Connection::release_name`].",
-        doc = "",
-        doc = "If the [`RequestNameFlags::ALLOW_REPLACEMENT`] flag is specified, the requested",
-        doc = "name can be lost if another peer requests the same name. You can use",
-        doc = "[`crate::fdo::NameLostStream`] to be notified when the name is lost"
-    )]
-    #[cfg_attr(
-        not(feature = "proxy"),
-        doc = "If the [`RequestNameFlags::DO_NOT_QUEUE`] flag is not specified and request ends",
-        doc = "up in the queue, you can use `fdo::NameAcquiredStream` (requires the `proxy`",
-        doc = "feature) to be notified when the name is acquired. A queued name request can be",
-        doc = "cancelled using [`Connection::release_name`].",
-        doc = "",
-        doc = "If the [`RequestNameFlags::ALLOW_REPLACEMENT`] flag is specified, the requested",
-        doc = "name can be lost if another peer requests the same name. You can use",
-        doc = "`fdo::NameLostStream` (requires the `proxy` feature) to be notified when the name",
-        doc = "is lost"
-    )]
+    /// If the [`RequestNameFlags::DO_NOT_QUEUE`] flag is not specified and request ends up in
+    /// the queue, you can use `fdo::NameAcquiredStream` (requires the `proxy` feature) to be
+    /// notified when the name is acquired. A queued name request can be cancelled using
+    /// [`Connection::release_name`].
+    ///
+    /// If the [`RequestNameFlags::ALLOW_REPLACEMENT`] flag is specified, the requested name can
+    /// be lost if another peer requests the same name. You can use `fdo::NameLostStream`
+    /// (requires the `proxy` feature) to be notified when the name is lost.
     ///
     /// # Example
     ///
@@ -874,22 +842,10 @@ impl Connection {
     /// # Caveats
     ///
     /// * Same as that of [`Connection::request_name`].
-    #[cfg_attr(
-        feature = "proxy",
-        doc = "* If you wish to track changes to name ownership after this call, make sure that",
-        doc = "  the [`crate::fdo::NameAcquiredStream`] and/or [`crate::fdo::NameLostStream`]",
-        doc = "  instance(s) are created **before** calling this method. Otherwise, you may loose",
-        doc = "  the signal if it's emitted after this call but just before the stream instance",
-        doc = "  get created."
-    )]
-    #[cfg_attr(
-        not(feature = "proxy"),
-        doc = "* If you wish to track changes to name ownership after this call, make sure that",
-        doc = "  the `fdo::NameAcquiredStream` and/or `fdo::NameLostStream` instance(s) (requiring",
-        doc = "  the `proxy` feature) are created **before** calling this method. Otherwise, you",
-        doc = "  may loose the signal if it's emitted after this call but just before the stream",
-        doc = "  instance get created."
-    )]
+    /// * If you wish to track changes to name ownership after this call, make sure that the
+    ///   `fdo::NameAcquiredStream` and/or `fdo::NameLostStream` instance(s) (requiring the `proxy`
+    ///   feature) are created **before** calling this method. Otherwise, you may loose the signal
+    ///   if it's emitted after this call but just before the stream instance get created.
     pub async fn request_name_with_flags<'w, W>(
         &self,
         well_known_name: W,
