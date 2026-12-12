@@ -1331,6 +1331,7 @@ impl Connection {
                             }
                             let server = conn.object_server();
                             let dispatched = server.dispatch_call(
+                                &conn,
                                 &msg,
                                 &hdr,
                                 #[cfg(all(target_os = "linux", feature = "handover"))]

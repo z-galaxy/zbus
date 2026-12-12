@@ -712,14 +712,14 @@ impl ObjectServer {
     /// With the `handover` feature, on Linux, the call is `under_way` until its reply is sent, by
     /// the task that this hands it on to if its interface has one spawned for each call.
     // The macro sees `under_way` in every build, as it runs before `cfg` takes the parameter out.
-    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, under_way)))]
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, conn, under_way)))]
     pub(crate) async fn dispatch_call(
         &self,
+        conn: &Connection,
         msg: &Message,
         hdr: &Header<'_>,
         #[cfg(all(target_os = "linux", feature = "handover"))] under_way: UnderWay,
     ) -> Result<()> {
-        let conn = self.connection();
         // The call stays under way here until it is answered, unless a task is spawned for it,
         // which then takes this along.
         #[cfg(all(target_os = "linux", feature = "handover"))]
@@ -727,7 +727,7 @@ impl ObjectServer {
 
         if let Err(e) = self
             .dispatch_method_call_try(
-                &conn,
+                conn,
                 msg,
                 hdr,
                 #[cfg(all(target_os = "linux", feature = "handover"))]
