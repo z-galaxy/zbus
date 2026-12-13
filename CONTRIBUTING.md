@@ -32,6 +32,9 @@ Same rules apply here as for bug reports and feature requests. Plus:
   [`git-absorb`](https://github.com/tummychow/git-absorb) and
   [`git-revise`](https://github.com/mystor/git-revise) extremely useful, especially if you're not
   very familiar with interactive rebasing and modifying commits in git.
+* An AI agent reviews pull requests on behalf of the maintainers and identifies itself in each
+  review and comment. Treat its feedback as you would any other reviewer's. If you disagree with
+  a finding, please reply and explain why.
 
 ### Commit messages
 
