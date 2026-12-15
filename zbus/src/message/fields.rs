@@ -1,6 +1,6 @@
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
-    de::{Error, SeqAccess, Visitor},
+    de::{DeserializeSeed, Error, IgnoredAny, MapAccess, SeqAccess, Unexpected, Visitor},
     ser::{SerializeSeq, SerializeStruct},
 };
 use std::{borrow::Cow, num::NonZeroU32};
@@ -132,6 +132,7 @@ impl<'de> Visitor<'de> for FieldsVisitor {
                 Field::Sender(sender) => fields.sender = Some(sender),
                 Field::Signature(signature) => fields.signature = Cow::Owned(signature),
                 Field::UnixFds(unix_fds) => fields.unix_fds = Some(unix_fds),
+                Field::Unknown => (),
             }
         }
 
@@ -157,6 +158,7 @@ enum Field<'f> {
     Sender(UniqueName<'f>),
     Signature(Signature),
     UnixFds(u32),
+    Unknown,
 }
 
 impl<'de: 'f, 'f> Deserialize<'de> for Field<'f> {
@@ -182,23 +184,119 @@ impl<'de> Visitor<'de> for FieldVisitor {
         V: SeqAccess<'de>,
     {
         let code = visitor
-            .next_element::<FieldCode>()?
+            .next_element::<u8>()?
             .ok_or_else(|| V::Error::invalid_length(0, &self))?;
-        let field = match code {
-            FieldCode::Path => value(&mut visitor)?.map(Field::Path),
-            FieldCode::Interface => value(&mut visitor)?.map(Field::Interface),
-            FieldCode::Member => value(&mut visitor)?.map(Field::Member),
-            FieldCode::ErrorName => value(&mut visitor)?.map(Field::ErrorName),
-            FieldCode::ReplySerial => value(&mut visitor)?.map(Field::ReplySerial),
-            FieldCode::Destination => value(&mut visitor)?.map(Field::Destination),
-            FieldCode::Sender => value(&mut visitor)?.map(Field::Sender),
-            FieldCode::Signature => {
+        let field = match FieldCode::try_from(code) {
+            Ok(FieldCode::Path) => value(&mut visitor)?.map(Field::Path),
+            Ok(FieldCode::Interface) => value(&mut visitor)?.map(Field::Interface),
+            Ok(FieldCode::Member) => value(&mut visitor)?.map(Field::Member),
+            Ok(FieldCode::ErrorName) => value(&mut visitor)?.map(Field::ErrorName),
+            Ok(FieldCode::ReplySerial) => value(&mut visitor)?.map(Field::ReplySerial),
+            Ok(FieldCode::Destination) => value(&mut visitor)?.map(Field::Destination),
+            Ok(FieldCode::Sender) => value(&mut visitor)?.map(Field::Sender),
+            Ok(FieldCode::Signature) => {
                 value(&mut visitor)?.map(|BodySignature(signature)| Field::Signature(signature))
             }
-            FieldCode::UnixFDs => value(&mut visitor)?.map(Field::UnixFds),
+            Ok(FieldCode::UnixFDs) => value(&mut visitor)?.map(Field::UnixFds),
+            Err(()) if code == 0 => {
+                return Err(V::Error::invalid_value(
+                    Unexpected::Unsigned(0),
+                    &"a non-zero D-Bus header field code",
+                ));
+            }
+            Err(()) => visitor
+                .next_element_seed(IgnoredVariantSeed)?
+                .map(|()| Field::Unknown),
         };
 
         field.ok_or_else(|| V::Error::invalid_length(1, &self))
+    }
+}
+
+/// Deserialize a variant only to validate that it carries a non-empty signature and well-formed
+/// value, without allocating a [`Variant`](enum@Variant).
+struct IgnoredVariantSeed;
+
+impl<'de> DeserializeSeed<'de> for IgnoredVariantSeed {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_struct("Variant", &["signature", "value"], self)
+    }
+}
+
+impl<'de> Visitor<'de> for IgnoredVariantSeed {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Variant")
+    }
+
+    fn visit_seq<V>(self, mut seq: V) -> Result<(), V::Error>
+    where
+        V: SeqAccess<'de>,
+    {
+        let sig: Signature = seq
+            .next_element()?
+            .ok_or_else(|| Error::invalid_length(0, &self))?;
+        if sig == Signature::Unit {
+            return Err(Error::invalid_value(
+                Unexpected::Str(""),
+                &"a non-empty variant signature",
+            ));
+        }
+
+        seq.next_element::<IgnoredAny>()?
+            .ok_or_else(|| Error::invalid_length(1, &self))?;
+
+        Ok(())
+    }
+
+    fn visit_map<V>(self, mut map: V) -> Result<(), V::Error>
+    where
+        V: MapAccess<'de>,
+    {
+        let mut signature: Option<Signature> = None;
+        let mut has_value = false;
+
+        while let Some(field) = map.next_key::<String>()? {
+            match field.as_str() {
+                "signature" => {
+                    let sig: Signature = map.next_value()?;
+                    if sig == Signature::Unit {
+                        return Err(Error::invalid_value(
+                            Unexpected::Str(""),
+                            &"a non-empty variant signature",
+                        ));
+                    }
+                    if signature.replace(sig).is_some() {
+                        return Err(Error::duplicate_field("signature"));
+                    }
+                }
+                "value" => {
+                    if has_value {
+                        return Err(Error::duplicate_field("value"));
+                    }
+                    map.next_value::<IgnoredAny>()?;
+                    has_value = true;
+                }
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+
+        if signature.is_none() {
+            return Err(Error::missing_field("signature"));
+        }
+        if !has_value {
+            return Err(Error::missing_field("value"));
+        }
+
+        Ok(())
     }
 }
 

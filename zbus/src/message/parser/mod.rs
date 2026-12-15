@@ -12,10 +12,10 @@
 //! those that libdbus rejects as well: one with a string or a signature that a 0 doesn't end, or
 //! with a field that comes more than once, which serde takes the last value of. It also rejects one
 //! that runs past the end of its bytes, which serde takes if all that's missing is the byte that
-//! ends its last string. Like serde, it rejects a field with an unknown code, rather than ignoring
-//! it as the specification asks, and it doesn't check the padding after the header. That padding is
-//! checked as a message is received, along with the rest of what makes a message whole, such as
-//! the fields that its type requires.
+//! ends its last string. Both it and serde ignore fields with unknown codes (`> UNIX_FDS`) after
+//! validating their variants, as the specification asks, while rejecting field code `0`. It doesn't
+//! check the padding after the header. That padding is checked as a message is received, along with
+//! the rest of what makes a message whole, such as the fields that its type requires.
 //!
 //! It's made of winnow's combinators, but for the `u32`s, which are taken as 4 bytes and converted
 //! at once: winnow's parsers of integers build them a byte at a time, which takes more

@@ -1,9 +1,12 @@
 //! Why parsing a header fails.
 
+use std::str::Utf8Error;
+
+use serde::de::{Error as _, Unexpected};
 use winnow::error::{FromExternalError, ParserError};
 
 use super::Input;
-use crate::{Error, wire};
+use crate::{Error, MaxDepthExceeded, wire};
 
 /// Why parsing a header failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,15 +23,29 @@ pub(super) enum ParseError {
     Serial,
     /// A padding byte isn't 0.
     PaddingNot0(u8),
-    /// A field has an unknown code, a value of the wrong type, or a string or a signature that a 0
+    /// A field has code 0, a value of the wrong type, or a string or a signature that a 0
     /// doesn't end, comes more than once, or is a reply serial of 0.
     Field,
     /// A name is invalid, for the reason given.
     Name(&'static str),
     /// The path isn't a valid object path.
     ObjectPath,
-    /// The signature of the body is invalid.
+    /// The signature of the body or of a variant is invalid.
     Signature,
+    /// A boolean inside an unknown field's variant is neither 0 nor 1.
+    Bool(u32),
+    /// A string or a signature inside an unknown field's variant doesn't end with a 0.
+    StringEnd(u8),
+    /// A string inside an unknown field's variant contains an interior 0.
+    StrNul,
+    /// A string inside an unknown field's variant isn't valid UTF-8.
+    Utf8(Utf8Error),
+    /// A file descriptor inside an unknown field's variant isn't valid.
+    Fd,
+    /// An array inside an unknown field's variant has an invalid length.
+    ArrayLen(u32),
+    /// A value inside an unknown field's variant exceeds the maximum container depth.
+    Depth,
 }
 
 impl ParserError<Input<'_>> for ParseError {
@@ -65,6 +82,22 @@ impl From<ParseError> for Error {
             ParseError::Signature => {
                 Error::SignatureParse(wire::signature::Error::InvalidSignature)
             }
+            ParseError::Bool(value) => {
+                Error::invalid_value(Unexpected::Unsigned(value.into()), &"0 or 1")
+            }
+            ParseError::StringEnd(byte) => Error::invalid_value(
+                Unexpected::Unsigned(byte.into()),
+                &"the 0 that ends a string",
+            ),
+            ParseError::StrNul => {
+                Error::invalid_value(Unexpected::Char('\0'), &"a string without a 0 in it")
+            }
+            ParseError::Utf8(e) => Error::Utf8(e),
+            ParseError::Fd => Error::UnknownFd,
+            ParseError::ArrayLen(len) => {
+                Error::invalid_length(len as usize, &"a multiple of the size of the elements")
+            }
+            ParseError::Depth => Error::MaxDepthExceeded(MaxDepthExceeded::Container),
         }
     }
 }

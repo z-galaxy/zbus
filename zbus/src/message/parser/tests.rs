@@ -95,10 +95,87 @@ fn decoding_fields_in_a_self_describing_format() {
 
 #[test]
 fn unknown_fields() {
-    // The specification asks for a field with an unknown code to be ignored, but decoding a
-    // header through serde rejects it, and so does the parser.
-    let bytes = raw_header(&[10, 1, b's', 0, 1, 0, 0, 0, b'a', 0]);
+    // Unknown field codes (> 9) are ignored after validating their variants, both by the parser
+    // and through serde, in both byte orders. Code 0 (INVALID) and malformed variants still fail.
+    for endian in [LE, BE] {
+        let mut fields = vec![
+            // Field code 10 with variant<string>("a") before a known Member field.
+            10, 1, b's', 0,
+        ];
+        fields.extend(match endian {
+            LE => 1u32.to_le_bytes(),
+            BE => 1u32.to_be_bytes(),
+        });
+        fields.extend([b'a', 0, 0, 0, 0, 0, 0, 0]);
+        // Member = "Ping"
+        fields.extend([3, 1, b's', 0]);
+        fields.extend(match endian {
+            LE => 4u32.to_le_bytes(),
+            BE => 4u32.to_be_bytes(),
+        });
+        fields.extend([b'P', b'i', b'n', b'g', 0, 0, 0, 0]);
+        // Repeated unknown field code 10 with container variant<(ys)>((7, "ok")).
+        fields.extend([10, 4, b'(', b'y', b's', b')', 0, 0, 7, 0, 0, 0]);
+        fields.extend(match endian {
+            LE => 2u32.to_le_bytes(),
+            BE => 2u32.to_be_bytes(),
+        });
+        fields.extend([b'o', b'k', 0]);
+
+        let mut bytes = vec![
+            match endian {
+                LE => b'l',
+                BE => b'B',
+            },
+            1,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+        ];
+        bytes.extend(match endian {
+            LE => 1u32.to_le_bytes(),
+            BE => 1u32.to_be_bytes(),
+        });
+        bytes.extend(match endian {
+            LE => u32::try_from(fields.len()).unwrap().to_le_bytes(),
+            BE => u32::try_from(fields.len()).unwrap().to_be_bytes(),
+        });
+        bytes.extend(fields);
+
+        let parsed = header(&bytes);
+        assert_eq!(parsed.member().unwrap(), "Ping");
+
+        let data = Data::new(&bytes[..], Context::new(endian, 0));
+        let (decoded, decoded_len) = data.deserialize::<Header<'_>>().unwrap();
+        assert_eq!(decoded_len, bytes.len());
+        assert_eq!(decoded.member().unwrap(), "Ping");
+    }
+
+    // Field code 0 is invalid.
+    let bytes = raw_header(&[0, 1, b's', 0, 1, 0, 0, 0, b'a', 0]);
     assert_eq!(parse(&bytes).unwrap_err(), Error::InvalidField);
+    let data = Data::new(&bytes[..], Context::new(LE, 0));
+    assert!(data.deserialize::<Header<'_>>().is_err());
+
+    // Malformed unknown field variant (invalid UTF-8 and invalid signature) still fails.
+    let bad_utf8 = raw_header(&[10, 1, b's', 0, 1, 0, 0, 0, 0xff, 0]);
+    assert!(matches!(parse(&bad_utf8), Err(Error::Utf8(_))));
+    let bad_sig = raw_header(&[10, 2, b'a', b'{', 0, 0, 0, 0]);
+    assert!(matches!(parse(&bad_sig), Err(Error::SignatureParse(_))));
+
+    // Self-describing format (JSON) skips unknown fields and rejects code 0.
+    let json = r#"[
+        [10, {"signature": "s", "value": "ignored"}],
+        [3, {"signature": "s", "value": "Ping"}]
+    ]"#;
+    let fields: Fields<'_> = serde_json::from_str(json).unwrap();
+    assert_eq!(fields.member.unwrap(), "Ping");
+
+    let json_zero = r#"[[0, {"signature": "s", "value": "invalid"}]]"#;
+    assert!(serde_json::from_str::<Fields<'_>>(json_zero).is_err());
 }
 
 #[test]

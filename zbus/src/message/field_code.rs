@@ -33,3 +33,22 @@ pub(crate) enum FieldCode {
     /// Code for [`Field::UnixFDs`](enum.Field.html#variant.UnixFDs).
     UnixFDs = 9,
 }
+
+impl TryFrom<u8> for FieldCode {
+    type Error = ();
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::Path),
+            2 => Ok(Self::Interface),
+            3 => Ok(Self::Member),
+            4 => Ok(Self::ErrorName),
+            5 => Ok(Self::ReplySerial),
+            6 => Ok(Self::Destination),
+            7 => Ok(Self::Sender),
+            8 => Ok(Self::Signature),
+            9 => Ok(Self::UnixFDs),
+            _ => Err(()),
+        }
+    }
+}

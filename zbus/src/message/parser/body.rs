@@ -23,7 +23,7 @@ use winnow::stream::{Location, Stream};
 use zbus_utils::{object_path, signature};
 
 use super::{
-    Input,
+    Input, ParseError,
     byte_order::{BigEndian, ByteOrder, LittleEndian},
 };
 use crate::{Error, MaxDepthExceeded, Result, message::EndianSig, wire::MAX_ARRAY_LEN};
@@ -54,6 +54,17 @@ pub(crate) fn validate(
         EndianSig::Big => values::<BigEndian>(body, signature, fds),
     }
     .map_err(|invalid| invalid.into_error(body, endian_sig))
+}
+
+/// Check that a variant starts at `input` in byte order `O`, advancing `input` past its value.
+pub(super) fn validate_variant<O: ByteOrder>(
+    input: &mut Input<'_>,
+) -> std::result::Result<(), ParseError> {
+    let start = input.current_token_start();
+    let remaining: &[u8] = input.as_ref();
+
+    value::<O>(input, &mut &b"v"[..], HEADER_VARIANT_DEPTH, 0)
+        .map_err(|invalid| invalid.into_parse_error::<O>(remaining, start))
 }
 
 /// Values of the types of `signature` in turn, in byte order `O`, which fill `body`.
@@ -607,7 +618,45 @@ impl Invalid {
             Self::Depth => Error::MaxDepthExceeded(MaxDepthExceeded::Container),
         }
     }
+
+    /// Convert to [`ParseError`] for a variant parsed from `remaining`, which started at message
+    /// offset `base`.
+    #[cold]
+    fn into_parse_error<O: ByteOrder>(self, remaining: &[u8], base: usize) -> ParseError {
+        match self {
+            Self::OutOfBounds => ParseError::Truncated,
+            Self::ExcessData => ParseError::TooLarge,
+            Self::PaddingNot0(byte) => ParseError::PaddingNot0(byte),
+            Self::Bool(value) => ParseError::Bool(value),
+            Self::StringEnd(byte) => ParseError::StringEnd(byte),
+            Self::Str(start) => {
+                let local_start = start as usize - base;
+                let len = remaining
+                    .get(local_start - 4..local_start)
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .map(O::u32_from_bytes)
+                    .unwrap_or(0) as usize;
+                match remaining
+                    .get(local_start..local_start + len)
+                    .map(str::from_utf8)
+                {
+                    Some(Ok(_)) => ParseError::StrNul,
+                    Some(Err(e)) => ParseError::Utf8(e),
+                    None => ParseError::StrNul,
+                }
+            }
+            Self::ObjectPath => ParseError::ObjectPath,
+            Self::Signature => ParseError::Signature,
+            Self::Fd => ParseError::Fd,
+            Self::ArrayLen(len) if len > MAX_ARRAY_LEN => ParseError::TooLarge,
+            Self::ArrayLen(len) => ParseError::ArrayLen(len),
+            Self::Depth => ParseError::Depth,
+        }
+    }
 }
+
+/// Depth of the variant inside `a(yv)` (`array -> struct`).
+const HEADER_VARIANT_DEPTH: u8 = 2;
 
 /// How many containers a value can be in, at most.
 const MAX_DEPTH: u8 = 64;
