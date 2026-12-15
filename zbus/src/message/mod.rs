@@ -455,6 +455,21 @@ impl Message {
         )
     }
 
+    /// Byte ranges of any header fields with unknown codes in [`Self::data`].
+    ///
+    /// Each range covers one `(code, variant)` struct from its code byte through the end of its
+    /// variant value, excluding any 8-byte alignment padding before a following field. A bus
+    /// implementation can drop these ranges when relaying a message while preserving 8-byte
+    /// alignment between kept fields and before the body.
+    ///
+    /// This is only available when the `bus-impl` feature is enabled.
+    #[cfg(feature = "bus-impl")]
+    pub fn unknown_field_ranges(
+        &self,
+    ) -> impl ExactSizeIterator<Item = std::ops::Range<usize>> + DoubleEndedIterator + '_ {
+        self.quick_fields().unknown_field_ranges()
+    }
+
     /// The message, with `sender` for its sender field, in place of the one that it has, if any.
     ///
     /// A bus sets the sender field of each message that it passes on to the unique name of the peer
@@ -974,6 +989,117 @@ mod tests {
                 #[cfg(unix)]
                 assert_eq!(new.data().fds().len(), msg.data().fds().len());
             }
+        }
+    }
+
+    #[cfg(feature = "bus-impl")]
+    #[test]
+    fn strip_unknown_fields_using_ranges() {
+        use crate::wire::{BE, LE, serialized::Context};
+
+        for endian in [LE, BE] {
+            let u32_bytes = |v: u32| match endian {
+                LE => v.to_le_bytes(),
+                BE => v.to_be_bytes(),
+            };
+            let u64_bytes = |v: u64| match endian {
+                LE => v.to_le_bytes(),
+                BE => v.to_be_bytes(),
+            };
+
+            // Build header fields with unknown fields before, between, and after known fields:
+            // - 10: string "a"
+            // - Path (1): "/org/zbus/Test"
+            // - 11: uint64 0x1122334455667788 (inner 8-byte alignment)
+            // - Member (3): "Ping"
+            // - Signature (8): "au" (8 bytes; ends on an 8-byte boundary)
+            // - 12: struct (ys) = (7, "ok")
+            let mut fields = Vec::new();
+            let push_str_field = |buf: &mut Vec<u8>, code: u8, sig_char: u8, s: &[u8]| {
+                buf.extend([code, 1, sig_char, 0]);
+                buf.extend(u32_bytes(s.len() as u32));
+                buf.extend(s);
+                buf.push(0);
+            };
+            let pad8 = |buf: &mut Vec<u8>| {
+                let rem = buf.len() % 8;
+                if rem != 0 {
+                    buf.resize(buf.len() + (8 - rem), 0);
+                }
+            };
+
+            push_str_field(&mut fields, 10, b's', b"a");
+            pad8(&mut fields);
+            push_str_field(&mut fields, 1, b'o', b"/org/zbus/Test");
+            pad8(&mut fields);
+            fields.extend([11, 1, b't', 0, 0, 0, 0, 0]);
+            fields.extend(u64_bytes(0x1122_3344_5566_7788));
+            pad8(&mut fields);
+            push_str_field(&mut fields, 3, b's', b"Ping");
+            pad8(&mut fields);
+            fields.extend([8, 1, b'g', 0, 2, b'a', b'u', 0]);
+            fields.extend([12, 4, b'(', b'y', b's', b')', 0, 0, 7, 0, 0, 0]);
+            fields.extend(u32_bytes(2));
+            fields.extend(b"ok\0");
+
+            let fields_len = fields.len();
+            let mut body_bytes = Vec::new();
+            body_bytes.extend(u32_bytes(4));
+            body_bytes.extend(u32_bytes(42));
+            let mut raw = Vec::new();
+            raw.extend([crate::message::EndianSig::from(endian) as u8, 1, 0, 1]);
+            raw.extend(u32_bytes(body_bytes.len() as u32));
+            raw.extend(u32_bytes(1)); // serial
+            raw.extend(u32_bytes(fields_len as u32));
+            raw.extend(&fields);
+            pad8(&mut raw);
+            let body_offset = raw.len();
+            raw.extend(&body_bytes);
+
+            let msg = Message::from_raw_parts(Data::new(raw, Context::new(endian, 0)), 0).unwrap();
+            let ranges: Vec<_> = msg.unknown_field_ranges().collect();
+            assert_eq!(ranges.len(), 3);
+            assert_eq!(msg.header().path().unwrap(), "/org/zbus/Test");
+            assert_eq!(msg.header().member().unwrap(), "Ping");
+
+            // Strip the unknown fields using the reported ranges, re-aligning kept fields to 8.
+            let bytes = msg.data().bytes();
+            let fields_start = super::PRIMARY_HEADER_SIZE + 4;
+            let orig_fields_end = fields_start
+                + endian.read_u32(&bytes[super::PRIMARY_HEADER_SIZE..fields_start]) as usize;
+            let mut stripped_fields = Vec::new();
+            let mut pos = fields_start;
+            for range in &ranges {
+                if pos < range.start {
+                    stripped_fields.extend_from_slice(&bytes[pos..range.start]);
+                }
+                // Advance past the unknown field and its trailing inter-field padding.
+                pos = range.end;
+                let rem = (pos - fields_start) % 8;
+                if rem != 0 {
+                    pos = (pos + (8 - rem)).min(orig_fields_end);
+                }
+            }
+            if pos < orig_fields_end {
+                stripped_fields.extend_from_slice(&bytes[pos..orig_fields_end]);
+            }
+
+            // Reassemble the relayed message and verify zero unknown fields remain.
+            let mut relayed = bytes[..super::PRIMARY_HEADER_SIZE].to_vec();
+            relayed.extend(u32_bytes(stripped_fields.len() as u32));
+            relayed.extend(&stripped_fields);
+            pad8(&mut relayed);
+            relayed.extend_from_slice(&bytes[body_offset..]);
+
+            let relayed_msg =
+                Message::from_raw_parts(Data::new(relayed, Context::new(endian, 0)), 0).unwrap();
+            assert_eq!(relayed_msg.unknown_field_ranges().len(), 0);
+            assert_eq!(relayed_msg.header().path().unwrap(), "/org/zbus/Test");
+            assert_eq!(relayed_msg.header().member().unwrap(), "Ping");
+            assert_eq!(
+                relayed_msg.body().deserialize::<Vec<u32>>().unwrap(),
+                vec![42]
+            );
         }
     }
 

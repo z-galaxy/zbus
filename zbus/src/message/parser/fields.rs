@@ -49,9 +49,15 @@ fn padding(input: &mut Input<'_>) -> PResult<()> {
 /// may hold any well-formed variant, which is validated and skipped.
 #[inline(always)]
 fn field<O: ByteOrder>(input: &mut Input<'_>) -> PResult<Field> {
+    #[cfg(feature = "bus-impl")]
+    let start = input.current_token_start();
     let code = any(input)?;
     if code > UNIX_FDS {
-        return unknown::<O>(input);
+        return unknown::<O>(
+            input,
+            #[cfg(feature = "bus-impl")]
+            start,
+        );
     }
 
     match (code, variant_signature(input)?) {
@@ -168,8 +174,16 @@ fn nul_terminated<'i>(input: &mut Input<'i>, len: usize) -> PResult<(FieldPos, &
 }
 
 /// A field whose code is unknown (`> UNIX_FDS`): validate and skip its variant.
-fn unknown<O: ByteOrder>(input: &mut Input<'_>) -> PResult<Field> {
-    body::validate_variant::<O>(input).map(|()| Field::Unknown)
+fn unknown<O: ByteOrder>(
+    input: &mut Input<'_>,
+    #[cfg(feature = "bus-impl")] start: usize,
+) -> PResult<Field> {
+    body::validate_variant::<O>(input)?;
+
+    Ok(Field::Unknown {
+        #[cfg(feature = "bus-impl")]
+        pos: FieldPos::new(start, input.current_token_start()),
+    })
 }
 
 const PATH: u8 = FieldCode::Path as u8;

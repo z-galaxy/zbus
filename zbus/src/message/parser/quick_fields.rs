@@ -30,6 +30,9 @@ pub(crate) struct QuickFields {
     /// Where the signature lies, if the message has one.
     signature_pos: Option<FieldPos>,
     unix_fds: Option<u32>,
+    /// Byte ranges of header fields with unknown codes (`> UNIX_FDS`).
+    #[cfg(feature = "bus-impl")]
+    unknown_fields: Vec<FieldPos>,
     /// A bit for the code of each field that came, and [`REPEATED`] if one came more than once.
     codes: u16,
 }
@@ -124,6 +127,14 @@ impl QuickFields {
         self.sender.map(FieldPos::range)
     }
 
+    /// Byte ranges of header fields with unknown codes in the message bytes.
+    #[cfg(feature = "bus-impl")]
+    pub(in crate::message) fn unknown_field_ranges(
+        &self,
+    ) -> impl ExactSizeIterator<Item = Range<usize>> + DoubleEndedIterator + '_ {
+        self.unknown_fields.iter().copied().map(FieldPos::range)
+    }
+
     /// The fields of the same message with a sender field added after the others, whose name lies
     /// at `name`, which the message didn't have.
     #[cfg(feature = "bus-impl")]
@@ -171,7 +182,13 @@ impl Accumulate<Field> for QuickFields {
                 self.signature_pos = Some(pos);
             }
             Field::UnixFds(unix_fds) => self.unix_fds = Some(unix_fds),
-            Field::Unknown => (),
+            Field::Unknown {
+                #[cfg(feature = "bus-impl")]
+                pos,
+            } => {
+                #[cfg(feature = "bus-impl")]
+                self.unknown_fields.push(pos);
+            }
         }
     }
 }
@@ -199,7 +216,10 @@ pub(super) enum Field {
         pos: FieldPos,
     },
     UnixFds(u32),
-    Unknown,
+    Unknown {
+        #[cfg(feature = "bus-impl")]
+        pos: FieldPos,
+    },
 }
 
 impl Field {
@@ -216,7 +236,7 @@ impl Field {
             Self::Sender(_) => Some(FieldCode::Sender),
             Self::Signature { .. } => Some(FieldCode::Signature),
             Self::UnixFds(_) => Some(FieldCode::UnixFDs),
-            Self::Unknown => None,
+            Self::Unknown { .. } => None,
         }
     }
 
