@@ -11,7 +11,10 @@ use ordered_stream::{OrderedStream, PollResult};
 use zruntime::{EventListener, broadcast::Receiver as ActiveReceiver};
 
 #[cfg(all(target_os = "linux", feature = "handover"))]
-use crate::connection::{Handover, handover::Backlog};
+use zoter::{Store, Stored};
+
+#[cfg(all(test, target_os = "linux", feature = "handover", feature = "p2p"))]
+use crate::connection::Handover;
 use crate::{
     AsyncDrop, Connection, MatchRule, OwnedMatchRule, Result,
     connection::ConnectionInner,
@@ -49,10 +52,6 @@ pub struct MessageStream {
     // Whether this stream has already yielded its `None`. The channel below cannot be asked:
     // a cancelled reader never gets to close it, so it stays open past the stream's end.
     terminated: bool,
-    // What a hand-over through this stream took off its queue and the stream is yet to yield,
-    // which it yields first.
-    #[cfg(all(target_os = "linux", feature = "handover"))]
-    backlog: Backlog,
 }
 
 impl Clone for MessageStream {
@@ -63,8 +62,6 @@ impl Clone for MessageStream {
             // listener when it first needs one and runs to its own end.
             closed_listener: None,
             terminated: false,
-            #[cfg(all(target_os = "linux", feature = "handover"))]
-            backlog: self.backlog.clone(),
         }
     }
 }
@@ -215,15 +212,17 @@ impl MessageStream {
         self.inner.msg_receiver.set_capacity(max_queued);
     }
 
-    /// Hand the connection of this stream over, as [`Connection::hand_over`] does, with the
-    /// messages that this stream is yet to yield, for a connection in this process or in another
-    /// one to go on from where it stopped, through
-    /// [`Builder::take_over`](crate::connection::Builder::take_over).
+    /// Hand the connection of this stream over to the next instance of the program through
+    /// `store`, the file descriptor store of systemd, as [`Connection::hand_over`] does, with the
+    /// messages that this stream is yet to yield, and return what was stored.
     ///
-    /// [The module of the hand-over](crate::connection::handover) tells how it goes. The stream is
-    /// to be one that has had every message of its connection, from the first, as the one that
-    /// [`Builder::build_message_stream`] builds along with the connection has. Stop taking
-    /// messages off it, and finish what you do with those that you took, before you call this.
+    /// The next instance goes on with the connection through [`Builder::take_over`], and gets
+    /// those messages first on the stream that [`Builder::build_message_stream`] builds along with
+    /// it. [The module of the hand-over](crate::connection::handover) tells how it goes. This
+    /// stream is to be one that has had every message of its connection, from the first, as the
+    /// one that [`Builder::build_message_stream`] builds along with the connection has. Stop
+    /// taking messages off it, and finish what you do with those that you took, before you call
+    /// this.
     ///
     /// This method is only available on Linux, with the `handover` feature.
     ///
@@ -234,50 +233,30 @@ impl MessageStream {
     /// queued on this stream off it, as a connection that waits for room in the stream to queue a
     /// message there neither reads on nor stops otherwise.
     ///
-    /// The [`Handover`] that it gives holds the messages that were queued on this stream and that
-    /// it did not yield, as they are, along with the method calls that the object server didn't
-    /// take, in the order that the connection read them, each for those that are yet to get it.
-    /// The stream then ends: it yields `None`, as it has nothing left to yield.
+    /// The hand-over holds the messages that were queued on this stream and that it did not yield,
+    /// as they are, along with the method calls that the object server didn't take, in the order
+    /// that the connection read them, each for those that are yet to get it.
     ///
-    /// # The messages of the stream
-    ///
-    /// What the hand-over takes off the queue of this stream stays with the stream, not with the
-    /// future of the hand-over, until the hand-over commits, so none of what the stream is yet to
-    /// yield is lost, whatever comes of the hand-over:
-    ///
-    /// * Once the hand-over commits, all of it is in the [`Handover`].
-    /// * If the hand-over fails, or its future is dropped, the stream yields what the hand-over
-    ///   took off its queue, oldest first, then what is still queued. As the connection stopped
-    ///   reading, unless the hand-over failed before it stopped it, the stream then ends.
-    /// * A later hand-over through this stream goes on from where the one before it stopped, with
-    ///   all of that. It hands the connection over if what failed the one before doesn't fail it,
-    ///   as with a flush under way that held the hand-over up until it was given up on, or a lack
-    ///   of file descriptors that has gone. Otherwise, take the messages off the stream, deal with
-    ///   them, and close the connection.
+    /// The stream goes with the hand-over, whatever comes of it. A hand-over that fails, or whose
+    /// future is dropped, even unpolled, takes what the stream was yet to yield along with it.
+    /// Once such a hand-over has stopped the connection reading, every later hand-over of the
+    /// connection fails, through a stream or through none, rather than hand it over without those
+    /// messages.
     ///
     /// # The other streams of the connection
     ///
     /// The connection is to have no other stream without a match rule, a clone of this one
     /// included: such a stream has the messages that this one has, which the connection that goes
     /// on would give its stream once more. So this fails, before anything is done to the
-    /// connection, which reads on, where the connection has another such stream. Drop it, and
-    /// call this again: what this stream is yet to yield is handed over then, whatever a stream
-    /// that is gone by then yielded of it. Streams for match rules, as those of proxies are, and
-    /// the object server are no such streams: the connection hands over nothing for them.
+    /// connection, which reads on, where the connection has another such stream. Streams for match
+    /// rules, as those of proxies are, and the object server are no such streams: the connection
+    /// hands over nothing for them.
     ///
     /// A stream without a match rule made from the start of the hand-over until the connection
     /// stops reading, such as on another thread, can have messages that the hand-over holds too.
     /// The hand-over then fails once the connection stopped reading, with an error that says so,
-    /// and so does every later hand-over through a stream of the connection. Take the messages
-    /// off this stream, which keeps what the hand-over took off its queue, deal with them, and
-    /// close the connection. A stream made once the connection stopped reading gets nothing that
-    /// the hand-over holds, and changes nothing.
-    ///
-    /// Once a hand-over through this stream has stopped the connection reading, it may have taken
-    /// messages off this stream that another stream doesn't have, as that stream yielded them or
-    /// was made after them. A hand-over through any other stream of the connection, a clone of
-    /// this one included, or through none ([`Connection::hand_over`]), then fails, rather than
-    /// hand the connection over without them.
+    /// and so does every later hand-over of the connection. A stream made once the connection
+    /// stopped reading gets nothing that the hand-over holds, and changes nothing.
     ///
     /// While it waits for the calls that the object server has under way, the connection reads on,
     /// and the hand-over takes what it queues on this stream off it: nothing bounds how much that
@@ -285,36 +264,52 @@ impl MessageStream {
     ///
     /// # Errors
     ///
-    /// Those of [`Connection::hand_over`], after which the stream keeps what the hand-over took
-    /// off its queue, as told above, and:
+    /// Those of [`Connection::hand_over`], and:
     ///
     /// * [`Error::Unsupported`], before anything is done to the connection, which reads on, for a
     ///   stream for a match rule ([`MessageStream::for_match_rule`]), which never had the messages
     ///   that did not match it, and where the connection has another stream without a match rule, a
     ///   clone of this one included, as told above.
     /// * [`Error::InputOutput`] of kind [`NotConnected`](std::io::ErrorKind::NotConnected), with
-    ///   nothing taken out of the connection, if a hand-over through another stream stopped the
+    ///   nothing taken out of the connection, if a hand-over through a stream stopped the
     ///   connection reading before, or if another stream without a match rule was made while this
     ///   hand-over, or one before it, stopped the connection reading, as told above. The connection
-    ///   has stopped reading then, unless it ended before, and the stream keeps what the hand-over
-    ///   took off its queue.
+    ///   has stopped reading then, unless it ended before.
     ///
     /// [`Builder::build_message_stream`]: crate::connection::Builder::build_message_stream
+    /// [`Builder::take_over`]: crate::connection::Builder::take_over
     /// [`Error::InputOutput`]: crate::Error::InputOutput
     /// [`Error::Unsupported`]: crate::Error::Unsupported
     #[cfg(all(target_os = "linux", feature = "handover"))]
-    pub async fn hand_over(&mut self) -> Result<Handover> {
+    pub async fn hand_over(mut self, store: Store) -> Result<Stored> {
+        let conn = Connection::from(&self);
+        let queue = self.queue_to_hand_over()?;
+
+        conn.store_hand_over(Some(queue), store).await
+    }
+
+    /// Hand the connection of this stream over, as [`MessageStream::hand_over`] does, but for the
+    /// store, for a connection in this process to go on from where it stopped
+    /// ([`Builder::handover`]).
+    ///
+    /// [`Builder::handover`]: crate::connection::Builder::handover
+    #[cfg(all(test, target_os = "linux", feature = "handover", feature = "p2p"))]
+    pub(crate) async fn take_handover(mut self) -> Result<Handover> {
+        let conn = Connection::from(&self);
+        let queue = self.queue_to_hand_over()?;
+
+        conn.hand_over_through(Some(queue)).await
+    }
+
+    /// The queue of this stream, for the connection to be handed over through, unless the stream
+    /// is one for a match rule, which never had the messages that did not match it.
+    #[cfg(all(target_os = "linux", feature = "handover"))]
+    fn queue_to_hand_over(&mut self) -> Result<&mut ActiveReceiver<Result<Message>>> {
         if self.inner.match_rule.is_some() {
             return Err(crate::Error::Unsupported);
         }
-        let conn = Connection::from(&*self);
-        let handover = conn
-            .hand_over_through(Some((&mut self.inner.msg_receiver, &mut self.backlog)))
-            .await?;
-        // Every message that the stream was yet to yield went into the hand-over.
-        self.terminated = true;
 
-        Ok(handover)
+        Ok(&mut self.inner.msg_receiver)
     }
 
     pub(crate) fn for_subscription_channel(
@@ -342,8 +337,6 @@ impl MessageStream {
             },
             closed_listener: None,
             terminated: false,
-            #[cfg(all(target_os = "linux", feature = "handover"))]
-            backlog: Backlog::default(),
         }
     }
 }
@@ -354,10 +347,6 @@ impl stream::Stream for MessageStream {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
 
-        #[cfg(all(target_os = "linux", feature = "handover"))]
-        if let Some(item) = this.backlog.pop() {
-            return Poll::Ready(Some(item));
-        }
         match Pin::new(&mut this.inner.msg_receiver).poll_next(cx) {
             Poll::Ready(Some(item)) => return Poll::Ready(Some(item)),
             Poll::Ready(None) => {
@@ -442,12 +431,6 @@ impl OrderedStream for MessageStream {
 
 impl FusedStream for MessageStream {
     fn is_terminated(&self) -> bool {
-        // The queue can be over while the backlog, which comes before it, still holds messages.
-        #[cfg(all(target_os = "linux", feature = "handover"))]
-        if !self.backlog.is_empty() {
-            return false;
-        }
-
         self.terminated || self.inner.msg_receiver.is_terminated()
     }
 }
@@ -470,8 +453,6 @@ impl From<Connection> for MessageStream {
             },
             closed_listener: None,
             terminated: false,
-            #[cfg(all(target_os = "linux", feature = "handover"))]
-            backlog: Backlog::default(),
         }
     }
 }

@@ -10,77 +10,110 @@
     any(feature = "default-rt", feature = "tokio")
 ))]
 
-use std::{collections::HashMap, io, os::fd::OwnedFd};
+use std::{collections::HashMap, os::fd::OwnedFd, thread, time::Duration};
 
 use futures_util::StreamExt;
 use ntest::timeout;
 use test_log::test;
 use zbus::{
-    Connection, Error, MatchRule, MessageStream, block_on,
-    connection::{Builder, Handover},
-    interface,
-    message::Type,
-    names::OwnedUniqueName,
+    Connection, Error, MatchRule, MessageStream, block_on, connection::Builder, interface,
+    message::Type, names::OwnedUniqueName,
 };
-use zoter::{Restore, Save};
+use zoter::{
+    Restored, Store,
+    testing::{self, Manager},
+};
 
-/// A service that owns a well-known name hands its connection over through
-/// `Connection::hand_over`, and the record of the hand-over. The connection that takes over, with
-/// the same name and interface, has the unique name of the one that was handed over, and the bus
-/// has it as the owner of the well-known name still. A call that a client made before the
-/// hand-over was answered once, one that it makes while no connection reads is answered by the
-/// connection that takes over, and so are those that it makes after that.
+/// A service that restarts through the file descriptor store of systemd, which a fake service
+/// manager keeps here, hands its connection over to the store (`Connection::hand_over`), and the
+/// next instance goes on with it (`Builder::take_over`), under the unique name of the connection
+/// that was handed over, which the bus has as the owner of the name of the service still. A call
+/// that a client made before the hand-over was answered once, one that it makes while no
+/// connection reads is answered by the connection that takes over, and so are those that it makes
+/// after that. The bus has the same match rules for the connection as before, where it tells them.
 #[test]
 #[timeout(15000)]
-fn a_service_is_handed_over_with_its_name() {
+fn a_service_restarts_through_the_store() {
     block_on(async {
+        let manager = Manager::new().unwrap();
+        let client = Connection::session().await.unwrap();
+        let service = start(&manager, STORE_NAME).await;
+        let unique_name = service.unique_name().unwrap().clone();
+        assert_eq!(
+            greeting(&client, STORE_NAME, "before").await,
+            "Hello before!"
+        );
+        let rules = rules_of(&client, &unique_name).await;
+
+        let stored = service.clone().hand_over(store_of(&manager)).await.unwrap();
+
+        assert_eq!(stored.items(), 1);
+        assert!(service.is_closed(), "the connection is open still");
+        // The bus has the connection still, so the call waits for whoever takes it over.
+        let calling = greeting(&client, STORE_NAME, "meanwhile");
+        let (answer, service) =
+            futures_util::future::join(calling, start(&manager, STORE_NAME)).await;
+        assert_eq!(answer, "Hello meanwhile!");
+        assert_eq!(service.unique_name(), Some(&unique_name));
+        assert_eq!(owner(&client, STORE_NAME).await, unique_name);
+        assert_eq!(rules_of(&client, &unique_name).await, rules);
+        assert_eq!(greeting(&client, STORE_NAME, "after").await, "Hello after!");
+    });
+}
+
+/// The next instance of a service connects afresh, under a unique name of its own, where what the
+/// previous one handed over to the store can't be taken over, as a record that a later version of
+/// zbus saved may not be. The bus has the connection that was handed over as the owner of the name
+/// of the service until it finds the connection gone, as the service let no other connection take
+/// the name, so the next instance waits for that.
+#[test]
+#[timeout(15000)]
+fn a_service_that_cant_be_taken_over_connects_afresh() {
+    block_on(async {
+        let manager = Manager::new().unwrap();
+        let client = Connection::session().await.unwrap();
         let service = Builder::session()
-            .name(NAME)
+            .name(AFRESH_NAME)
+            .allow_name_replacements(false)
             .serve_at(PATH, Greeter)
             .build()
             .await
             .unwrap();
         let unique_name = service.unique_name().unwrap().clone();
-        let client = Connection::session().await.unwrap();
-        assert_eq!(greeting(&client, "before").await, "Hello before!");
-        assert_eq!(owner(&client).await, unique_name);
-
-        // The record of the hand-over, and duplicates of its descriptors, as the next instance of
-        // the service gets them, once this one let go of the hand-over.
-        let (record, fds) = {
-            let handover = service.clone().hand_over().await.unwrap();
-
-            assert!(service.is_closed(), "the connection is open still");
-            assert_eq!(handover.unread_len(), 0);
-            let mut record = vec![0; handover.saved_len().unwrap()];
-            handover.save(&mut record).unwrap();
-            let fds = handover
-                .fds()
-                .iter()
-                .map(|fd| fd.try_clone_to_owned())
-                .collect::<io::Result<Vec<OwnedFd>>>()
-                .unwrap();
-
-            (record, fds)
-        };
-        // The bus has the connection still, so the call waits for whoever takes it over.
-        let calling = greeting(&client, "meanwhile");
-        let taking_over = async {
-            let handover = Handover::restore(&record, fds).unwrap();
-
-            Builder::take_over(handover)
-                .name(NAME)
-                .serve_at(PATH, Greeter)
-                .build()
-                .await
+        service.hand_over(store_of(&manager)).await.unwrap();
+        // The socket of the connection, the first descriptor of the item, goes back to the store
+        // with no record, which no version of zbus takes over, and stays open for a moment more
+        // than the store keeps it.
+        let (socket, kept) = {
+            let mut restored = taken_over(&manager).unwrap();
+            let mut items = restored.take_items();
+            let (_record, fds) = items
+                .next()
                 .unwrap()
-        };
-        let (answer, service) = futures_util::future::join(calling, taking_over).await;
+                .restore::<(Vec<u8>, Vec<OwnedFd>)>()
+                .unwrap();
+            let socket = fds.into_iter().next().unwrap();
+            let kept = socket.try_clone().unwrap();
 
-        assert_eq!(answer, "Hello meanwhile!");
-        assert_eq!(service.unique_name(), Some(&unique_name));
-        assert_eq!(owner(&client).await, unique_name);
-        assert_eq!(greeting(&client, "after").await, "Hello after!");
+            (socket, kept)
+        };
+        store_of(&manager)
+            .hand_over(&[][..], [(0, socket)])
+            .unwrap();
+        thread::spawn(move || {
+            let _kept = kept;
+            thread::sleep(Duration::from_millis(500));
+        });
+
+        let service = start(&manager, AFRESH_NAME).await;
+
+        let new_name = service.unique_name().unwrap().clone();
+        assert_ne!(new_name, unique_name);
+        assert_eq!(owner(&client, AFRESH_NAME).await, new_name);
+        assert_eq!(
+            greeting(&client, AFRESH_NAME, "after").await,
+            "Hello after!"
+        );
     });
 }
 
@@ -92,6 +125,7 @@ fn a_service_is_handed_over_with_its_name() {
 #[timeout(15000)]
 fn a_signal_comes_once_to_a_connection_that_took_over() {
     block_on(async {
+        let manager = Manager::new().unwrap();
         let conn = Connection::session().await.unwrap();
         let emitter = Connection::session().await.unwrap();
         let rule = MatchRule::builder()
@@ -106,10 +140,14 @@ fn a_signal_comes_once_to_a_connection_that_took_over() {
         tick(&emitter, 1).await;
         assert_eq!(ticked(&mut signals).await, Some(1));
 
-        let handover = conn.hand_over().await.unwrap();
+        conn.hand_over(store_of(&manager)).await.unwrap();
 
         assert_eq!(ticked(&mut signals).await, None);
-        let conn = Builder::take_over(handover).build().await.unwrap();
+        let conn = Builder::session()
+            .take_over(taken_over(&manager))
+            .build()
+            .await
+            .unwrap();
         let mut signals = MessageStream::for_match_rule(rule, &conn, None)
             .await
             .unwrap();
@@ -129,6 +167,7 @@ fn a_signal_comes_once_to_a_connection_that_took_over() {
 #[timeout(15000)]
 fn match_rules_dont_add_up_with_each_hand_over() {
     block_on(async {
+        let manager = Manager::new().unwrap();
         let client = Connection::session().await.unwrap();
         let rule = MatchRule::builder()
             .msg_type(Type::Signal)
@@ -144,12 +183,13 @@ fn match_rules_dont_add_up_with_each_hand_over() {
         assert!(rules.as_ref().is_none_or(|rules| !rules.is_empty()));
 
         for _ in 0..2 {
-            let handover = conn.hand_over().await.unwrap();
+            conn.hand_over(store_of(&manager)).await.unwrap();
             assert!(
                 signals.next().await.is_none(),
                 "a stream outlived the hand-over"
             );
-            conn = Builder::take_over(handover)
+            conn = Builder::session()
+                .take_over(taken_over(&manager))
                 .name(RULES_NAME)
                 .build()
                 .await
@@ -203,10 +243,37 @@ async fn ticked(signals: &mut MessageStream) -> Option<u32> {
     Some(signal.body().deserialize().unwrap())
 }
 
-/// What the service answers a call of `client` to its `Greet` method with, for `who`.
-async fn greeting(client: &Connection, who: &str) -> String {
+/// An instance of the service that owns `name`, which goes on from what the previous instance
+/// handed over to the store that `manager` keeps, if anything, and connects to the session bus
+/// otherwise.
+async fn start(manager: &Manager, name: &str) -> Connection {
+    Builder::session()
+        .take_over(taken_over(manager))
+        .name(name)
+        .serve_at(PATH, Greeter)
+        .build()
+        .await
+        .unwrap()
+}
+
+/// What the previous instance of the service that `manager` runs handed over to its store, if
+/// anything, as the next instance takes it over.
+fn taken_over(manager: &Manager) -> Option<Restored> {
+    let mut passed = manager.passed().unwrap();
+
+    store_of(manager).take_over(&mut passed).unwrap()
+}
+
+/// The store of the service that `manager` runs.
+fn store_of(manager: &Manager) -> Store {
+    testing::store(manager.notify_socket(), "service", manager.store_max()).unwrap()
+}
+
+/// What the service that owns `name` answers a call of `client` to its `Greet` method with, for
+/// `who`.
+async fn greeting(client: &Connection, name: &str, who: &str) -> String {
     client
-        .call_method(Some(NAME), PATH, Some(NAME), "Greet", &who)
+        .call_method(Some(name), PATH, Some(NAME), "Greet", &who)
         .await
         .unwrap()
         .body()
@@ -214,15 +281,15 @@ async fn greeting(client: &Connection, who: &str) -> String {
         .unwrap()
 }
 
-/// The unique name of the connection that the bus has as the owner of the name of the service.
-async fn owner(client: &Connection) -> OwnedUniqueName {
+/// The unique name of the connection that the bus has as the owner of `name`.
+async fn owner(client: &Connection, name: &str) -> OwnedUniqueName {
     client
         .call_method(
             Some("org.freedesktop.DBus"),
             "/org/freedesktop/DBus",
             Some("org.freedesktop.DBus"),
             "GetNameOwner",
-            &NAME,
+            &name,
         )
         .await
         .unwrap()
@@ -246,3 +313,6 @@ const NAME: &str = "org.zbus.HandoverTest";
 const PATH: &str = "/org/zbus/HandoverTest";
 /// The well-known name of the connection whose match rules are counted, which no other test owns.
 const RULES_NAME: &str = "org.zbus.HandoverTest.Rules";
+/// The well-known names of the services that restart through the store, which no other test owns.
+const STORE_NAME: &str = "org.zbus.HandoverTest.Store";
+const AFRESH_NAME: &str = "org.zbus.HandoverTest.Afresh";

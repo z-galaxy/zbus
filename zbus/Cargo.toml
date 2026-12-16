@@ -123,8 +123,8 @@ p2p = ["comms", "core-p2p"]
 # `Message::with_sender`, all deprecated. The feature still enables them, and `p2p`, until zbus 7
 # removes them along with it.
 bus-impl = ["p2p"]
-# Enables API, on Linux, to hand a connection over, for it to go on in this process or in another
-# one, as a service or a bus that restarts through systemd's file descriptor store does.
+# Enables API, on Linux, to hand a connection over to systemd's file descriptor store, for the next
+# instance of a service or a bus that restarts to go on with it.
 handover = ["comms", "dep:zoter"]
 
 [dependencies]
@@ -179,6 +179,11 @@ zocket = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zoter = { workspace = true, optional = true }
+
+# The fake service manager of zoter, and the store that it keeps, for the tests of hand-overs
+# through systemd's file descriptor store.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+zoter = { workspace = true, features = ["testing"] }
 
 [dev-dependencies]
 zbus_xml.workspace = true

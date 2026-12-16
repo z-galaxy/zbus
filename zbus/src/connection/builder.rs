@@ -5,6 +5,8 @@ use std::os::fd::OwnedFd;
 use std::{collections::HashSet, mem, num::NonZeroUsize, vec};
 #[cfg(all(target_os = "linux", feature = "handover"))]
 use std::{fmt, num::NonZeroU32};
+#[cfg(all(target_os = "linux", feature = "handover"))]
+use zoter::Restored;
 #[cfg(feature = "service")]
 use zruntime::Event;
 use zruntime::broadcast::Receiver as ActiveReceiver;
@@ -39,7 +41,7 @@ use crate::{
     object_server::{ArcInterface, Interface},
 };
 #[cfg(all(target_os = "linux", feature = "handover"))]
-use crate::{message::header::raise_next_serial, names::OwnedUniqueName};
+use crate::{log::warn, message::header::raise_next_serial, names::OwnedUniqueName};
 
 #[cfg(all(target_os = "linux", feature = "handover"))]
 use super::handover::SocketKind;
@@ -117,6 +119,10 @@ pub struct Builder<'a> {
     // the builder of that one.
     #[cfg(all(target_os = "linux", feature = "handover"))]
     taken_over: Option<TakenOver>,
+    // What `Builder::take_over` was given to go on from, if anything, which the build settles
+    // on taking over, or not.
+    #[cfg(all(target_os = "linux", feature = "handover"))]
+    from_store: Option<FromStore>,
     error: Option<Error>,
 }
 
@@ -286,16 +292,43 @@ impl<'a> Builder<'a> {
         builder
     }
 
-    /// A builder for the connection that goes on from `handover`, whichever of
-    /// [`Connection::hand_over`], [`MessageStream::hand_over`] or [`Restore::restore`] gave it, in
-    /// this process or in another one.
+    /// A builder for the connection that goes on from `handover`, which a hand-over of a
+    /// connection in this process gave, as [`Builder::take_over`] goes on from one that the store
+    /// kept. Unlike that, it fails the build where the hand-over is of a connection to a bus and
+    /// `Builder::p2p` was called, with [`Error::Unsupported`], and the connection that goes on
+    /// leaves what the other one left to write for its first send or [`Connection::flush`].
     ///
-    /// The connection runs over the socket of `handover`. It has the GUID, the unique name, the
+    /// [`Connection::flush`]: crate::Connection::flush
+    #[cfg(all(test, target_os = "linux", feature = "handover", feature = "p2p"))]
+    pub(crate) fn handover(handover: Handover) -> Self {
+        let mut builder = Self::from_parts(None, None);
+        builder.p2p = handover.p2p;
+        builder.go_on_from(handover);
+
+        builder
+    }
+
+    /// Go on with the connection that the previous instance of the program handed over to the file
+    /// descriptor store of systemd ([`Connection::hand_over`]), if it did, rather than connect
+    /// as the builder was made to.
+    ///
+    /// `restored` is what [`Store::take_over`] gave, which is `None` where nothing was handed over:
+    /// the builder connects as it was made to then. Otherwise, the connection goes on from the
+    /// first item of `restored`, and the other items, if any, are closed.
+    ///
+    /// This method is only available on Linux, with the `handover` feature.
+    ///
+    /// # Example
+    ///
+    /// [The module of the hand-over](crate::connection::handover#a-service-that-restarts) shows
+    /// a D-Bus service that restarts through this.
+    ///
+    /// # The connection that goes on
+    ///
+    /// The connection runs over the socket of the hand-over. It has the GUID, the unique name, the
     /// passing of file descriptors and the kind (peer-to-peer or bus) of the connection that was
     /// handed over. It goes through no authentication handshake, and a connection to a bus says no
     /// `Hello`.
-    ///
-    /// This method is only available on Linux, with the `handover` feature.
     ///
     /// The connection deals with the messages of the hand-over first, in the order that they were
     /// read. The stream that it is built with yields the messages that the stream of the
@@ -319,84 +352,79 @@ impl<'a> Builder<'a> {
     /// A bus has the connection as the one that was handed over, with its well-known names, which
     /// the connection knows nothing of until it is given them again (`Builder::name`). The calls
     /// that the connection writes first remove the match rules that the one that was handed over
-    /// added at the bus for its streams, its proxies and its names, unless it ran over a write half
-    /// of your own that can't resume writes: [the module of the
+    /// added at the bus for its streams, its proxies and its names: [the module of the
     /// hand-over](crate::connection::handover#what-a-bus-keeps) tells which rules stay with the
     /// bus.
     ///
-    /// What the other connection took to send and didn't write, if anything, it writes ahead of
-    /// its own sends: at its first send, or at [`Connection::flush`], and not before.
-    /// [`Connection::unwritten_len`] counts it from the start. Call [`Connection::flush`] once the
-    /// connection is built, bounded by a timeout, as the flush waits for the peer to read: until
-    /// the connection sends, nothing else writes what the other one left, and the peer may be
-    /// waiting for the rest of a message.
+    /// What the connection that was handed over took to send and didn't write, if anything, the
+    /// connection writes as soon as it is built, ahead of its own sends, so there is no need to
+    /// flush it. [`Connection::unwritten_len`] counts it from the start. It waits on the socket for
+    /// that on a task of its own, which a hand-over of the connection cuts short as it prepares
+    /// ([`Connection::prepare_hand_over`]), so that the write holds up no hand-over. A close of the
+    /// connection ([`Connection::close`]), or its drop, ends the write too, and lets go of the
+    /// rest, as of anything else that the connection is yet to write. A send of the build, such as
+    /// of the signals of an `ObjectManager` about the interfaces of the builder, writes what was
+    /// left first, as any send does, so on a peer-to-peer connection, a peer that doesn't read
+    /// holds such a build up.
     ///
     /// Once the connection is built, the messages that this process builds get serial numbers
     /// from the one that the other connection was to give its next message on, unless they
     /// already would. So the replies to method calls made before the hand-over aren't taken for
     /// those of calls made since.
     ///
-    /// `Builder::server`, `Builder::auth_mechanism` and `Builder::user_id` have no effect on the
-    /// connection here, as there is no handshake, though an invalid GUID given to
-    /// `Builder::server` still fails the build. `Builder::unique_name`, if called, replaces the
-    /// name of `handover`. Everything else is up to the builder, as usual. Like a [`Handover`], the
-    /// builder closes the socket when it is dropped, and so does a build that fails or whose future
-    /// is dropped.
+    /// `Builder::server`, `Builder::auth_mechanism` and `Builder::user_id` have no effect on a
+    /// connection that goes on from a hand-over, as there is no handshake, though an invalid GUID
+    /// given to `Builder::server` still fails the build. `Builder::unique_name`, if called,
+    /// replaces the name of the hand-over. Everything else is up to the builder, as usual. The
+    /// builder closes the socket of the hand-over when it is dropped, and so does a build that
+    /// fails or whose future is dropped.
     ///
-    /// With the `p2p` feature, [`Builder::build`] fails with [`Error::Unsupported`] for a hand-over
-    /// of a connection to a bus that `Builder::p2p` was called for.
+    /// # A hand-over that can't be taken over
     ///
-    /// [`Connection::flush`]: crate::Connection::flush
+    /// Where the hand-over can't be taken over, the builder logs a warning and connects as it was
+    /// made to, as with nothing handed over. That is where:
+    ///
+    /// - the record of the item can't be read, as one that a later version of zbus saved may not
+    ///   be;
+    /// - the item is the hand-over of the other kind of connection than the builder's, peer-to-peer
+    ///   or to a bus (`Builder::p2p`).
+    ///
+    /// The program then starts all the same, under a new unique name, as it would without a
+    /// hand-over. A bus may still have the connection that was handed over as the owner of the
+    /// names of the builder (`Builder::name`), until it finds the socket of that connection closed.
+    /// So where a name has another owner, the build asks for it again each time that its owner
+    /// changes, for up to 5 s in all, before it fails with [`Error::NameTaken`].
+    ///
+    /// [`Connection::close`]: crate::Connection::close
     /// [`Connection::hand_over`]: crate::Connection::hand_over
+    /// [`Connection::prepare_hand_over`]: crate::Connection::prepare_hand_over
     /// [`Connection::unwritten_len`]: crate::Connection::unwritten_len
-    /// [`MessageStream::hand_over`]: crate::MessageStream::hand_over
-    /// [`Restore::restore`]: zoter::Restore::restore
+    /// [`Store::take_over`]: zoter::Store::take_over
     #[cfg(all(target_os = "linux", feature = "handover"))]
-    pub fn take_over(handover: Handover) -> Self {
-        let Handover {
-            socket,
-            server_guid,
-            unique_name,
-            unix_fd_passing,
-            #[cfg(feature = "p2p")]
-            p2p,
-            next_serial,
-            queued,
-            tail,
-            tail_fds,
-            unwritten,
-        } = handover;
-        // The handshake is behind the socket, so it is taken as authenticated.
-        let target = match socket {
-            HandoverSocket::UnixStream(stream) => Target::UnixStream(stream),
-            HandoverSocket::TcpStream(stream) => Target::TcpStream(stream),
-            HandoverSocket::Socket(split) => Target::AuthenticatedSocket(split),
-            // Only a `ChannelHandover` holds a hand-over that is off its channel, and it puts it on
-            // a new one before it hands it out.
-            #[cfg(feature = "p2p")]
-            HandoverSocket::Unpaired(_) => {
-                unreachable!("a hand-over off its channel was handed out")
-            }
+    pub fn take_over(mut self, restored: Option<Restored>) -> Self {
+        let Some(mut restored) = restored else {
+            return self;
         };
-        let mut builder = Self::new(target);
-        #[cfg(feature = "p2p")]
-        {
-            builder.p2p = p2p;
+        let mut items = restored.take_items();
+        let Some(item) = items.next() else {
+            return self;
+        };
+        let id = item.id;
+        let handover = item.restore::<Handover>();
+        let others = items.count();
+        if others > 0 {
+            warn!("Closed the {others} items of the hand-over that follow the one taken over");
         }
-        builder.taken_over = Some(TakenOver {
-            server_guid,
-            unique_name,
-            unix_fd_passing,
-            #[cfg(feature = "p2p")]
-            p2p,
-            next_serial,
-            queued,
-            tail,
-            tail_fds,
-            unwritten,
+        self.from_store = Some(match handover {
+            Ok(handover) => FromStore::Handover(Box::new(handover)),
+            Err(e) => {
+                warn!("Connecting afresh, as item {id} of the hand-over can't be taken over: {e}");
+
+                FromStore::Lost
+            }
         });
 
-        builder
+        self
     }
 
     /// Specify the mechanism to use during authentication.
@@ -775,6 +803,9 @@ impl<'a> Builder<'a> {
         runtime: Runtime,
         activate_msg_stream: bool,
     ) -> Result<(Connection, Option<ActiveReceiver<Result<Message>>>)> {
+        // Before anything of the builder is taken, as the hand-over takes the place of its target.
+        #[cfg(all(target_os = "linux", feature = "handover"))]
+        let settled = self.settle_from_store();
         #[cfg(feature = "p2p")]
         let is_bus_conn = !self.p2p;
         #[cfg(not(feature = "p2p"))]
@@ -855,6 +886,17 @@ impl<'a> Builder<'a> {
             taken_over,
         );
 
+        #[cfg(all(target_os = "linux", feature = "handover"))]
+        if settled == Some(Settled::TakesOver) {
+            conn.write_left();
+        }
+        #[cfg(all(target_os = "linux", feature = "handover"))]
+        if settled == Some(Settled::Afresh) {
+            conn.request_names_in_place(self.names, self.request_name_flags)
+                .await?;
+
+            return Ok((conn, msg_receiver));
+        }
         for name in self.names {
             conn.request_name_with_flags(name, self.request_name_flags)
                 .await?;
@@ -897,6 +939,8 @@ impl<'a> Builder<'a> {
             io_source: None,
             #[cfg(all(target_os = "linux", feature = "handover"))]
             taken_over: None,
+            #[cfg(all(target_os = "linux", feature = "handover"))]
+            from_store: None,
             error,
         }
     }
@@ -924,6 +968,69 @@ impl<'a> Builder<'a> {
         if self.error.is_none() {
             self.error = Some(error);
         }
+    }
+
+    /// Settle how the connection of a builder of [`Builder::take_over`] goes on, if this is
+    /// one: from the hand-over, unless it is of the other kind of connection than the builder's,
+    /// and afresh otherwise, in place of the connection that was handed over.
+    #[cfg(all(target_os = "linux", feature = "handover"))]
+    fn settle_from_store(&mut self) -> Option<Settled> {
+        let handover = match self.from_store.take()? {
+            FromStore::Handover(handover) => handover,
+            FromStore::Lost => return Some(Settled::Afresh),
+        };
+        #[cfg(feature = "p2p")]
+        if handover.p2p != self.p2p {
+            let kind = |p2p| if p2p { "peer-to-peer" } else { "bus" };
+            warn!(
+                "Connecting afresh, as the hand-over is of a {} connection, and the builder of a \
+                 {} one",
+                kind(handover.p2p),
+                kind(self.p2p),
+            );
+
+            return Some(Settled::Afresh);
+        }
+        self.go_on_from(*handover);
+
+        Some(Settled::TakesOver)
+    }
+
+    /// Go on from `handover`: run over its socket, in place of the target that the builder had,
+    /// and keep the rest of it for the build.
+    #[cfg(all(target_os = "linux", feature = "handover"))]
+    fn go_on_from(&mut self, handover: Handover) {
+        let Handover {
+            socket,
+            server_guid,
+            unique_name,
+            unix_fd_passing,
+            #[cfg(feature = "p2p")]
+            p2p,
+            next_serial,
+            queued,
+            tail,
+            tail_fds,
+            unwritten,
+        } = handover;
+        // The handshake is behind the socket, so it is taken as authenticated.
+        self.target = Some(match socket {
+            HandoverSocket::UnixStream(stream) => Target::UnixStream(stream),
+            HandoverSocket::TcpStream(stream) => Target::TcpStream(stream),
+            HandoverSocket::Socket(split) => Target::AuthenticatedSocket(split),
+        });
+        self.taken_over = Some(TakenOver {
+            server_guid,
+            unique_name,
+            unix_fd_passing,
+            #[cfg(feature = "p2p")]
+            p2p,
+            next_serial,
+            queued,
+            tail,
+            tail_fds,
+            unwritten,
+        });
     }
 
     async fn connect(&mut self, is_bus_conn: bool, runtime: &Runtime) -> Result<Authenticated> {
@@ -1077,8 +1184,8 @@ impl<'a> Builder<'a> {
     }
 }
 
-/// What [`Builder::take_over`] keeps of a [`Handover`] for the build: everything but the socket,
-/// which is the target of the builder.
+/// What a builder that goes on from a [`Handover`] keeps of it for the build: everything but the
+/// socket, which is the target of the builder.
 #[cfg(all(target_os = "linux", feature = "handover"))]
 struct TakenOver {
     server_guid: OwnedGuid,
@@ -1131,6 +1238,26 @@ impl TakenOver {
     fn left(self) -> (Vec<(Message, Had)>, Unwritten) {
         (self.queued, self.unwritten)
     }
+}
+
+/// What [`Builder::take_over`] was given to go on from.
+#[cfg(all(target_os = "linux", feature = "handover"))]
+#[derive(Debug)]
+enum FromStore {
+    /// The hand-over of the connection, which the build takes over, unless it finds that it can't.
+    Handover(Box<Handover>),
+    /// A hand-over that can't be taken over, which was closed.
+    Lost,
+}
+
+/// How the connection of a builder of [`Builder::take_over`] goes on, as the build settled.
+#[cfg(all(target_os = "linux", feature = "handover"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settled {
+    /// From the hand-over.
+    TakesOver,
+    /// Afresh, in place of the connection that was handed over, which the bus may still have.
+    Afresh,
 }
 
 /// Shows how many messages, bytes and file descriptors were left unread and unwritten rather than

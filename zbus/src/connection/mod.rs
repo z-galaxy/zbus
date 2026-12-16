@@ -55,7 +55,7 @@ pub use socket::Socket;
 #[cfg(all(target_os = "linux", feature = "handover"))]
 pub mod handover;
 #[cfg(all(target_os = "linux", feature = "handover"))]
-pub use handover::Handover;
+pub(crate) use handover::Handover;
 #[cfg(all(target_os = "linux", feature = "handover"))]
 use handover::{Had, SocketKind, StopStatus};
 
@@ -95,11 +95,20 @@ pub(crate) struct ConnectionInner {
     registered_names: Mutex<HashMap<WellKnownName<'static>, NameStatus>>,
 
     socket_status: Arc<SocketStatus>,
+    /// In an `Arc`, so that the task that writes what the connection that this one took over left
+    /// unwritten can hold it rather than the connection, whose drop then ends that task.
+    #[cfg(all(target_os = "linux", feature = "handover"))]
+    socket_write: Arc<Mutex<SocketWrite>>,
+    #[cfg(not(all(target_os = "linux", feature = "handover")))]
     socket_write: Mutex<SocketWrite>,
     /// Whether the connection can be prepared for a hand-over, as
     /// [`Connection::prepare_hand_over`] tells.
     #[cfg(all(target_os = "linux", feature = "handover"))]
     can_prepare_hand_over: bool,
+    /// Whether a hand-over of the connection can go to another process: whether it runs over a
+    /// socket that zbus drives, a unix or a TCP one, of which the hand-over holds a descriptor.
+    #[cfg(all(target_os = "linux", feature = "handover"))]
+    savable: bool,
 
     // Socket reader task
     #[allow(unused)]
@@ -129,6 +138,10 @@ pub(crate) struct ConnectionInner {
     /// connection is handed over.
     #[cfg(all(target_os = "linux", feature = "handover", feature = "service"))]
     calls: CallsSlot,
+    /// The task that writes what the connection that this one took over left unwritten, if any
+    /// ([`Connection::write_left`]), which a close of the connection, or its drop, cancels.
+    #[cfg(all(target_os = "linux", feature = "handover"))]
+    writing_left: std::sync::Mutex<Option<Task<()>>>,
 
     // The runtime that runs our tasks and times our calls out. Declared after the task handles
     // so that it outlives them.
@@ -472,6 +485,11 @@ impl Connection {
     /// is whole messages, which wait for room. Over a [`Socket`] of your own whose write half can't
     /// resume writes, this returns `false`, changing nothing, as a send over it has to wait for the
     /// half.
+    ///
+    /// So `true` says that no send waits for the socket any more, and not that the connection can
+    /// be handed over: a hand-over goes to the file descriptor store of systemd, which takes no
+    /// `Channel`, and no socket of your own, so [`Connection::hand_over`] fails with
+    /// [`Error::Unsupported`] for a connection over one of those, prepared or not.
     ///
     /// This method is only available on Linux, with the `handover` feature.
     ///
@@ -1531,13 +1549,20 @@ impl Connection {
         );
         #[cfg(all(target_os = "linux", feature = "handover"))]
         let can_prepare_hand_over = socket_write.can_prepare_hand_over();
+        #[cfg(all(target_os = "linux", feature = "handover"))]
+        let savable = socket_write.source().is_some();
 
         let connection = Self {
             inner: Arc::new(ConnectionInner {
                 socket_status,
+                #[cfg(all(target_os = "linux", feature = "handover"))]
+                socket_write: Arc::new(Mutex::new(socket_write)),
+                #[cfg(not(all(target_os = "linux", feature = "handover")))]
                 socket_write: Mutex::new(socket_write),
                 #[cfg(all(target_os = "linux", feature = "handover"))]
                 can_prepare_hand_over,
+                #[cfg(all(target_os = "linux", feature = "handover"))]
+                savable,
                 server_guid: auth.server_guid,
                 #[cfg(unix)]
                 cap_unix_fd,
@@ -1553,6 +1578,8 @@ impl Connection {
                 object_server_dispatch_task: OnceLock::new(),
                 #[cfg(all(target_os = "linux", feature = "handover", feature = "service"))]
                 calls: CallsSlot::default(),
+                #[cfg(all(target_os = "linux", feature = "handover"))]
+                writing_left: Default::default(),
                 socket_reader_task: OnceLock::new(),
                 msg_senders,
                 pending_method_calls,
@@ -1671,6 +1698,10 @@ impl Connection {
     /// was handed over (`Connection::hand_over`), as the socket is no longer the connection's.
     pub async fn close(self) -> Result<()> {
         self.inner.socket_status.activity_event.notify(usize::MAX);
+        // What the connection that this one took over left unwritten is let go of with the rest,
+        // rather than have the close wait for the peer to take it.
+        #[cfg(all(target_os = "linux", feature = "handover"))]
+        self.stop_writing_left();
         let result = self
             .inner
             .socket_write

@@ -5,8 +5,6 @@
 
 #[cfg(feature = "p2p")]
 pub mod channel;
-#[cfg(all(target_os = "linux", feature = "handover", feature = "p2p"))]
-pub use super::handover::ChannelHandover;
 #[cfg(feature = "p2p")]
 pub use channel::Channel;
 
@@ -206,27 +204,8 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
     /// - `already_received_bytes`: Sometimes, zbus already received some bytes from the socket
     ///   belonging to the first message(s) (as part of the connection handshake process). This is
     ///   the buffer containing those bytes (if any). If you're implementing this method, most
-    ///   likely you can safely ignore this parameter. With the `handover` feature, on Linux, a half
-    ///   that can take what it left unread (`ReadHalf::can_take_unread`) is the exception: it has
-    ///   to take these ahead of anything that it reads, or fail on them if it can't make messages
-    ///   of them, as they are also how a connection that takes over (`Builder::take_over`) gets
-    ///   what the other one left unread.
+    ///   likely you can safely ignore this parameter.
     /// - `already_received_fds`: Same goes for file descriptors belonging to first messages.
-    ///
-    /// # Cancellation
-    ///
-    /// With the `handover` feature, on Linux, a hand-over (`Connection::hand_over`) stops the
-    /// connection reading by dropping the future of this method wherever it waits, if
-    /// `ReadHalf::can_take_unread` says that it can.
-    ///
-    /// The default implementation keeps what it read of a message in `already_received_bytes`
-    /// and `already_received_fds`, and never reads past the end of the message. So a call that is
-    /// dropped while it waits loses nothing, as long as a call to `recvmsg` that is dropped while
-    /// it waits loses nothing either: whatever that call took from the transport, the next one
-    /// brings. The next call to this method, given the same two, then goes on from where the
-    /// dropped one stopped. A `recvmsg` that reads with the `read` of Tokio's `AsyncReadExt`, as
-    /// the one in the example of [`Socket`] does, loses nothing when dropped, while one that
-    /// reads with its `read_exact` can lose what it read.
     async fn receive_message(
         &mut self,
         seq: u64,
@@ -318,8 +297,11 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
     }
 
     /// Whether this half can take out what it read off the socket and is yet to return in a
-    /// message, through [`ReadHalf::take_unread`], for its connection to be handed over
-    /// ([`Connection::hand_over`]).
+    /// message, through [`ReadHalf::take_unread`], for its connection to be handed over.
+    ///
+    /// Only connections over the sockets that zbus drives are handed over, as the store that a
+    /// hand-over goes to can't take one over a socket of your own (`Connection::hand_over`). So
+    /// this is for the halves that zbus makes, and hidden: a half of your own has no use for it.
     ///
     /// A half that returns `true` promises four things:
     ///
@@ -329,8 +311,8 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
     ///   `take_unread` to take out.
     /// * `receive_message` takes `already_received_bytes` and `already_received_fds` ahead of
     ///   anything that it reads, or fails on them if it can't make messages of them, rather than
-    ///   leave them behind. That is how a connection that takes over ([`Builder::take_over`]) gets
-    ///   what the other one left unread.
+    ///   leave them behind. That is how a connection that takes over gets what the other one left
+    ///   unread.
     /// * `receive_message` fails with an I/O error of kind
     ///   [`UnexpectedEof`](io::ErrorKind::UnexpectedEof) at the end of the input, once the peer
     ///   closed its end of the socket, as the default implementation does, and with no error of
@@ -341,24 +323,24 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
     ///   out, as a buffered stream does.
     ///
     /// A half that implements [`ReadHalf::recvmsg`] so that a call dropped while it waits loses
-    /// nothing (see the cancellation section of [`ReadHalf::receive_message`]), and that reads
-    /// nothing at the end of the input, and leaves `receive_message` to the default
-    /// implementation, keeps the first three promises, and holds nothing for `take_unread` to take
-    /// out.
+    /// nothing, and that reads nothing at the end of the input, and leaves `receive_message` to
+    /// the default implementation, keeps the first three promises, and holds nothing for
+    /// `take_unread` to take out: the default implementation keeps what it read of a message in
+    /// `already_received_bytes` and `already_received_fds`, and never reads past the end of the
+    /// message.
     ///
     /// The read half of a `Channel` returns `true`. A channel carries whole messages, so it takes
     /// the whole messages that it is given as already received ahead of those that come over the
     /// channel, and fails on part of one. The end of its input is the other end of the channel
     /// being closed.
     ///
-    /// The default implementation returns `false`. Then [`Connection::hand_over`] fails with
-    /// [`Error::Unsupported`] for a connection over this half.
+    /// The default implementation returns `false`, for which a hand-over fails with
+    /// [`Error::Unsupported`].
     ///
     /// This method is only available on Linux, with the `handover` feature.
     ///
-    /// [`Builder::take_over`]: crate::connection::Builder::take_over
     /// [`Error::Unsupported`]: crate::Error::Unsupported
-    /// [`Connection::hand_over`]: crate::Connection::hand_over
+    #[doc(hidden)]
     #[cfg(all(target_os = "linux", feature = "handover"))]
     fn can_take_unread(&self) -> bool {
         false
@@ -368,19 +350,19 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
     /// `bytes`. Move the file descriptors that came in with it, and that no message took, to the
     /// end of `fds`. Both go in the order that they came in.
     ///
-    /// A connection calls this once, as it stops reading for a hand-over
-    /// ([`Connection::hand_over`]), if [`ReadHalf::can_take_unread`] says that it can. That
-    /// comes after its last call to [`ReadHalf::receive_message`], which it may have dropped while
-    /// that call waited. `bytes` and `fds` then hold the `already_received_bytes` and
-    /// `already_received_fds` that the connection kept for its next call.
+    /// A connection calls this once, as it stops reading for a hand-over, if
+    /// [`ReadHalf::can_take_unread`] says that it can. That comes after its last call to
+    /// [`ReadHalf::receive_message`], which it may have dropped while that call waited. `bytes` and
+    /// `fds` then hold the `already_received_bytes` and `already_received_fds` that the connection
+    /// kept for its next call. As [`ReadHalf::can_take_unread`] is, this is for the halves that
+    /// zbus makes, and hidden.
     ///
     /// The default implementation moves nothing. That suits a half that keeps nothing of its own
     /// from one call of `receive_message` to the next, such as one that leaves `receive_message`
     /// to the default implementation.
     ///
     /// This method is only available on Linux, with the `handover` feature.
-    ///
-    /// [`Connection::hand_over`]: crate::Connection::hand_over
+    #[doc(hidden)]
     #[cfg(all(target_os = "linux", feature = "handover"))]
     fn take_unread(&mut self, bytes: &mut Vec<u8>, fds: &mut Vec<OwnedFd>) {
         let _ = (bytes, fds);
@@ -544,17 +526,15 @@ pub trait WriteHalf: std::fmt::Debug + Send + Sync + 'static {
     /// With the `handover` feature, on Linux, once a hand-over of the connection is prepared
     /// (`Connection::prepare_hand_over`), a send drops the future of a call to `sendmsg` or `flush`
     /// that waits, rather than wait for it, and the connection keeps what is left, for a later send
-    /// or [`Connection::flush`], or for a hand-over to hand over.
+    /// or [`Connection::flush`].
     ///
     /// The default implementation returns `false`, which suits a half that sends whole messages
     /// through `send_message` and `send_messages`. Over such a half, a send that is dropped, or
     /// that fails, in the middle of a message can leave part of it on the socket, after which the
     /// peer can make no sense of anything that the connection sends.
     ///
-    /// With the `handover` feature, on Linux, a hand-over (`Connection::hand_over`) of a
-    /// connection over such a half waits for a send under way, and fails once one was cut off
-    /// midway. `Connection::prepare_hand_over` returns `false` for such a connection, as its sends
-    /// have to wait for the half.
+    /// With the `handover` feature, on Linux, `Connection::prepare_hand_over` returns `false` for
+    /// a connection over such a half, as its sends have to wait for the half.
     ///
     /// zbus asks this once, as the connection is built.
     ///

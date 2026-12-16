@@ -139,7 +139,7 @@ impl SocketWrite {
                 return Ok(());
             }
             #[cfg(all(target_os = "linux", feature = "handover", feature = "p2p"))]
-            Some(Writes::Whole { .. }) => {
+            Some(Writes::Whole) => {
                 let half = self.half.as_deref_mut().ok_or_else(handed_over)?;
 
                 return queue(half, msgs, &mut self.rest).await;
@@ -151,7 +151,7 @@ impl SocketWrite {
         let torn = match self.writes {
             // The channel queues the message whole or not at all.
             #[cfg(feature = "p2p")]
-            Some(Writes::Whole { .. }) => self.torn,
+            Some(Writes::Whole) => self.torn,
             // Until the message is through, the socket may hold a part of it.
             _ => mem::replace(&mut self.torn, true),
         };
@@ -192,7 +192,7 @@ impl SocketWrite {
                 return Ok(());
             }
             #[cfg(all(target_os = "linux", feature = "handover", feature = "p2p"))]
-            Some(Writes::Whole { .. }) => {
+            Some(Writes::Whole) => {
                 let half = self.half.as_deref_mut().ok_or_else(handed_over)?;
 
                 return queue(half, msgs, &mut self.rest).await;
@@ -204,7 +204,7 @@ impl SocketWrite {
         let torn = match self.writes {
             // The channel queues each message whole or not at all.
             #[cfg(feature = "p2p")]
-            Some(Writes::Whole { .. }) => self.torn,
+            Some(Writes::Whole) => self.torn,
             // Until the messages are through, the socket may hold a part of one.
             _ => mem::replace(&mut self.torn, true),
         };
@@ -213,6 +213,21 @@ impl SocketWrite {
         self.through(torn, &sent);
 
         sent
+    }
+
+    /// Write what the connection has left to write, if anything, as a send of no messages of its
+    /// own does: waiting on the socket until a hand-over of the connection is prepared, and from
+    /// then on as far as the socket takes it at once, leaving the rest for the next send, flush or
+    /// hand-over.
+    #[cfg(all(target_os = "linux", feature = "handover"))]
+    pub(super) async fn write_left(&mut self) -> Result<()> {
+        // Sends of whole messages through a half of your own leave nothing, and this would hand
+        // the half a send of nothing.
+        if !self.can_prepare_hand_over() {
+            return Ok(());
+        }
+
+        self.send_messages(&[]).await
     }
 
     /// Write what the connection has left to write, if anything, waiting on the socket for as
@@ -309,7 +324,7 @@ impl SocketWrite {
                 write_unwritten_through(half, &mut writing).await?;
             }
             #[cfg(all(target_os = "linux", feature = "handover", feature = "p2p"))]
-            Some(Writes::Whole { .. }) => {
+            Some(Writes::Whole) => {
                 let half = self.half.as_deref_mut().ok_or_else(handed_over)?;
                 queue_kept(half, &mut writing).await?;
             }
@@ -1279,7 +1294,7 @@ mod tests {
             assert_eq!(received, sent);
             #[cfg(all(target_os = "linux", feature = "handover"))]
             {
-                let handed_over = MessageStream::from(&conn).hand_over().await;
+                let handed_over = MessageStream::from(&conn).take_handover().await;
                 assert!(handed_over.is_ok(), "{handed_over:?}");
             }
         });
@@ -1427,12 +1442,12 @@ mod tests {
             stuck(&runtime, pin!(conn.send(&big)), &peer).await;
             let unwritten = conn.unwritten_len();
 
-            let handover = MessageStream::from(&conn).hand_over().await.unwrap();
+            let handover = MessageStream::from(&conn).take_handover().await.unwrap();
 
             assert_eq!(handover.unwritten_len(), unwritten);
             assert_eq!(handover.saved_len(), None);
             assert_eq!(conn.unwritten_len(), 0);
-            let conn = on(Builder::take_over(handover), &runtime)
+            let conn = on(Builder::handover(handover), &runtime)
                 .build()
                 .await
                 .unwrap();
@@ -1893,11 +1908,11 @@ mod tests {
             without_waiting(&runtime, conn.send(&next)).await;
             let unwritten = conn.unwritten_len();
 
-            let handover = MessageStream::from(&conn).hand_over().await.unwrap();
+            let handover = MessageStream::from(&conn).take_handover().await.unwrap();
 
             assert_eq!(handover.unwritten_len(), unwritten);
             assert_eq!(conn.unwritten_len(), 0);
-            let conn = on(Builder::take_over(handover), &runtime)
+            let conn = on(Builder::handover(handover), &runtime)
                 .build()
                 .await
                 .unwrap();
@@ -1939,15 +1954,15 @@ mod tests {
                 }
                 queued += 1;
             };
-            let mut stream = MessageStream::from(&conn);
+            let stream = MessageStream::from(&conn);
 
-            let (handed_over, sent) = futures_util::join!(stream.hand_over(), sending);
+            let (handed_over, sent) = futures_util::join!(stream.take_handover(), sending);
 
             sent.unwrap();
             let handover = handed_over.unwrap();
             assert_eq!(handover.unwritten_len(), msgs[queued].data().len());
             assert_eq!(handover.saved_len(), None);
-            let conn = on(Builder::take_over(handover), &runtime)
+            let conn = on(Builder::handover(handover), &runtime)
                 .build()
                 .await
                 .unwrap();
