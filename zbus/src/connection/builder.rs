@@ -507,6 +507,17 @@ impl<'a> Builder<'a> {
     /// Since typically you'd want to set this at instantiation time, you can set it through the
     /// builder.
     ///
+    /// With [`Builder::build_message_stream`], nothing takes messages off the stream before the
+    /// build is over, and once its queue is full, the connection reads nothing more, not even the
+    /// replies that the build waits for. So leave room for what comes in meanwhile: for `n` names
+    /// ([`Builder::name`]), `4 * n` messages on dbus-daemon, replies and signals together, and,
+    /// with the `handover` feature, more for the messages that a take-over passes on to the stream
+    /// first, and for a name that a build that connects afresh in place of a hand-over waits for,
+    /// as well as for whatever peers send. Such a build of a connection to a bus fails at once
+    /// where the queue can't hold even the replies to the calls that request its names:
+    /// `3 * n - 1` messages for `n` names, as the connection hands the last reply to its call
+    /// before it waits for room for it.
+    ///
     /// # Example
     ///
     /// ```
@@ -740,9 +751,14 @@ impl<'a> Builder<'a> {
     /// stream made from it once it is built can miss them, while one built with this gets every one
     /// of them.
     ///
+    /// The stream needs room for what comes in during the build, which [`Builder::max_queued`]
+    /// tells.
+    ///
     /// # Errors
     ///
-    /// The same errors as [`Builder::build`].
+    /// The same errors as [`Builder::build`], and [`Error::Failure`] if the queue of the stream
+    /// ([`Builder::max_queued`]) of a connection to a bus can't hold the replies to the calls that
+    /// request the names of the build ([`Builder::name`]): `3 * n - 1` messages for `n` names.
     ///
     /// # Example
     ///
@@ -806,6 +822,9 @@ impl<'a> Builder<'a> {
         if let Some(error) = self.error.take() {
             return Err(error);
         }
+        if activate_msg_stream {
+            self.ensure_room_for_replies()?;
+        }
 
         let runtime = self
             .runtime
@@ -813,6 +832,38 @@ impl<'a> Builder<'a> {
             .map_or_else(Runtime::default_for_build, Ok)?;
         // Box the future as it's large and can cause stack overflow.
         Box::pin(self.build_(runtime, activate_msg_stream)).await
+    }
+
+    /// Fail where the queue of the stream that [`Builder::build_message_stream`] builds along with
+    /// the connection can't hold the replies to the calls that request the names of the build.
+    ///
+    /// Nothing takes messages off the stream before the build is over, and the connection reads
+    /// nothing more once the queue is full, so a build whose replies don't fit would wait for good
+    /// for one that the connection never reads. Each name takes three calls, two that add the
+    /// rules of its `NameAcquired` and `NameLost` signals, and the request itself, and the
+    /// connection hands each reply to its call before it waits for room for it in the queue, so
+    /// the queue needs room for all of the replies but the last, `3 * n - 1` for `n` names. The
+    /// signals that a bus sends along with them need room too, but how many, and when, is up to
+    /// the bus, so a build that passes this can still need more room ([`Builder::max_queued`]
+    /// says how much).
+    fn ensure_room_for_replies(&self) -> Result<()> {
+        // A peer-to-peer connection makes no calls for its names.
+        #[cfg(feature = "p2p")]
+        if self.p2p {
+            return Ok(());
+        }
+        let replies = 3 * self.names.len();
+        let max_queued = self.max_queued.unwrap_or(DEFAULT_MAX_QUEUED).get();
+        if replies.saturating_sub(1) <= max_queued {
+            return Ok(());
+        }
+
+        Err(Error::Failure(format!(
+            "`build_message_stream` needs room in its queue for at least {} messages, the replies \
+             to the requests for its names, but `max_queued` is {max_queued}: leave more room for \
+             the signals that come with them as well (see `Builder::max_queued`)",
+            replies - 1,
+        )))
     }
 
     async fn build_(
@@ -1420,12 +1471,12 @@ impl fmt::Debug for TakenOver {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
+
     use test_log::test;
 
     use super::{Address, Builder};
-    #[cfg(any(feature = "default-rt", feature = "tokio"))]
-    use crate::Error;
-    use crate::{names::WellKnownName, utils::block_on};
+    use crate::{Error, names::WellKnownName, utils::block_on};
 
     // Syntactically valid, so that the builder records no error for the target itself.
     const ADDRESS: &str = "unix:path=/tmp/zbus-connection-builder-tests";
@@ -1489,5 +1540,46 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error, WellKnownName::try_from("not a name").unwrap_err());
+    }
+
+    /// A build of a stream whose queue can't hold the replies to the calls that request its names
+    /// fails before it connects, as it would wait for good otherwise: two names take six calls,
+    /// whose replies, but the last, wait in the queue.
+    #[test]
+    fn a_stream_with_no_room_for_the_replies_to_its_name_requests_fails_its_build() {
+        let error = block_on(with_two_names(4).build_message_stream()).unwrap_err();
+        assert!(matches!(error, Error::Failure(_)), "{error:?}");
+    }
+
+    /// A build of a stream with room for the replies to the calls that request its names, one
+    /// with no stream, which holds no queue while it builds, and a peer-to-peer one, which makes no
+    /// such calls, get as far as connecting, which needs a backend.
+    #[cfg(any(feature = "default-rt", feature = "tokio"))]
+    #[test]
+    fn a_build_with_room_for_its_replies_or_no_queue_to_hold_them_connects() {
+        let builds = [
+            block_on(with_two_names(5).build_message_stream()).map(|_| ()),
+            block_on(with_two_names(usize::MAX).build_message_stream()).map(|_| ()),
+            block_on(with_two_names(1).build()).map(|_| ()),
+            #[cfg(feature = "p2p")]
+            block_on(with_two_names(1).p2p().build_message_stream()).map(|_| ()),
+        ];
+        for build in builds {
+            let error = build.unwrap_err();
+            // As in `typed_values`.
+            #[cfg(all(windows, feature = "tokio"))]
+            assert!(matches!(error, Error::Unsupported), "{error:?}");
+            #[cfg(not(all(windows, feature = "tokio")))]
+            assert!(matches!(error, Error::Connection(..)), "{error:?}");
+        }
+    }
+
+    /// A builder of a connection to `ADDRESS` that requests two names, with room for `max_queued`
+    /// messages in its queue.
+    fn with_two_names(max_queued: usize) -> Builder<'static> {
+        Builder::address(ADDRESS)
+            .name("org.zbus.Test.A")
+            .name("org.zbus.Test.B")
+            .max_queued(NonZeroUsize::new(max_queued).unwrap())
     }
 }
