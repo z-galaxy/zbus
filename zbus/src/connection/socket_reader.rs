@@ -29,7 +29,7 @@ use crate::{
 };
 
 #[cfg(all(target_os = "linux", feature = "handover"))]
-use super::handover::{Had, ReadParts, ReaderEnd, StopStatus, ends_input, stopped_error};
+use super::handover::{Had, ReadParts, ReaderEnd, StopStatus, ends_input, stopped_error, watched};
 use super::socket::ReadHalf;
 #[cfg(all(target_os = "linux", feature = "handover"))]
 use super::socket_write::Prepared;
@@ -192,6 +192,7 @@ impl SocketReader {
                                 mem::take(&mut self.taken_over),
                                 mem::take(&mut self.already_received_bytes),
                                 mem::take(&mut self.already_received_fds),
+                                watched(&senders),
                             ))
                         }
                         _ => ReaderEnd::Failed,
@@ -244,14 +245,23 @@ impl SocketReader {
     /// every stream that it was due to by now. Nothing is done to the socket itself.
     #[cfg(all(target_os = "linux", feature = "handover"))]
     async fn stop(mut self) {
-        // Each stream yields what is queued for it, then ends. This is the only wait, so a reader
-        // let go of here still holds the read half, and ends the connection as one that failed.
-        self.senders.lock().await.clear();
+        // Each stream yields what is queued for it, then ends, and a subscriber of the queue of a
+        // match rule may go with it, so which queues have subscribers is told first. This is the
+        // only wait, so a reader let go of here still holds the read half, and ends the connection
+        // as one that failed.
+        let watched = {
+            let mut senders = self.senders.lock().await;
+            let watched = watched(&senders);
+            senders.clear();
+
+            watched
+        };
         let parts = ReadParts::new(
             self.socket.take().expect("the reader stops only once"),
             mem::take(&mut self.taken_over),
             mem::take(&mut self.already_received_bytes),
             mem::take(&mut self.already_received_fds),
+            watched,
         );
         // The replies to the calls that wait for them can no longer come in through this reader.
         self.pending_method_calls.fail_all(stopped_error());

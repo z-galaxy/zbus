@@ -127,9 +127,10 @@ fn a_service_that_cant_be_taken_over_connects_afresh() {
 }
 
 /// A stream for a match rule, as the stream of the signals of a proxy is, yields the signals that
-/// its connection read, and ends as the connection is handed over. The connection that takes over
-/// removes the rule from the bus as it first sends, and a stream of its own adds it again: each
-/// signal comes once.
+/// its connection read, and ends as the connection is handed over. The bus keeps the rule, and the
+/// connection that takes over holds the signals that come in for it, while no connection reads and
+/// after, until a stream of its own for the rule yields them, ahead of those that come in later:
+/// each signal comes once.
 #[test]
 #[timeout(15000)]
 fn a_signal_comes_once_to_a_connection_that_took_over() {
@@ -152,26 +153,29 @@ fn a_signal_comes_once_to_a_connection_that_took_over() {
         conn.hand_over(store_of(&manager)).await.unwrap();
 
         assert_eq!(ticked(&mut signals).await, None);
+        tick(&emitter, 2).await;
         let conn = Builder::session()
             .take_over(taken_over(&manager))
             .build()
             .await
             .unwrap();
+        tick(&emitter, 3).await;
         let mut signals = MessageStream::for_match_rule(rule, &conn, None)
             .await
             .unwrap();
-        for n in [2, 3] {
-            tick(&emitter, n).await;
+        tick(&emitter, 4).await;
+        for n in 2..=4 {
             assert_eq!(ticked(&mut signals).await, Some(n));
         }
     });
 }
 
 /// The match rules of a connection don't add up at the bus with each hand-over: those of its name
-/// and of its stream for a match rule are the same after two hand-overs as before, as the
-/// connection that takes over removes those of the one that was handed over before it adds its
-/// own. The bus tells the rules of each connection, as the reference implementation and busd do:
-/// on one that doesn't, such as dbus-broker, the test checks what the streams yield alone.
+/// and of its stream for a match rule are the same after two hand-overs as before, with no copy to
+/// spare, whether the connection that takes over goes on with a rule or adds it again, as it does
+/// the `NameAcquired` rule of the name that it owns. The bus tells the rules of each connection, as
+/// the reference implementation and busd do: on one that doesn't, such as dbus-broker, the test
+/// only checks that the stream of the connection that was handed over ends.
 #[test]
 #[timeout(15000)]
 fn match_rules_dont_add_up_with_each_hand_over() {

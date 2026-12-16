@@ -82,7 +82,10 @@ impl MessageStream {
     ///
     /// You can optionally also request the capacity of the underlying message queue through
     /// `max_queued`. If specified, the capacity is guaranteed to be at least `max_queued`. If not
-    /// specified, the default of 64 is assumed. The capacity can also be changed later through
+    /// specified, a new queue gets the default capacity of 64, while a queue that the stream shares
+    /// with other streams for the rule keeps its capacity, as does the queue of a rule that the
+    /// connection took over in a hand-over, with the capacity that it had in the connection that
+    /// handed it over. The capacity can also be changed later through
     /// [`MessageStream::set_max_queued`].
     ///
     /// # Example
@@ -249,8 +252,9 @@ impl MessageStream {
     /// included: such a stream has the messages that this one has, which the connection that goes
     /// on would give its stream once more. So this fails, before anything is done to the
     /// connection, which reads on, where the connection has another such stream. Streams for match
-    /// rules, as those of proxies are, and the object server are no such streams: the connection
-    /// hands over nothing for them.
+    /// rules, as those of proxies are, and the object server are no such streams: [Who gets each
+    /// message](crate::connection::handover#who-gets-each-message) tells what the connection that
+    /// goes on gets for them.
     ///
     /// A stream without a match rule made from the start of the hand-over until the connection
     /// stops reading, such as on another thread, can have messages that the hand-over holds too.
@@ -326,6 +330,8 @@ impl MessageStream {
         if unfiltered {
             conn_inner.unfiltered_stream_made();
         }
+        #[cfg(all(target_os = "linux", feature = "handover"))]
+        let held = !unfiltered && msg_receiver.overflow();
 
         Self {
             inner: Inner {
@@ -334,6 +340,8 @@ impl MessageStream {
                 match_rule: rule,
                 #[cfg(all(target_os = "linux", feature = "handover"))]
                 unfiltered,
+                #[cfg(all(target_os = "linux", feature = "handover"))]
+                held,
             },
             closed_listener: None,
             terminated: false,
@@ -348,13 +356,22 @@ impl stream::Stream for MessageStream {
         let this = self.get_mut();
 
         match Pin::new(&mut this.inner.msg_receiver).poll_next(cx) {
-            Poll::Ready(Some(item)) => return Poll::Ready(Some(item)),
+            Poll::Ready(Some(item)) => {
+                // The message may have been the last one queued.
+                #[cfg(all(target_os = "linux", feature = "handover"))]
+                this.inner.caught_up();
+
+                return Poll::Ready(Some(item));
+            }
             Poll::Ready(None) => {
                 this.terminated = true;
 
                 return Poll::Ready(None);
             }
-            Poll::Pending => {}
+            Poll::Pending => {
+                #[cfg(all(target_os = "linux", feature = "handover"))]
+                this.inner.caught_up();
+            }
         }
 
         // Nothing is queued, so whether anything can still arrive is a question for the
@@ -450,6 +467,8 @@ impl From<Connection> for MessageStream {
                 match_rule: None,
                 #[cfg(all(target_os = "linux", feature = "handover"))]
                 unfiltered: true,
+                #[cfg(all(target_os = "linux", feature = "handover"))]
+                held: false,
             },
             closed_listener: None,
             terminated: false,
@@ -487,6 +506,25 @@ struct Inner {
     /// of a stream that has one.
     #[cfg(all(target_os = "linux", feature = "handover"))]
     unfiltered: bool,
+    /// Whether the queue of the stream is one that holds the signals of a match rule that the
+    /// connection took over, which lets go of its oldest signals once it's full, rather than hold
+    /// the reader up, until its streams have caught up with it.
+    #[cfg(all(target_os = "linux", feature = "handover"))]
+    held: bool,
+}
+
+#[cfg(all(target_os = "linux", feature = "handover"))]
+impl Inner {
+    /// Note whether the streams of the queue have caught up with it, which the stream checks each
+    /// time that it takes a message off the queue or finds none there, and as it goes: once they
+    /// have taken every message off it, a queue that held the signals of a match rule that the
+    /// connection took over holds the reader up when it's full, as any other does, from then on.
+    fn caught_up(&mut self) {
+        if self.held && self.msg_receiver.is_empty() {
+            self.msg_receiver.set_overflow(false);
+            self.held = false;
+        }
+    }
 }
 
 /// A clone of a stream without a match rule is another such stream of the connection, which a
@@ -504,12 +542,22 @@ impl Clone for Inner {
             match_rule: self.match_rule.clone(),
             #[cfg(all(target_os = "linux", feature = "handover"))]
             unfiltered: self.unfiltered,
+            #[cfg(all(target_os = "linux", feature = "handover"))]
+            held: self.held,
         }
     }
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        // The messages that only this stream had yet to take go with its receiver, which may leave
+        // the queue empty, its other streams caught up with it.
+        #[cfg(all(target_os = "linux", feature = "handover"))]
+        if self.held {
+            let tail = self.msg_receiver.new_receiver();
+            let _ = std::mem::replace(&mut self.msg_receiver, tail);
+            self.caught_up();
+        }
         #[cfg(all(target_os = "linux", feature = "handover"))]
         if self.unfiltered {
             self.conn_inner.unfiltered_stream_dropped();

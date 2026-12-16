@@ -53,7 +53,7 @@ use super::{
 #[cfg(all(target_os = "linux", feature = "handover"))]
 use super::{
     Handover,
-    handover::{Had, HandoverSocket},
+    handover::{Had, HandoverSocket, HeldRule},
     socket_write::Unwritten,
 };
 #[cfg(all(target_os = "linux", feature = "handover", feature = "service"))]
@@ -363,11 +363,11 @@ impl<'a> Builder<'a> {
     /// more.
     ///
     /// A bus has the connection as the one that was handed over, with its well-known names, which
-    /// the connection knows nothing of until it is given them again (`Builder::name`). The calls
-    /// that the connection writes first remove the match rules that the one that was handed over
-    /// added at the bus for its streams, its proxies and its names: [the module of the
-    /// hand-over](crate::connection::handover#what-a-bus-keeps) tells which rules stay with the
-    /// bus.
+    /// the connection knows nothing of until it is given them again (`Builder::name`), and with
+    /// the match rules that the streams of the other one held, those of its proxies and of the
+    /// names that it watched included. The connection holds the signals that come in for each of
+    /// those rules until it makes a stream for the same rule, which yields them first: [the module
+    /// of the hand-over](crate::connection::handover#what-a-bus-keeps) tells more.
     ///
     /// What the connection that was handed over took to send and didn't write, if anything, the
     /// connection writes as soon as it is built, ahead of its own sends, so there is no need to
@@ -512,11 +512,11 @@ impl<'a> Builder<'a> {
     /// replies that the build waits for. So leave room for what comes in meanwhile: for `n` names
     /// ([`Builder::name`]), `4 * n` messages on dbus-daemon, replies and signals together, and,
     /// with the `handover` feature, more for the messages that a take-over passes on to the stream
-    /// first, and for a name that a build that connects afresh in place of a hand-over waits for,
-    /// as well as for whatever peers send. Such a build of a connection to a bus fails at once
-    /// where the queue can't hold even the replies to the calls that request its names:
-    /// `3 * n - 1` messages for `n` names, as the connection hands the last reply to its call
-    /// before it waits for room for it.
+    /// first, for the signals of the match rules that it goes on with, and for a name that a build
+    /// that connects afresh in place of a hand-over waits for, as well as for whatever peers send.
+    /// Such a build of a connection to a bus fails at once where the queue can't hold even the
+    /// replies to the calls that request its names: `3 * n - 1` messages for `n` names, as the
+    /// connection hands the last reply to its call before it waits for room for it.
     ///
     /// # Example
     ///
@@ -842,10 +842,13 @@ impl<'a> Builder<'a> {
     /// for one that the connection never reads. Each name takes three calls, two that add the
     /// rules of its `NameAcquired` and `NameLost` signals, and the request itself, and the
     /// connection hands each reply to its call before it waits for room for it in the queue, so
-    /// the queue needs room for all of the replies but the last, `3 * n - 1` for `n` names. The
-    /// signals that a bus sends along with them need room too, but how many, and when, is up to
-    /// the bus, so a build that passes this can still need more room ([`Builder::max_queued`]
-    /// says how much).
+    /// the queue needs room for all of the replies but the last, `3 * n - 1` for `n` names. A
+    /// build that goes on from a hand-over adds only those of the rules that the hand-over didn't
+    /// carry over, but the same build adds both where it connects afresh, as on the first start of
+    /// its program, or in place of a hand-over that it can't take over, so it needs the room all
+    /// the same. The signals that a bus sends along with them need room too, but how many, and
+    /// when, is up to the bus, so a build that passes this can still need more room
+    /// ([`Builder::max_queued`] says how much).
     fn ensure_room_for_replies(&self) -> Result<()> {
         // A peer-to-peer connection makes no calls for its names.
         #[cfg(feature = "p2p")]
@@ -903,9 +906,9 @@ impl<'a> Builder<'a> {
             self.resume(states).await?;
         }
         // What is left of a hand-over that the connection takes over, if any: the messages that it
-        // yields first, and what it writes first.
+        // yields first, what it writes first, and the match rules that it goes on with.
         #[cfg(all(target_os = "linux", feature = "handover"))]
-        let (taken_over, unwritten) = self
+        let (taken_over, unwritten, rules) = self
             .taken_over
             .take()
             .map(TakenOver::left)
@@ -929,6 +932,9 @@ impl<'a> Builder<'a> {
             self.method_timeout,
         )
         .await?;
+        // Before the reader starts, which broadcasts the signals of the rules from the first.
+        #[cfg(all(target_os = "linux", feature = "handover"))]
+        conn.take_over_rules(rules).await;
         conn.set_max_queued(self.max_queued.unwrap_or(DEFAULT_MAX_QUEUED));
 
         // Handing the object server its calls notes them as had by it.
@@ -1118,6 +1124,7 @@ impl<'a> Builder<'a> {
             tail,
             tail_fds,
             unwritten,
+            rules,
             states,
         } = handover;
         // Only a build of the test-only `Builder::handover` reads them from here on: one of
@@ -1142,6 +1149,7 @@ impl<'a> Builder<'a> {
             tail,
             tail_fds,
             unwritten,
+            rules,
             #[cfg(all(test, feature = "service", feature = "p2p"))]
             states,
         });
@@ -1372,6 +1380,7 @@ struct TakenOver {
     tail: Vec<u8>,
     tail_fds: Vec<OwnedFd>,
     unwritten: Unwritten,
+    rules: Vec<HeldRule>,
     /// The states of the interfaces of a build of the test-only `Builder::handover`, until the
     /// build reads them.
     #[cfg(all(test, feature = "service", feature = "p2p"))]
@@ -1412,9 +1421,10 @@ impl TakenOver {
 
     /// What is left of the hand-over for the connection that goes on from it, once it is
     /// authenticated: the messages that were handed over, which it yields first, each with who
-    /// had it, and what was left unwritten, which it writes first.
-    fn left(self) -> (Vec<(Message, Had)>, Unwritten) {
-        (self.queued, self.unwritten)
+    /// had it, what was left unwritten, which it writes first, and the match rules that the bus
+    /// has for it, which it goes on with.
+    fn left(self) -> (Vec<(Message, Had)>, Unwritten, Vec<HeldRule>) {
+        (self.queued, self.unwritten, self.rules)
     }
 }
 
@@ -1465,6 +1475,7 @@ impl fmt::Debug for TakenOver {
             .field("tail", &self.tail.len())
             .field("tail_fds", &self.tail_fds.len())
             .field("unwritten", &self.unwritten.len())
+            .field("rules", &self.rules.len())
             .finish()
     }
 }
