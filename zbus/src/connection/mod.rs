@@ -1371,7 +1371,24 @@ impl Connection {
         }
 
         let mut subscriptions = self.inner.subscriptions.lock().await;
-        match subscriptions.entry(rule.clone()) {
+        let entry = match subscriptions.entry(rule.clone()) {
+            // The bus may or may not have a rule whose streams are all gone, but whose removal it
+            // answered no to, or that was given up on. Such a rule is added afresh, so that the bus
+            // has it for sure, and so that a hand-over carries it over, counting each time that the
+            // bus may have it.
+            Entry::Occupied(e) if e.get().0 == 0 => {
+                e.remove();
+                self.inner
+                    .msg_senders
+                    .lock()
+                    .await
+                    .remove(&Some(rule.clone()));
+
+                subscriptions.entry(rule.clone())
+            }
+            entry => entry,
+        };
+        match entry {
             Entry::Vacant(e) => {
                 // A rule that the connection took over is at the bus already, and its queue holds
                 // the signals that came in for it since, which the stream yields first. The queue

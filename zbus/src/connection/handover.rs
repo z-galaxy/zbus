@@ -5012,6 +5012,59 @@ mod tests {
         });
     }
 
+    /// A rule whose removal failed, and that a stream is made for again, is added at the bus
+    /// again, as the bus may not have it, and a hand-over carries it over, with each time that the
+    /// bus may have it.
+    #[test]
+    #[timeout(15000)]
+    fn a_rule_whose_removal_failed_is_added_again_for_a_new_stream() {
+        under_every_runtime(|runtime| async move {
+            for (error, times) in [
+                ("org.freedesktop.DBus.Error.NoMemory", 2),
+                ("org.freedesktop.DBus.Error.MatchRuleNotFound", 1),
+            ] {
+                let (mut bus, ours) = over_a_socket_pair(&runtime).await;
+                let bus_conn = Connection::from(&bus);
+                let conn = on(
+                    Builder::handover(handover(HandoverSocket::UnixStream(ours), false)),
+                    &runtime,
+                )
+                .build()
+                .await
+                .unwrap();
+                let (stream, _) = futures_util::future::join(
+                    MessageStream::for_match_rule(signals(), &conn, None),
+                    answer(&mut bus, "AddMatch"),
+                )
+                .await;
+                futures_util::future::join(stream.unwrap().async_drop(), async {
+                    let removal = bus.next().await.unwrap().unwrap();
+                    assert_eq!(removal.header().member().unwrap(), "RemoveMatch");
+                    let refusal = Message::error(&removal.header(), error)
+                        .build(&"refused")
+                        .unwrap();
+                    bus_conn.send(&refusal).await.unwrap();
+                })
+                .await;
+
+                let (stream, _) = futures_util::future::join(
+                    MessageStream::for_match_rule(signals(), &conn, None),
+                    answer(&mut bus, "AddMatch"),
+                )
+                .await;
+                let _stream = stream.unwrap();
+                let handover = conn.take_handover().await.unwrap();
+
+                let [held] = &handover.rules[..] else {
+                    panic!("{error}: {} rules carried over", handover.rules.len());
+                };
+                assert_eq!(held.rule, OwnedMatchRule::from(signals()), "{error}");
+                assert_eq!(held.times, times, "{error}");
+                assert_eq!(handover.unwritten.kept.len(), 0, "{error}");
+            }
+        });
+    }
+
     /// A rule that the connection took over, and that no stream took, is removed by the next
     /// hand-over, as many times as the bus may have it, rather than carried over again.
     #[test]
