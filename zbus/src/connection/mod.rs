@@ -2200,6 +2200,50 @@ mod tests {
         // The method call should have been allowed to finish properly.
         done_listener.await;
     }
+
+    /// A clone of a stream for a match rule goes on yielding the signals of the rule once the
+    /// stream is gone, and the connection removes the rule only once the clone is gone too.
+    #[cfg(any(feature = "default-rt", feature = "tokio"))]
+    #[test]
+    #[ntest::timeout(15000)]
+    fn a_clone_of_a_stream_for_a_match_rule_outlives_it() {
+        use futures_util::StreamExt;
+
+        use crate::{AsyncDrop, MatchRule, MessageStream, OwnedMatchRule, message::Type};
+
+        crate::block_on(async {
+            let conn = super::Connection::session().await.unwrap();
+            let emitter = super::Connection::session().await.unwrap();
+            let rule: OwnedMatchRule = MatchRule::builder()
+                .msg_type(Type::Signal)
+                .sender(emitter.unique_name().unwrap().as_str())
+                .interface("org.zbus.CloneTest")
+                .build()
+                .unwrap()
+                .to_owned()
+                .into();
+            let stream = MessageStream::for_match_rule(rule.clone(), &conn, None)
+                .await
+                .unwrap();
+            let mut clone = stream.clone();
+            stream.async_drop().await;
+
+            emitter
+                .emit_signal(
+                    None::<()>,
+                    "/org/zbus/CloneTest",
+                    "org.zbus.CloneTest",
+                    "Test",
+                    &(),
+                )
+                .await
+                .unwrap();
+            let signal = clone.next().await.unwrap().unwrap();
+            assert_eq!(signal.header().member().unwrap(), "Test");
+            clone.async_drop().await;
+            assert!(!conn.inner.subscriptions.lock().await.contains_key(&rule));
+        });
+    }
 }
 
 // Every pipe here is a real socket, which only a backend can create.

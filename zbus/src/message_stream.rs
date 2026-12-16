@@ -70,12 +70,13 @@ impl MessageStream {
     /// Create a message stream for the given match rule.
     ///
     /// If `conn` is a bus connection and match rule is for a signal, the match rule will be
-    /// registered with the bus and queued for deregistration when the stream is dropped. If you'd
-    /// like immediate deregistration, use [`AsyncDrop::async_drop`]. The reason match rules are
-    /// only registered with the bus for signals is that the D-Bus specification only allows signals
-    /// to be broadcasted and unicast messages are always sent to their destination (regardless
-    /// of any match rules registered by the destination) by the bus. Hence there is no need to
-    /// register match rules for non-signal messages with the bus.
+    /// registered with the bus and queued for deregistration when the stream and all its clones are
+    /// dropped. If you'd like immediate deregistration, use [`AsyncDrop::async_drop`] on the last
+    /// of them. The reason match rules are only registered with the bus for signals is that the
+    /// D-Bus specification only allows signals to be broadcasted and unicast messages are always
+    /// sent to their destination (regardless of any match rules registered by the destination) by
+    /// the bus. Hence there is no need to register match rules for non-signal messages with the
+    /// bus.
     ///
     /// Having said that, streams created by this method can still be very useful as it allows you
     /// to avoid needless task wakeups and simplify your stream consuming code.
@@ -188,7 +189,10 @@ impl MessageStream {
 
     /// The associated match rule, if any.
     pub fn match_rule(&self) -> Option<MatchRule<'_>> {
-        self.inner.match_rule.as_deref().cloned()
+        self.inner
+            .match_rule
+            .as_deref()
+            .map(|rule| rule.inner().clone())
     }
 
     /// The maximum number of messages to queue for this stream.
@@ -337,7 +341,7 @@ impl MessageStream {
             inner: Inner {
                 conn_inner,
                 msg_receiver,
-                match_rule: rule,
+                match_rule: rule.map(Arc::new),
                 #[cfg(all(target_os = "linux", feature = "handover"))]
                 unfiltered,
                 #[cfg(all(target_os = "linux", feature = "handover"))]
@@ -500,7 +504,9 @@ impl From<&MessageStream> for Connection {
 struct Inner {
     conn_inner: Arc<ConnectionInner>,
     msg_receiver: ActiveReceiver<Result<Message>>,
-    match_rule: Option<OwnedMatchRule>,
+    /// The match rule of the stream, which its clones share: the connection counts them as one
+    /// stream for the rule, which the last of them to go takes away.
+    match_rule: Option<Arc<OwnedMatchRule>>,
     /// Whether the stream is one without a match rule, which the connection counts, as a
     /// hand-over through another stream needs to know of it. `AsyncDrop` takes the match rule out
     /// of a stream that has one.
@@ -528,7 +534,8 @@ impl Inner {
 }
 
 /// A clone of a stream without a match rule is another such stream of the connection, which a
-/// hand-over through either of them counts.
+/// hand-over through either of them counts. A clone of a stream for a match rule shares the
+/// stream's hold of the rule.
 impl Clone for Inner {
     fn clone(&self) -> Self {
         #[cfg(all(target_os = "linux", feature = "handover"))]
@@ -566,7 +573,7 @@ impl Drop for Inner {
             inner: self.conn_inner.clone(),
         };
 
-        if let Some(rule) = self.match_rule.take() {
+        if let Some(rule) = self.match_rule.take().and_then(Arc::into_inner) {
             conn.queue_remove_match(rule);
         }
     }
@@ -578,7 +585,7 @@ impl AsyncDrop for MessageStream {
             inner: self.inner.conn_inner.clone(),
         };
 
-        if let Some(rule) = self.inner.match_rule.take()
+        if let Some(rule) = self.inner.match_rule.take().and_then(Arc::into_inner)
             && let Err(e) = conn.remove_match(rule).await
         {
             warn!("Failed to remove match rule: {}", e);
