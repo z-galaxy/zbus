@@ -317,8 +317,12 @@ impl<'a> Builder<'a> {
     /// object server that starts once the connection is built gets none of them.
     ///
     /// A bus has the connection as the one that was handed over, with its well-known names, which
-    /// the connection knows nothing of until it is given them again (`Builder::name`): [the
-    /// module of the hand-over](crate::connection::handover#what-a-bus-keeps) tells more.
+    /// the connection knows nothing of until it is given them again (`Builder::name`). The calls
+    /// that the connection writes first remove the match rules that the one that was handed over
+    /// added at the bus for its streams, its proxies and its names, unless it ran over a write half
+    /// of your own that can't resume writes: [the module of the
+    /// hand-over](crate::connection::handover#what-a-bus-keeps) tells which rules stay with the
+    /// bus.
     ///
     /// What the other connection took to send and didn't write, if anything, it writes ahead of
     /// its own sends: at its first send, or at [`Connection::flush`], and not before.

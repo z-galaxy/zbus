@@ -110,6 +110,16 @@ pub(crate) struct ConnectionInner {
     pending_method_calls: PendingMethodCalls,
 
     subscriptions: Mutex<Subscriptions>,
+    /// The match rules that the bus may have for the connection, each with how many times, for a
+    /// hand-over to remove from the bus: those that the connection asked the bus to add
+    /// (`AddMatch`), less those that the bus answered no to, and those that it removed
+    /// (`RemoveMatch`), or answered that it doesn't have. The bus may have added a rule whose
+    /// addition got no answer, as the call was given up on, or the reader stopped for the
+    /// hand-over, and may still have one whose removal it answered no to otherwise, as dbus-daemon
+    /// does where it runs out of memory. Unlike that of `subscriptions`, which a call to the bus
+    /// holds until the bus answers, its lock is held across no wait.
+    #[cfg(all(target_os = "linux", feature = "handover"))]
+    rules_at_bus: std::sync::Mutex<HashMap<OwnedMatchRule, usize>>,
 
     #[cfg(feature = "service")]
     object_server: OnceLock<ObjectServer>,
@@ -1334,14 +1344,26 @@ impl Connection {
                 let (sender, mut receiver) = channel(max_queued);
                 receiver.set_await_active(false);
                 if self.adds_at_bus(e.key()) {
-                    self.call_method(
-                        Some("org.freedesktop.DBus"),
-                        "/org/freedesktop/DBus",
-                        Some("org.freedesktop.DBus"),
-                        "AddMatch",
-                        &e.key(),
-                    )
-                    .await?;
+                    // Counted before the call is sent, as the bus may add the rule whether its
+                    // answer comes or not.
+                    #[cfg(all(target_os = "linux", feature = "handover"))]
+                    self.asked_to_add(e.key());
+                    let added = self
+                        .call_method(
+                            Some("org.freedesktop.DBus"),
+                            "/org/freedesktop/DBus",
+                            Some("org.freedesktop.DBus"),
+                            "AddMatch",
+                            &e.key(),
+                        )
+                        .await;
+                    #[cfg(all(target_os = "linux", feature = "handover"))]
+                    if let Err(error) = &added
+                        && handover::answered(error)
+                    {
+                        self.refused_or_removed(e.key());
+                    }
+                    added?;
                 }
                 // The reader may have ended or stopped in the meantime, and closed the channels of
                 // the others. The subscription is only recorded once its channel is in place.
@@ -1386,6 +1408,13 @@ impl Connection {
 
     pub(crate) async fn remove_match(&self, rule: OwnedMatchRule) -> Result<bool> {
         use std::collections::hash_map::Entry;
+        // The rules of a connection that was handed over are the hand-over's to remove, and this
+        // doesn't wait for the lock, which a call that adds a rule and that was given up on may
+        // hold for good.
+        #[cfg(all(target_os = "linux", feature = "handover"))]
+        if self.inner.socket_status.stop.handed_over() {
+            return Ok(false);
+        }
         let mut subscriptions = self.inner.subscriptions.lock().await;
         // TODO when it becomes stable, use HashMap::raw_entry and only require expr: &str
         // (both here and in add_match)
@@ -1396,14 +1425,23 @@ impl Connection {
                 e.get_mut().0 -= 1;
                 if e.get().0 == 0 {
                     if self.adds_at_bus(&rule) {
-                        self.call_method(
-                            Some("org.freedesktop.DBus"),
-                            "/org/freedesktop/DBus",
-                            Some("org.freedesktop.DBus"),
-                            "RemoveMatch",
-                            &rule,
-                        )
-                        .await?;
+                        let removed = self
+                            .call_method(
+                                Some("org.freedesktop.DBus"),
+                                "/org/freedesktop/DBus",
+                                Some("org.freedesktop.DBus"),
+                                "RemoveMatch",
+                                &rule,
+                            )
+                            .await;
+                        // The bus has the rule no more once it removed it, or answered that it
+                        // doesn't have it. Any other answer may leave the rule with the bus:
+                        // dbus-daemon answers no where it runs out of memory before it removes it.
+                        #[cfg(all(target_os = "linux", feature = "handover"))]
+                        if removed.as_ref().err().is_none_or(handover::rule_not_found) {
+                            self.refused_or_removed(e.key());
+                        }
+                        removed?;
                     }
                     e.remove();
                     self.inner
@@ -1507,6 +1545,8 @@ impl Connection {
                 bus_conn: bus_connection,
                 unique_name: OnceLock::new(),
                 subscriptions,
+                #[cfg(all(target_os = "linux", feature = "handover"))]
+                rules_at_bus: Default::default(),
                 #[cfg(feature = "service")]
                 object_server: OnceLock::new(),
                 #[cfg(feature = "service")]

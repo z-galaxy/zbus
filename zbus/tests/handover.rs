@@ -10,13 +10,13 @@
     any(feature = "default-rt", feature = "tokio")
 ))]
 
-use std::{io, os::fd::OwnedFd};
+use std::{collections::HashMap, io, os::fd::OwnedFd};
 
 use futures_util::StreamExt;
 use ntest::timeout;
 use test_log::test;
 use zbus::{
-    Connection, MatchRule, MessageStream, block_on,
+    Connection, Error, MatchRule, MessageStream, block_on,
     connection::{Builder, Handover},
     interface,
     message::Type,
@@ -85,9 +85,9 @@ fn a_service_is_handed_over_with_its_name() {
 }
 
 /// A stream for a match rule, as the stream of the signals of a proxy is, yields the signals that
-/// its connection read, and ends as the connection is handed over. The bus keeps the match rule,
-/// and a stream of the connection that takes over adds it again: a signal that both rules ask
-/// for still comes once.
+/// its connection read, and ends as the connection is handed over. The connection that takes over
+/// removes the rule from the bus as it first sends, and a stream of its own adds it again: each
+/// signal comes once.
 #[test]
 #[timeout(15000)]
 fn a_signal_comes_once_to_a_connection_that_took_over() {
@@ -118,6 +118,74 @@ fn a_signal_comes_once_to_a_connection_that_took_over() {
             assert_eq!(ticked(&mut signals).await, Some(n));
         }
     });
+}
+
+/// The match rules of a connection don't add up at the bus with each hand-over: those of its name
+/// and of its stream for a match rule are the same after two hand-overs as before, as the
+/// connection that takes over removes those of the one that was handed over before it adds its
+/// own. The bus tells the rules of each connection, as the reference implementation and busd do:
+/// on one that doesn't, such as dbus-broker, the test checks what the streams yield alone.
+#[test]
+#[timeout(15000)]
+fn match_rules_dont_add_up_with_each_hand_over() {
+    block_on(async {
+        let client = Connection::session().await.unwrap();
+        let rule = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .interface(RULES_NAME)
+            .build()
+            .unwrap();
+        let mut conn = Builder::session().name(RULES_NAME).build().await.unwrap();
+        let mut signals = MessageStream::for_match_rule(rule.clone(), &conn, None)
+            .await
+            .unwrap();
+        let unique_name = conn.unique_name().unwrap().clone();
+        let rules = rules_of(&client, &unique_name).await;
+        assert!(rules.as_ref().is_none_or(|rules| !rules.is_empty()));
+
+        for _ in 0..2 {
+            let handover = conn.hand_over().await.unwrap();
+            assert!(
+                signals.next().await.is_none(),
+                "a stream outlived the hand-over"
+            );
+            conn = Builder::take_over(handover)
+                .name(RULES_NAME)
+                .build()
+                .await
+                .unwrap();
+            signals = MessageStream::for_match_rule(rule.clone(), &conn, None)
+                .await
+                .unwrap();
+
+            assert_eq!(rules_of(&client, &unique_name).await, rules);
+        }
+    });
+}
+
+/// The match rules that the bus has for the connection of `name`, sorted, as it tells them
+/// (`GetAllMatchRules` of `org.freedesktop.DBus.Debug.Stats`), if it does: dbus-broker, for one,
+/// has the method, but answers it with an error.
+async fn rules_of(client: &Connection, name: &OwnedUniqueName) -> Option<Vec<String>> {
+    let called = client
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus.Debug.Stats"),
+            "GetAllMatchRules",
+            &(),
+        )
+        .await;
+    let reply = match called {
+        Ok(reply) => reply,
+        Err(Error::MethodError(..) | Error::FDO(_)) => return None,
+        Err(e) => panic!("Failed to ask the bus for the match rules: {e}"),
+    };
+    let mut all: HashMap<String, Vec<String>> = reply.body().deserialize().unwrap();
+    let mut rules = all.remove(name.as_str()).unwrap_or_default();
+    rules.sort();
+
+    Some(rules)
 }
 
 /// Has `emitter` emit a signal that carries `n`.
@@ -176,3 +244,5 @@ impl Greeter {
 /// The well-known name of the service, and the name of its interface.
 const NAME: &str = "org.zbus.HandoverTest";
 const PATH: &str = "/org/zbus/HandoverTest";
+/// The well-known name of the connection whose match rules are counted, which no other test owns.
+const RULES_NAME: &str = "org.zbus.HandoverTest.Rules";

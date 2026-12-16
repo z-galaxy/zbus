@@ -93,20 +93,33 @@
 //! # What a bus keeps
 //!
 //! A bus has the connection that goes on as the one that was handed over: under its unique name,
-//! which [`Builder::take_over`] gives the connection, with the well-known names that it owns or
-//! queues for, and with the match rules that it added. The connection that goes on knows nothing
-//! of those names and rules, so:
+//! which [`Builder::take_over`] gives the connection, and with the well-known names that it owns or
+//! queues for. The connection that goes on knows nothing of those names, so give them to it again
+//! (`Builder::name`): it requests them, and the bus answers that it has them already.
 //!
-//! * Give it the well-known names again (`Builder::name`): it requests them, and the bus answers
-//!   that it has them already.
-//! * Its match rules add up with each hand-over. The rules that the connection that was handed over
-//!   added stay with the bus, and the connection that goes on adds its own, as any connection does:
-//!   those of its streams for match rules, those of its proxies, and two for each of its well-known
-//!   names. A message that several rules ask for still comes once, but a bus only lets a connection
-//!   have so many rules, 512 by default on the system bus of the reference implementation, which a
-//!   connection that is handed over time and again comes to. [`AsyncDrop::async_drop`] removes the
-//!   rule of a stream before it returns, so do that before the hand-over. Nothing removes the rules
-//!   of the proxies and of the names.
+//! The match rules that the connection added at the bus go with it: those of its streams for match
+//! rules, those of its proxies, and two for each of its well-known names. So do those that the bus
+//! may have for it all the same: those whose addition was given up on before the bus answered, and
+//! those whose removal the bus answered no to, other than to say that it doesn't have them. The
+//! hand-over holds a call that removes each from the bus, which the connection that goes on sends
+//! ahead of its own messages, and so before it adds its own rules, as any connection does. So the
+//! rules don't add up with each hand-over, towards the limit that a bus sets, 512 by default on the
+//! system bus of the reference implementation. Once the bus has those calls, the signals that the
+//! rules asked for reach the connection only as its own rules ask for them again, and those that
+//! come in between are lost. If a client disconnects between the `RemoveMatch` of a rule and the
+//! next `AddMatch` of it, the service can miss the `NameOwnerChanged` signal of the client. So a
+//! service that keeps track of its clients through those signals, such as to let go of what it
+//! holds for them, checks each client with `fdo::DBusProxy::name_has_owner` once it subscribed to
+//! the signals again.
+//!
+//! Two kinds of rules stay with the bus: those that you added yourself, through
+//! `fdo::DBusProxy::add_match_rule`, which the connection keeps no track of, so remove them before
+//! the hand-over, and all of those of a connection over a write half of your own that can't resume
+//! writes ([`WriteHalf::can_resume_writes`]), as nothing that such a connection leaves to write
+//! goes with its hand-over. A bus removes a rule by what it matches, whoever added it, so where you
+//! added a rule that the connection added too, the hand-over can remove yours: as where the bus
+//! removed the rule of a stream that was dropped, but the connection stopped reading before the
+//! answer came, and the hand-over removes the rule once more.
 //!
 //! # Example
 //!
@@ -161,7 +174,6 @@
 //! # }
 //! ```
 //!
-//! [`AsyncDrop::async_drop`]: crate::AsyncDrop::async_drop
 //! [`Builder::build_message_stream`]: super::Builder::build_message_stream
 //! [`Builder::take_over`]: super::Builder::take_over
 //! [`Connection::hand_over`]: crate::Connection::hand_over
@@ -171,12 +183,13 @@
 //! [`Save::save`]: zoter::Save::save
 //! [`Save::fds`]: zoter::Save::fds
 //! [`Restore::restore`]: zoter::Restore::restore
+//! [`WriteHalf::can_resume_writes`]: super::socket::WriteHalf::can_resume_writes
 
 use std::{
     collections::VecDeque,
     fmt,
     future::{Future, poll_fn},
-    io, mem,
+    io, iter, mem,
     net::TcpStream,
     num::NonZeroU32,
     ops::BitOr,
@@ -205,10 +218,10 @@ use super::{ConnectionInner, socket_write::Unwritten};
 #[cfg(feature = "p2p")]
 use crate::connection::socket::{Channel, Writes};
 use crate::{
-    Connection, Error, Guid, MatchRule, Message, OwnedGuid, Result,
+    Connection, Error, Guid, MatchRule, Message, ObjectPath, OwnedGuid, OwnedMatchRule, Result,
     connection::socket::{BoxedSplit, ReadHalf, Split},
-    message::{self, PrimaryHeader, header::MIN_MESSAGE_SIZE},
-    names::OwnedUniqueName,
+    message::{self, Flags, PrimaryHeader, header::MIN_MESSAGE_SIZE},
+    names::{BusName, InterfaceName, MemberName, OwnedUniqueName, WellKnownName},
     runtime::{IoSource, io::fds_dropped_error},
     wire::{
         Endian, LE,
@@ -247,7 +260,11 @@ use crate::{
 ///
 /// What the hand-over holds of what was sent to the peer is the rest of a message that a send was
 /// cut off in the middle of, and the messages that sends kept once the hand-over was prepared
-/// ([`Connection::prepare_hand_over`]), which nothing bounds but how much the peer didn't take.
+/// ([`Connection::prepare_hand_over`]), which nothing bounds but how much the peer didn't take,
+/// then, for a connection to a bus, a call that removes each match rule that the connection added
+/// at the bus for its streams, its proxies and its names, unless the connection runs over a write
+/// half of your own that can't resume writes ([What a bus
+/// keeps](crate::connection::handover#what-a-bus-keeps) tells more).
 ///
 /// [`Builder::take_over`]: super::Builder::take_over
 /// [`Connection::hand_over`]: crate::Connection::hand_over
@@ -1163,7 +1180,12 @@ impl Connection {
     /// connection took to send and didn't write, which the connection that takes over writes ahead
     /// of its own sends: the rest of a message that a send was dropped, or failed, in the middle of
     /// ([`Connection::send`] tells more), then the messages that sends kept once the hand-over was
-    /// prepared.
+    /// prepared. On a connection to a bus, those are followed by a call for each match rule that
+    /// the connection added at the bus for its streams, its proxies and its names, which removes
+    /// the rule and expects no reply, unless the connection runs over a write half of your own that
+    /// can't resume writes: [the module of the
+    /// hand-over](crate::connection::handover#what-a-bus-keeps) tells why, and which rules stay
+    /// with the bus.
     ///
     /// # The calls under way
     ///
@@ -1490,6 +1512,17 @@ impl Connection {
         // send lets go of it at once, as the hand-over is prepared.
         let mut guard = inner.socket_write.lock().await;
         let write = &mut *guard;
+        // The match rules that the bus may have for the connection, as it was asked to add them,
+        // under the lock of the socket, which a call that asks takes to send, once it counted its
+        // rule. A call that removes each goes with the hand-over, for the connection that takes
+        // over to send ahead of its own messages, so that the rules don't add up to those that it
+        // adds. A write half of your own that can't resume writes leaves nothing for it to send,
+        // so its rules stay.
+        let removals = if inner.can_prepare_hand_over {
+            self.removals()?
+        } else {
+            Vec::new()
+        };
         let mut end = stop
             .reader_end
             .lock()
@@ -1533,9 +1566,10 @@ impl Connection {
         // What the connection has left to write goes with the hand-over, the rest of a message
         // that a send was cut off in the middle of first, for the connection that takes over to
         // write ahead of its own sends.
-        let (write_half, writes, unwritten) = write
+        let (write_half, writes, mut unwritten) = write
             .take_half()
             .expect("the write half is only taken by a hand-over, which there was none of");
+        unwritten.kept.extend(removals);
         inner.socket_status.closed.store(true, Ordering::Release);
         inner.socket_status.closed_event.notify(usize::MAX);
         drop(guard);
@@ -1611,6 +1645,64 @@ impl Connection {
             tail_fds,
             unwritten,
         })
+    }
+
+    /// A call to the bus that removes a match rule that the bus may have for the connection, for
+    /// each time that it may have it ([`ConnectionInner::rules_at_bus`]), and that expects no
+    /// reply, as the connection takes in none once it is handed over. The bus answers no to one
+    /// for a rule that it doesn't have, which is harmless.
+    fn removals(&self) -> Result<Vec<Message>> {
+        let rules = self
+            .inner
+            .rules_at_bus
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        rules
+            .iter()
+            .flat_map(|(rule, times)| iter::repeat_n(rule, *times))
+            .map(|rule| {
+                self.method_call_builder(
+                    Some(BusName::WellKnown(
+                        WellKnownName::from_static_str_unchecked("org.freedesktop.DBus"),
+                    )),
+                    ObjectPath::from_static_str_unchecked("/org/freedesktop/DBus"),
+                    Some(InterfaceName::from_static_str_unchecked(
+                        "org.freedesktop.DBus",
+                    )),
+                    MemberName::from_static_str_unchecked("RemoveMatch"),
+                    Flags::NO_REPLY_EXPECTED,
+                )
+                .build(rule)
+            })
+            .collect()
+    }
+
+    /// Count `rule` as one that the bus is asked to add, and may add, whether it answers or not.
+    pub(super) fn asked_to_add(&self, rule: &OwnedMatchRule) {
+        *self
+            .inner
+            .rules_at_bus
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(rule.clone())
+            .or_default() += 1;
+    }
+
+    /// Count `rule` as one that the bus answered no to adding, or removed, or answered that it
+    /// doesn't have.
+    pub(super) fn refused_or_removed(&self, rule: &OwnedMatchRule) {
+        let mut rules = self
+            .inner
+            .rules_at_bus
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(times) = rules.get_mut(rule) {
+            *times -= 1;
+            if *times == 0 {
+                rules.remove(rule);
+            }
+        }
     }
 }
 
@@ -1886,6 +1978,17 @@ impl StopStatus {
     /// Whether the connection was asked to stop reading.
     pub(super) fn asked(&self) -> bool {
         self.asked.load(Ordering::Acquire)
+    }
+
+    /// Whether the connection was handed over.
+    pub(super) fn handed_over(&self) -> bool {
+        matches!(
+            *self
+                .reader_end
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            ReaderEnd::HandedOver
+        )
     }
 
     /// Record how the reader ended, unless it ended already, and tell whoever waits for it.
@@ -2291,6 +2394,17 @@ pub(super) fn ends_input(error: &Error) -> bool {
     matches!(error, Error::InputOutput(e) if e.kind() == io::ErrorKind::UnexpectedEof)
 }
 
+/// Whether `error`, which a call to the bus failed with, is the answer of the bus.
+pub(super) fn answered(error: &Error) -> bool {
+    matches!(error, Error::MethodError(..) | Error::FDO(_))
+}
+
+/// Whether `error`, which a call to the bus that removes a match rule failed with, is the answer of
+/// the bus that it doesn't have the rule.
+pub(super) fn rule_not_found(error: &Error) -> bool {
+    matches!(error, Error::FDO(e) if matches!(**e, crate::fdo::Error::MatchRuleNotFound(_)))
+}
+
 /// The error of what a connection that stopped reading can no longer do.
 pub(super) fn stopped_error() -> Error {
     io::Error::new(
@@ -2606,14 +2720,14 @@ mod tests {
     #[cfg(feature = "service")]
     use crate::runtime::traits::TaskHandle;
     use crate::{
-        Address, Connection, Error, Guid, MatchRule, Message, MessageStream, Result,
+        Address, AsyncDrop, Connection, Error, Guid, MatchRule, Message, MessageStream, Result,
         address::transport::{Transport, Unix, UnixSocket},
         connection::{
             AuthMechanism, Builder,
             socket::{BoxedSplit, Channel, ReadHalf, RecvmsgResult, Split, WriteHalf},
             socket_write::Unwritten,
         },
-        message::{Type, header::next_serial},
+        message::{Flags, Type, header::next_serial},
         runtime::{
             Runtime,
             io::{
@@ -4167,6 +4281,308 @@ mod tests {
                 let msg = bus_stream.next().await.unwrap().unwrap();
                 assert_eq!(msg.message_type(), Type::Signal);
                 assert_eq!(msg.header().sender().unwrap(), UNIQUE_NAME);
+            }
+        });
+    }
+
+    /// A connection to a bus that is handed over, through its stream or not, leaves a call for the
+    /// rule of signals that it added at the bus, which removes the rule and expects no reply, and
+    /// none for its rule of method calls, which the bus never had. Nothing of it reaches the bus
+    /// until the connection that takes over sends, ahead of its own messages, and so before it adds
+    /// the rule again.
+    #[test]
+    #[timeout(15000)]
+    fn a_bus_connection_leaves_calls_that_remove_its_match_rules() {
+        under_every_runtime(|runtime| async move {
+            for through_its_stream in [false, true] {
+                // A peer-to-peer connection plays the bus.
+                let (mut bus, ours) = over_a_socket_pair(&runtime).await;
+                let mut stream = on(
+                    Builder::take_over(handover(HandoverSocket::UnixStream(ours), false)),
+                    &runtime,
+                )
+                .build_message_stream()
+                .await
+                .unwrap();
+                let conn = Connection::from(&stream);
+                let (signals_stream, added) = futures_util::future::join(
+                    MessageStream::for_match_rule(signals(), &conn, None),
+                    answer(&mut bus, "AddMatch"),
+                )
+                .await;
+                let _signals_stream = signals_stream.unwrap();
+                let _calls_stream = MessageStream::for_match_rule(calls(), &conn, None)
+                    .await
+                    .unwrap();
+
+                let handover = if through_its_stream {
+                    stream.hand_over().await.unwrap()
+                } else {
+                    conn.hand_over().await.unwrap()
+                };
+
+                let kept: Vec<Message> = handover.unwritten.kept.iter().cloned().collect();
+                let [removal] = &kept[..] else {
+                    panic!("{} messages left to send", kept.len());
+                };
+                let header = removal.header();
+                assert_eq!(removal.message_type(), Type::MethodCall);
+                assert_eq!(header.destination().unwrap(), "org.freedesktop.DBus");
+                assert_eq!(header.path().unwrap(), "/org/freedesktop/DBus");
+                assert_eq!(header.interface().unwrap(), "org.freedesktop.DBus");
+                assert_eq!(header.member().unwrap(), "RemoveMatch");
+                assert!(
+                    removal
+                        .primary_header()
+                        .flags()
+                        .contains(Flags::NO_REPLY_EXPECTED)
+                );
+                let rule = added.body().deserialize::<String>().unwrap();
+                assert_eq!(removal.body().deserialize::<String>().unwrap(), rule);
+
+                let conn = on(Builder::take_over(handover), &runtime)
+                    .build()
+                    .await
+                    .unwrap();
+                let (signals_stream, (removed, added)) = futures_util::future::join(
+                    MessageStream::for_match_rule(signals(), &conn, None),
+                    async {
+                        let removed = bus.next().await.unwrap().unwrap();
+
+                        (removed, answer(&mut bus, "AddMatch").await)
+                    },
+                )
+                .await;
+                let _signals_stream = signals_stream.unwrap();
+                assert_eq!(&removed.data()[..], &removal.data()[..]);
+                assert_eq!(added.body().deserialize::<String>().unwrap(), rule);
+            }
+        });
+    }
+
+    /// A connection to a bus over a write half of your own that can't resume writes leaves
+    /// nothing to send with its hand-over, so it leaves its match rules with the bus, and so does
+    /// a peer-to-peer connection, which adds none at a bus.
+    #[test]
+    #[timeout(15000)]
+    fn some_connections_leave_no_calls_that_remove_their_match_rules() {
+        under_every_runtime(|runtime| async move {
+            let (mut bus, ours) = over_a_socket_pair(&runtime).await;
+            let socket = Arc::new(registered(&runtime, ours, UnixOps).unwrap());
+            let split = Split::new(
+                Box::new(Reader::new(socket.clone())) as Box<dyn ReadHalf>,
+                Box::new(SendmsgOnly(socket)) as Box<dyn WriteHalf>,
+            );
+            let conn = on(
+                Builder::take_over(handover(HandoverSocket::Socket(split), false)),
+                &runtime,
+            )
+            .build()
+            .await
+            .unwrap();
+            let (signals_stream, _) = futures_util::future::join(
+                MessageStream::for_match_rule(signals(), &conn, None),
+                answer(&mut bus, "AddMatch"),
+            )
+            .await;
+            let _signals_stream = signals_stream.unwrap();
+
+            let handed_over = conn.hand_over().await.unwrap();
+
+            assert_eq!(handed_over.unwritten_len(), 0);
+
+            let (_peer, ours) = over_a_socket_pair(&runtime).await;
+            let conn = on(
+                Builder::take_over(handover(HandoverSocket::UnixStream(ours), true)),
+                &runtime,
+            )
+            .build()
+            .await
+            .unwrap();
+            let _signals_stream = MessageStream::for_match_rule(signals(), &conn, None)
+                .await
+                .unwrap();
+
+            let handed_over = conn.hand_over().await.unwrap();
+
+            assert_eq!(handed_over.unwritten_len(), 0);
+        });
+    }
+
+    /// A stream for a match rule that is being made as the connection is handed over fails, as the
+    /// reply of the bus to the call that adds its rule doesn't come in, but the bus may have added
+    /// the rule all the same, so the hand-over leaves a call that removes it.
+    #[test]
+    #[timeout(15000)]
+    fn a_rule_whose_addition_the_hand_over_cut_short_is_removed() {
+        under_every_runtime(|runtime| async move {
+            let (mut bus, ours) = over_a_socket_pair(&runtime).await;
+            let conn = on(
+                Builder::take_over(handover(HandoverSocket::UnixStream(ours), false)),
+                &runtime,
+            )
+            .build()
+            .await
+            .unwrap();
+            let (made, (added, handover)) = futures_util::future::join(
+                MessageStream::for_match_rule(signals(), &conn, None),
+                async {
+                    // The bus takes the call, and the connection stops reading before it answers.
+                    let added = bus.next().await.unwrap().unwrap();
+                    assert_eq!(added.header().member().unwrap(), "AddMatch");
+
+                    (added, conn.clone().hand_over().await.unwrap())
+                },
+            )
+            .await;
+
+            assert!(
+                made.is_err(),
+                "a stream was made as the connection stopped reading"
+            );
+            let kept: Vec<Message> = handover.unwritten.kept.iter().cloned().collect();
+            let [removal] = &kept[..] else {
+                panic!("{} messages left to send", kept.len());
+            };
+            assert_eq!(removal.header().member().unwrap(), "RemoveMatch");
+            let rule = added.body().deserialize::<String>().unwrap();
+            assert_eq!(removal.body().deserialize::<String>().unwrap(), rule);
+        });
+    }
+
+    /// A stream for a match rule whose making is dropped once the bus took the call that adds its
+    /// rule leaves the rule with the bus, which may have added it, so the hand-over leaves a call
+    /// that removes it. So does one whose making is kept, but no longer polled, which the hand-over
+    /// doesn't wait for.
+    #[test]
+    #[timeout(15000)]
+    fn a_rule_whose_addition_was_given_up_on_is_removed() {
+        under_every_runtime(|runtime| async move {
+            for given_up in [true, false] {
+                let (mut bus, ours) = over_a_socket_pair(&runtime).await;
+                let conn = on(
+                    Builder::take_over(handover(HandoverSocket::UnixStream(ours), false)),
+                    &runtime,
+                )
+                .build()
+                .await
+                .unwrap();
+                let mut making = Box::pin(MessageStream::for_match_rule(signals(), &conn, None));
+                // The bus takes the call, and never answers it.
+                let futures_util::future::Either::Right((added, _)) =
+                    futures_util::future::select(making.as_mut(), bus.next()).await
+                else {
+                    panic!("a stream was made with no answer from the bus");
+                };
+                let added = added.unwrap().unwrap();
+                assert_eq!(added.header().member().unwrap(), "AddMatch");
+                let making = (!given_up).then_some(making);
+
+                let handover = conn.clone().hand_over().await.unwrap();
+
+                let kept: Vec<Message> = handover.unwritten.kept.iter().cloned().collect();
+                let [removal] = &kept[..] else {
+                    panic!("{} messages left to send", kept.len());
+                };
+                assert_eq!(removal.header().member().unwrap(), "RemoveMatch");
+                let rule = added.body().deserialize::<String>().unwrap();
+                assert_eq!(removal.body().deserialize::<String>().unwrap(), rule);
+                if let Some(making) = making {
+                    assert!(
+                        making.await.is_err(),
+                        "a stream was made as the connection was handed over"
+                    );
+                }
+            }
+        });
+    }
+
+    /// A rule whose addition the bus refused is not with the bus, so the hand-over leaves no call
+    /// that removes it.
+    #[test]
+    #[timeout(15000)]
+    fn a_rule_whose_addition_was_refused_is_not_removed() {
+        under_every_runtime(|runtime| async move {
+            let (mut bus, ours) = over_a_socket_pair(&runtime).await;
+            let bus_conn = Connection::from(&bus);
+            let conn = on(
+                Builder::take_over(handover(HandoverSocket::UnixStream(ours), false)),
+                &runtime,
+            )
+            .build()
+            .await
+            .unwrap();
+            let (made, ()) = futures_util::future::join(
+                MessageStream::for_match_rule(signals(), &conn, None),
+                async {
+                    let addition = bus.next().await.unwrap().unwrap();
+                    assert_eq!(addition.header().member().unwrap(), "AddMatch");
+                    let refusal = Message::error(
+                        &addition.header(),
+                        "org.freedesktop.DBus.Error.LimitsExceeded",
+                    )
+                    .build(&"refused")
+                    .unwrap();
+                    bus_conn.send(&refusal).await.unwrap();
+                },
+            )
+            .await;
+            assert!(
+                made.is_err(),
+                "a stream was made for a rule that the bus refused"
+            );
+
+            let handover = conn.hand_over().await.unwrap();
+
+            assert_eq!(handover.unwritten.kept.len(), 0);
+        });
+    }
+
+    /// A rule whose removal the bus answered no to may still be with the bus, as dbus-daemon
+    /// answers no where it runs out of memory before it removes the rule, so the hand-over leaves a
+    /// call that removes it, but not where the bus answered that it doesn't have the rule.
+    #[test]
+    #[timeout(15000)]
+    fn a_rule_whose_removal_failed_is_removed_unless_the_bus_lacks_it() {
+        under_every_runtime(|runtime| async move {
+            for (error, kept) in [
+                ("org.freedesktop.DBus.Error.NoMemory", 1),
+                ("org.freedesktop.DBus.Error.MatchRuleNotFound", 0),
+            ] {
+                let (mut bus, ours) = over_a_socket_pair(&runtime).await;
+                let bus_conn = Connection::from(&bus);
+                let conn = on(
+                    Builder::take_over(handover(HandoverSocket::UnixStream(ours), false)),
+                    &runtime,
+                )
+                .build()
+                .await
+                .unwrap();
+                let (stream, added) = futures_util::future::join(
+                    MessageStream::for_match_rule(signals(), &conn, None),
+                    answer(&mut bus, "AddMatch"),
+                )
+                .await;
+                // The stream removes its rule before its drop returns, and the bus answers no.
+                futures_util::future::join(stream.unwrap().async_drop(), async {
+                    let removal = bus.next().await.unwrap().unwrap();
+                    assert_eq!(removal.header().member().unwrap(), "RemoveMatch");
+                    let refusal = Message::error(&removal.header(), error)
+                        .build(&"refused")
+                        .unwrap();
+                    bus_conn.send(&refusal).await.unwrap();
+                })
+                .await;
+
+                let handover = conn.hand_over().await.unwrap();
+
+                let kept_calls: Vec<Message> = handover.unwritten.kept.iter().cloned().collect();
+                assert_eq!(kept_calls.len(), kept, "{error}");
+                let rule = added.body().deserialize::<String>().unwrap();
+                for removal in &kept_calls {
+                    assert_eq!(removal.header().member().unwrap(), "RemoveMatch");
+                    assert_eq!(removal.body().deserialize::<String>().unwrap(), rule);
+                }
             }
         });
     }
@@ -6448,6 +6864,19 @@ mod tests {
             assert!(handed_over.is_none(), "{handed_over:?}");
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Takes the next message that the bus that `bus` plays gets, a call to its method `member`,
+    /// and answers it. Gives the call.
+    async fn answer(bus: &mut MessageStream, member: &str) -> Message {
+        let call = bus.next().await.unwrap().unwrap();
+        assert_eq!(call.header().member().unwrap(), member);
+        Connection::from(&*bus)
+            .reply(&call.header(), &())
+            .await
+            .unwrap();
+
+        call
     }
 
     /// Waits for `condition` to hold, which a task on another thread is to bring about.
