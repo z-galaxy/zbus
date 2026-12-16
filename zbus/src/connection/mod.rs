@@ -1328,13 +1328,12 @@ impl Connection {
         }
 
         let mut subscriptions = self.inner.subscriptions.lock().await;
-        let msg_type = rule.msg_type().unwrap_or(Type::Signal);
         match subscriptions.entry(rule.clone()) {
             Entry::Vacant(e) => {
                 let max_queued = max_queued.unwrap_or(DEFAULT_MAX_QUEUED);
                 let (sender, mut receiver) = channel(max_queued);
                 receiver.set_await_active(false);
-                if self.is_bus() && msg_type == Type::Signal {
+                if self.adds_at_bus(e.key()) {
                     self.call_method(
                         Some("org.freedesktop.DBus"),
                         "/org/freedesktop/DBus",
@@ -1390,14 +1389,13 @@ impl Connection {
         let mut subscriptions = self.inner.subscriptions.lock().await;
         // TODO when it becomes stable, use HashMap::raw_entry and only require expr: &str
         // (both here and in add_match)
-        let msg_type = rule.msg_type().unwrap_or(Type::Signal);
         match subscriptions.entry(rule) {
             Entry::Vacant(_) => Ok(false),
             Entry::Occupied(mut e) => {
                 let rule = e.key().inner().clone();
                 e.get_mut().0 -= 1;
                 if e.get().0 == 0 {
-                    if self.is_bus() && msg_type == Type::Signal {
+                    if self.adds_at_bus(&rule) {
                         self.call_method(
                             Some("org.freedesktop.DBus"),
                             "/org/freedesktop/DBus",
@@ -1428,6 +1426,13 @@ impl Connection {
         }
         .instrument(trace_span!("{}", task_name));
         self.inner.runtime.spawn(task_name, remove_match).detach()
+    }
+
+    /// Whether [`Connection::add_match`] adds `rule` at the bus, with `AddMatch`: a rule of
+    /// signals, on a connection to a bus. The connection takes the other messages that a rule asks
+    /// for out of those that it reads anyway.
+    fn adds_at_bus(&self, rule: &MatchRule<'_>) -> bool {
+        self.is_bus() && rule.msg_type().unwrap_or(Type::Signal) == Type::Signal
     }
 
     /// The method_timeout (if any). See [Builder::method_timeout] for details.
