@@ -12,7 +12,9 @@
 //! [`Builder::take_over`] goes on with it in the next instance, from where it stopped, or
 //! connects as usual where nothing was handed over, as on the first start. The bus has the
 //! connection as the owner of the names of the service throughout, under the same unique name, so
-//! the calls of the clients wait in the bus meanwhile, and nothing that they sent is lost.
+//! the calls of the clients wait in the bus meanwhile, and nothing that they sent is lost. The
+//! interfaces of the service carry their states over as well, if they have any ([The state of the
+//! interfaces](#the-state-of-the-interfaces)), as the count of the greetings of this one:
 //!
 //! ```rust,standalone_crate
 //! # #[cfg(feature = "service")]
@@ -21,13 +23,30 @@
 //! use zoter::{Error, Passed, Store};
 //!
 //! # #[cfg(feature = "service")]
-//! struct Greeter;
+//! #[derive(Default)]
+//! struct Greeter {
+//!     greeted: u64,
+//! }
 //!
 //! # #[cfg(feature = "service")]
 //! #[interface(name = "org.zbus.Greeter")]
 //! impl Greeter {
-//!     fn greet(&self, name: &str) -> String {
-//!         format!("Hello {name}!")
+//!     fn greet(&mut self, name: &str) -> String {
+//!         self.greeted += 1;
+//!
+//!         format!("Hello {name}! You are the visitor number {}.", self.greeted)
+//!     }
+//!
+//!     // The state of the interface, which the hand-over carries to the next instance.
+//!     #[zbus(save)]
+//!     fn save(&self) -> u64 {
+//!         self.greeted
+//!     }
+//!
+//!     // What the interface of the next instance goes on from.
+//!     #[zbus(resume)]
+//!     fn resume(&mut self, greeted: u64) {
+//!         self.greeted = greeted;
 //!     }
 //! }
 //!
@@ -71,7 +90,7 @@
 //!         let conn = Builder::session()
 //!             .take_over(restored)
 //!             .name("org.zbus.Greeter")
-//!             .serve_at("/org/zbus/Greeter", Greeter)
+//!             .serve_at("/org/zbus/Greeter", Greeter::default())
 //!             .build()
 //!             .await?;
 //!
@@ -147,18 +166,20 @@
 //!    can call yourself as early as you like for the sends meanwhile not to wait either. It has the
 //!    object server take no more method calls, and waits for those that it has under way to be
 //!    answered. Then it stops the connection reading, wherever the peer is in sending a message,
-//!    and takes the connection apart, without waiting for the peer to take what was sent to it.
-//!    What it stores is the socket, the messages that the connection read and that are yet to be
-//!    dealt with ([Who gets each message](#who-gets-each-message) tells which), what the connection
-//!    read off the socket after them and made no message of yet, what the connection took to send
-//!    and didn't write, the file descriptors that came with all of those, and what a connection
+//!    saves the states of the interfaces that have one, and takes the connection apart, without
+//!    waiting for the peer to take what was sent to it. What it stores is the socket, the messages
+//!    that the connection read and that are yet to be dealt with ([Who gets each
+//!    message](#who-gets-each-message) tells which), what the connection read off the socket after
+//!    them and made no message of yet, what the connection took to send and didn't write, the file
+//!    descriptors that came with all of those, the states of the interfaces, and what a connection
 //!    that goes on needs to know of this one.
 //! 4. The next instance takes the hand-over out of the store (zoter's `Store::take_over`), and
 //!    builds the connection that goes on with [`Builder::take_over`], with the interfaces
 //!    (`Builder::serve_at`) and the stream (`build_message_stream`) that the one that was handed
-//!    over had. It hands each message of the hand-over to those that are yet to get it before it
-//!    reads the socket on from where the other one stopped, and meanwhile writes what the other one
-//!    left unwritten, ahead of anything that it sends itself. It can be handed over in turn.
+//!    over had. Its interfaces go on from the states of those. It hands each message of the
+//!    hand-over to those that are yet to get it before it reads the socket on from where the other
+//!    one stopped, and meanwhile writes what the other one left unwritten, ahead of anything that
+//!    it sends itself. It can be handed over in turn.
 //!
 //! Nothing that the peer sent is lost on the way, nor anything that was sent to it, and nothing is
 //! written to the socket from the commit of the hand-over until the connection that goes on writes,
@@ -213,6 +234,37 @@
 //! over for the one that is yet to get it only, or for both. So a method call that the object
 //! server answered, and that the stream didn't yield, is one that the stream of the connection
 //! that goes on yields, and that its object server doesn't answer again.
+//!
+//! # The state of the interfaces
+//!
+//! An interface that keeps a state of its own, such as what it holds for its clients, can carry it
+//! over with the hand-over: mark the method of the interface that returns the state
+//! `#[zbus(save)]`, and the one that takes it `#[zbus(resume)]`, as the `Greeter` above does. These
+//! need the `service` feature, and are no methods of the interface on the bus. The interface that
+//! goes on from the state is the one that the builder of the connection that goes on serves at the
+//! same path, under the same name (`Builder::serve_at`). The build lets go of the states that no
+//! such interface takes, so an interface that you add once the connection is built
+//! (`ObjectServer::at`) starts afresh.
+//!
+//! The hand-over saves the states once the object server is done with its method calls and the
+//! connection stopped reading, so that no call changes a state from then on, and fails where an
+//! interface can't save its state, as one that carries file descriptors can't. A hand-over of a
+//! connection that was handed over already, or that ended otherwise than by its peer closing its
+//! end, saves none. Hand-overs of the connection at once save the states one at a time, so one that
+//! waits for another that hands the connection over saves none either. A hand-over that fails after
+//! interfaces saved their states, or whose future is dropped then, lets go of those states, and a
+//! later hand-over of the connection, such as the one that you make after you let go of an
+//! interface that can't save its state, has the interfaces save them again. zbus can't undo what
+//! the method that saves a state does, so have it return a copy of the state and leave the
+//! interface as it is. The connection that goes on has each interface go on from its state before
+//! its object server serves the interface. A state that the interface can't read, as one of another
+//! type than its method takes, which another version of the program may have saved, has
+//! [`Builder::take_over`] connect afresh, as with nothing handed over. For the state of an
+//! interface to go from one version of the program to the next,
+//! make it a dict, a struct that derives `SerializeDict`, `DeserializeDict` and `Type` with
+//! `#[zbus(signature = "dict")]`, and give each field that a version adds an `Option` type: a state
+//! that lacks the field reads with `None` there, and a field of the state that the type lacks, as
+//! one of a later version, is let go of.
 //!
 //! # What a bus keeps
 //!
@@ -280,18 +332,24 @@ use zruntime::{
 };
 
 use super::{ConnectionInner, socket_write::Unwritten};
+#[cfg(feature = "service")]
+use crate::runtime::locks;
 use crate::{
-    Connection, Error, Guid, MatchRule, Message, ObjectPath, OwnedGuid, OwnedMatchRule, Result,
+    Connection, Error, Guid, MatchRule, Message, ObjectPath, OwnedGuid, OwnedMatchRule,
+    OwnedObjectPath, Result,
     connection::socket::{BoxedSplit, ReadHalf, Split},
     fdo::RequestNameFlags,
     log::{Instrument, debug, trace_span},
     message::{self, Flags, PrimaryHeader, header::MIN_MESSAGE_SIZE},
-    names::{BusName, InterfaceName, MemberName, OwnedUniqueName, WellKnownName},
+    names::{
+        BusName, InterfaceName, MemberName, OwnedInterfaceName, OwnedUniqueName, WellKnownName,
+    },
     runtime::{IoSource, io::fds_dropped_error},
     utils::next,
     wire::{
         Endian, LE,
         serialized::{Context, Data},
+        signature,
     },
 };
 
@@ -327,14 +385,23 @@ impl Connection {
     ///    on. [The calls under way](#the-calls-under-way) tells more.
     /// 3. It stops the connection reading, wherever it is, even in the middle of a message.
     /// 4. It waits for the connection to have stopped.
-    /// 5. It commits, once the socket is free: a flush under way ([`Connection::flush`]), which
-    ///    waits for the peer to take what the connection has left to write, holds it until it is
-    ///    through. Nothing else here waits for the peer to take anything. From then on nothing is
-    ///    written to the socket through the connection or any clone of it: sends and flushes fail,
-    ///    and [`Connection::close`] does nothing to the socket. The connection is closed, as
-    ///    [`Connection::is_closed`] and [`Connection::closed`] tell. The socket is neither shut
-    ///    down nor closed, so the peer sees nothing but a pause.
-    /// 6. It stores the hand-over ([`Store::hand_over`]), and waits up to 5 s for systemd to take
+    /// 5. With the `service` feature, it waits for the socket to be free, as in the next step, and
+    ///    fails there, before any interface saves its state, where the connection is gone: closed
+    ///    with [`Connection::close`], handed over, or ended otherwise than at the end of what the
+    ///    peer sent. Then it saves the state of each interface of the object server that has one,
+    ///    through the method of the interface that `#[zbus(save)]` marks (see `#[interface]`), one
+    ///    interface after the other, each under its lock for reading: a guard of such an interface
+    ///    for writing that is held meanwhile (`InterfaceRef::get_mut`) holds the hand-over up. It
+    ///    takes no lock of an interface that has no state. [The module of the
+    ///    hand-over](crate::connection::handover#the-state-of-the-interfaces) tells more.
+    /// 6. It commits, once the socket is free (a second time with the `service` feature): a flush
+    ///    under way ([`Connection::flush`]), which waits for the peer to take what the connection
+    ///    has left to write, holds it until it is through. Nothing else here waits for the peer to
+    ///    take anything. From then on nothing is written to the socket through the connection or
+    ///    any clone of it: sends and flushes fail, and [`Connection::close`] does nothing to the
+    ///    socket. The connection is closed, as [`Connection::is_closed`] and [`Connection::closed`]
+    ///    tell. The socket is neither shut down nor closed, so the peer sees nothing but a pause.
+    /// 7. It stores the hand-over ([`Store::hand_over`]), and waits up to 5 s for systemd to take
     ///    it, on the pool of threads that the runtime of the connection keeps for blocking work.
     ///    This process closes its descriptor of the socket then, whatever came of that.
     ///
@@ -348,7 +415,8 @@ impl Connection {
     /// the connection added at the bus for its streams, its proxies and its names, which removes
     /// the rule and expects no reply: [the module of the
     /// hand-over](crate::connection::handover#what-a-bus-keeps) tells why, and which rules stay
-    /// with the bus.
+    /// with the bus. With the `service` feature, it holds the states of the interfaces too, the
+    /// only state that it holds: keep what the next instance is to go on from in an interface.
     ///
     /// # The calls under way
     ///
@@ -449,6 +517,13 @@ impl Connection {
     ///   The hand-over is then prepared, the object server takes no more method calls, and the
     ///   connection has stopped reading, unless it ended before, or the hand-over failed before
     ///   anything was done to it.
+    /// * With the `service` feature, as an interface fails to save its state, with nothing taken
+    ///   out of the connection: with an I/O error ([`Error::InputOutput`]) of kind
+    ///   [`InvalidInput`](std::io::ErrorKind::InvalidInput) for a state that carries file
+    ///   descriptors, which a hand-over can't save, or as the serialization of the state fails. The
+    ///   hand-over is then prepared, the object server takes no more method calls, and the
+    ///   connection has stopped reading: let go of the interface (`ObjectServer::remove`), or have
+    ///   it save a state that it can, and hand the connection over again.
     /// * [`Error::Handover`] as [`Store::hand_over`] fails, once the connection is handed over and
     ///   its socket closed in this process. The store may have taken all of the hand-over all the
     ///   same, as where systemd only took too long to say so, or part of it, so the next instance
@@ -545,8 +620,74 @@ impl Connection {
         {
             calls.ended().await;
         }
+        // One hand-over at a time saves the states and takes the connection apart, so that one that
+        // waits for another that hands the connection over finds it gone, and saves no state. A
+        // failure, or a drop of the future, lets the next one go on.
+        #[cfg(feature = "service")]
+        let _committing = self.inner.socket_status.stop.committing.lock().await;
+        // A connection that was handed over, or that ended otherwise than by its peer closing its
+        // end, fails before any interface saves its state, which runs code of the program.
+        #[cfg(feature = "service")]
+        self.ensure_not_gone().await?;
+        #[cfg(feature = "service")]
+        let states = self.save_states().await?;
 
-        self.take_apart(through.map(|through| through.taken)).await
+        let handover = self
+            .take_apart(through.map(|through| through.taken))
+            .await?;
+        #[cfg(feature = "service")]
+        let handover = Handover { states, ..handover };
+
+        Ok(handover)
+    }
+
+    /// Fail as `take_apart` does where the connection was handed over already, was closed
+    /// ([`Connection::close`]), or ended before it stopped reading otherwise than at the end of
+    /// what the peer sent, which a connection is handed over at. `take_apart` checks again, under
+    /// the lock of the socket, for what comes after this.
+    #[cfg(feature = "service")]
+    async fn ensure_not_gone(&self) -> Result<()> {
+        let stop = &self.inner.socket_status.stop;
+        if stop.handed_over() {
+            return Err(not_connected("the connection was handed over already").into());
+        }
+        if self.inner.socket_write.lock().await.is_shut_down() {
+            return Err(not_connected("the connection was closed").into());
+        }
+        if stop.failed() {
+            return Err(not_connected("the connection ended before it stopped reading").into());
+        }
+
+        Ok(())
+    }
+
+    /// The states of the interfaces of the object server of the connection that have one
+    /// (`#[zbus(save)]`), as they save them, each under the lock of its interface for reading.
+    ///
+    /// It fails as an interface fails to save its state.
+    #[cfg(feature = "service")]
+    async fn save_states(&self) -> Result<Vec<SavedState>> {
+        let Some(server) = self.inner.object_server.get() else {
+            return Ok(Vec::new());
+        };
+        // Taken out of the tree under its lock, and saved clear of it, as a save runs the code of
+        // its interface, which takes as long as it likes.
+        let interfaces = server.root().read().await.interfaces_with_state();
+        let mut states = Vec::new();
+        for (path, interface, iface) in interfaces {
+            let Some(state) = iface.instance.read().await.save_state().await else {
+                continue;
+            };
+            let state = state?;
+            states.push(SavedState {
+                path,
+                interface: interface.into(),
+                signature: state.signature,
+                data: state.data,
+            });
+        }
+
+        Ok(states)
     }
 
     /// Have the object server take no more method calls, for good, and wait for it to be done with
@@ -783,6 +924,7 @@ impl Connection {
             tail,
             tail_fds,
             unwritten,
+            states: Vec::new(),
         })
     }
 
@@ -993,6 +1135,11 @@ impl Connection {
 /// half of your own that can't resume writes ([What a bus
 /// keeps](crate::connection::handover#what-a-bus-keeps) tells more).
 ///
+/// With the `service` feature, the hand-over also holds the state of each interface of the object
+/// server of the connection that has one, which the interface saves (`#[zbus(save)]`), for the
+/// interface at the same path in the connection that takes over to go on from
+/// (`#[zbus(resume)]`).
+///
 /// [`Builder::take_over`]: super::Builder::take_over
 /// [`Connection::hand_over`]: crate::Connection::hand_over
 /// [`Connection::prepare_hand_over`]: crate::Connection::prepare_hand_over
@@ -1032,6 +1179,8 @@ pub(crate) struct Handover {
     pub(super) tail_fds: Vec<OwnedFd>,
     /// What the connection took to send and didn't write.
     pub(super) unwritten: Unwritten,
+    /// The states of the interfaces of the object server of the connection that have one.
+    pub(super) states: Vec<SavedState>,
 }
 
 impl Handover {
@@ -1086,8 +1235,9 @@ impl zoter::Save for Handover {
     /// * [`zoter::Error::Io`] of kind [`io::ErrorKind::Unsupported`] if the connection runs over a
     ///   socket of your own. Such a hand-over can't be saved, and its `saved_len` is `None`.
     /// * [`zoter::Error::Io`] of kind [`io::ErrorKind::InvalidInput`] if `dest` is not `saved_len`
-    ///   bytes long, or if the hand-over has more messages or file descriptors than a record can
-    ///   count (4 billion).
+    ///   bytes long, or if the hand-over has more messages, file descriptors or states of
+    ///   interfaces than a record can count (4 billion), or a state longer than a record can tell
+    ///   (4 GiB).
     ///
     /// [`Save::saved_len`]: zoter::Save::saved_len
     fn save(&self, dest: &mut [u8]) -> zoter::Result<()> {
@@ -1131,8 +1281,9 @@ impl zoter::Save for Handover {
         record.put(&MAJOR.to_le_bytes());
         // 104 bytes and those of a unique name, which has 255 at most.
         record.put(&(layout.header_len as u16).to_le_bytes());
-        // A record that tells who had none of its messages needs no feature of its format, so
-        // every version of zbus restores it.
+        // A feature only where the record holds what it is for, so that a version of zbus that
+        // doesn't know the feature restores the records that hold nothing of the kind, if it knows
+        // the features that they need.
         record.put(&layout.features.to_le_bytes());
         record.put(&(layout.len as u64).to_le_bytes());
         record.put(&[kind, flags, name.len() as u8, 0]);
@@ -1166,6 +1317,20 @@ impl zoter::Save for Handover {
             record.put(msg.data());
         }
         record.zeros(layout.outbound.next_multiple_of(8) - layout.outbound);
+        if layout.features & STATES != 0 {
+            record.put(&(self.states.len() as u32).to_le_bytes());
+            record.zeros(4);
+            for len in self.states.iter().flat_map(SavedState::lens) {
+                record.put(&(len as u32).to_le_bytes());
+            }
+            for state in &self.states {
+                record.put(state.path.as_bytes());
+                record.put(state.interface.as_bytes());
+                record.put(state.signature.as_bytes());
+                record.put(state.data.bytes());
+            }
+            record.zeros(layout.states.next_multiple_of(8) - layout.states);
+        }
         debug_assert!(
             record.0.is_empty(),
             "the record is longer than what was copied into it"
@@ -1286,8 +1451,9 @@ impl Handover {
         };
 
         // The table, who had each of the messages that were queued, if the record tells, the
-        // inbound bytes and the outbound ones, each of those but the table padded to a multiple of
-        // 8, up to the end of the record.
+        // inbound bytes, the outbound ones, then the states of the interfaces, if the record has
+        // them, and each of those but the table padded to a multiple of 8, up to the end of the
+        // record.
         let table_len = queued
             .checked_add(kept)
             .and_then(|entries| entries.checked_mul(8))
@@ -1303,7 +1469,11 @@ impl Handover {
             }
         };
         let (mut inbound, inbound_end) = section(record, had_end, inbound)?;
-        let (outbound, end) = section(record, inbound_end, outbound)?;
+        let (outbound, outbound_end) = section(record, inbound_end, outbound)?;
+        let (states, end) = match features & STATES {
+            0 => (Vec::new(), outbound_end),
+            _ => states_at(record, outbound_end)?,
+        };
         if end != record.len() {
             return Err(malformed());
         }
@@ -1359,6 +1529,7 @@ impl Handover {
             tail,
             tail_fds,
             unwritten: Unwritten { cut, kept },
+            states,
         })
     }
 
@@ -1366,8 +1537,9 @@ impl Handover {
     /// the socket, of the messages that were read and are handed over, of the file descriptors of
     /// the tail, and of the whole messages that were left to write.
     ///
-    /// It fails with [`io::ErrorKind::InvalidInput`] where one of those, or of the lengths and the
-    /// counts of the messages in its table, is more than a record can count.
+    /// It fails with [`io::ErrorKind::InvalidInput`] where one of those, of the lengths and the
+    /// counts of the messages in its table, or of the count of the states of the interfaces and
+    /// their lengths, is more than a record can count.
     fn counts(&self) -> io::Result<[usize; 4]> {
         let kept = &self.unwritten.kept;
         let tail_fds = self.tail_fds.len();
@@ -1390,6 +1562,18 @@ impl Handover {
         {
             return Err(invalid_input(
                 "too many messages or file descriptors for a record",
+            ));
+        }
+        // So do the count of the states of the interfaces and each of their lengths.
+        if u32::try_from(self.states.len()).is_err()
+            || self
+                .states
+                .iter()
+                .flat_map(SavedState::lens)
+                .any(|len| u32::try_from(len).is_err())
+        {
+            return Err(invalid_input(
+                "too many states, or too long a state, for a record",
             ));
         }
 
@@ -1417,11 +1601,21 @@ impl Handover {
         };
         let inbound = len_of(self.queued()) + self.tail.len();
         let outbound = self.unwritten.rest().len() + len_of(kept);
+        // The states only take room in a record that has some.
+        let (features, states) = match self.states.is_empty() {
+            true => (features, 0),
+            false => {
+                let lens: usize = self.states.iter().flat_map(SavedState::lens).sum();
+
+                (features | STATES, 8 + 16 * self.states.len() + lens)
+            }
+        };
         let len = header_len
             + table_len
             + had_len
             + inbound.next_multiple_of(8)
-            + outbound.next_multiple_of(8);
+            + outbound.next_multiple_of(8)
+            + states.next_multiple_of(8);
 
         Layout {
             header_len,
@@ -1429,6 +1623,7 @@ impl Handover {
             had_len,
             inbound,
             outbound,
+            states,
             len,
         }
     }
@@ -1451,6 +1646,7 @@ impl fmt::Debug for Handover {
             )
             .field("unwritten_len", &self.unwritten_len())
             .field("unwritten_fds", &fd_count_of(kept))
+            .field("states", &self.states.len())
             .finish_non_exhaustive()
     }
 }
@@ -1676,6 +1872,11 @@ pub(super) struct StopStatus {
     reader_end: Mutex<ReaderEnd>,
     /// Notified when the reader ends.
     reader_end_event: Event,
+    /// Held by a hand-over from before it saves the states of the interfaces until it has taken
+    /// the connection apart, or failed to, so that hand-overs of the connection at once take those
+    /// steps one at a time, and none saves a state once another handed the connection over.
+    #[cfg(feature = "service")]
+    committing: locks::Mutex<()>,
     /// Who had each of the messages that the connection took over, which are the first that its
     /// reader yields, in their order: the connection hands those that it is handed over with on
     /// as had by them still. The object server that the connection is built with is among them,
@@ -1692,6 +1893,8 @@ impl StopStatus {
             stream: Mutex::default(),
             reader_end: Mutex::new(ReaderEnd::Reading),
             reader_end_event: Event::new(),
+            #[cfg(feature = "service")]
+            committing: locks::Mutex::new(()),
             had_before: OnceLock::new(),
         }
     }
@@ -1731,6 +1934,19 @@ impl StopStatus {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
             ReaderEnd::HandedOver
+        )
+    }
+
+    /// Whether the reader ended on an error other than the end of the input, or was let go of
+    /// before it ended on its own.
+    #[cfg(feature = "service")]
+    fn failed(&self) -> bool {
+        matches!(
+            *self
+                .reader_end
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            ReaderEnd::Failed
         )
     }
 
@@ -2167,7 +2383,7 @@ fn fds_of<'m>(msgs: impl IntoIterator<Item = &'m Message>) -> impl Iterator<Item
 //     10  2 bytes  how long the header is, a multiple of 8: a later minor version of the format
 //                  adds fields at its end, which an earlier one skips
 //     12  4 bytes  the features of the format that the record needs, as bits, which a version of
-//                  zbus that doesn't know one of refuses: `HAD`
+//                  zbus that doesn't know one of refuses: `HAD` and `STATES`
 //     16  8 bytes  how long the record is
 //     24  1 byte   the kind of socket: `UNIX_STREAM` or `TCP_STREAM`
 //     25  1 byte   flags: `FD_PASSING` and `P2P`
@@ -2189,7 +2405,16 @@ fn fds_of<'m>(msgs: impl IntoIterator<Item = &'m Message>) -> impl Iterator<Item
 // of the `Q` messages, then of each of the `W` ones. Then, in a record with the `HAD` feature
 // only, a byte for each of the `Q` messages, which tells who had it (`Had`), and zeros up to a
 // multiple of 8. Then the inbound bytes, and zeros up to a multiple of 8, then the outbound bytes,
-// and zeros up to a multiple of 8, which ends the record.
+// and zeros up to a multiple of 8.
+//
+// Then, in a record with the `STATES` feature only, the states of the interfaces of the object
+// server of the connection (`SavedState`): how many there are, `S`, which is at least 1, in 4
+// bytes, then 4 bytes of zeros, then a table of the lengths, in 4 bytes each, of the path of the
+// object, the name of the interface, the signature of the state and its bytes, for each of the `S`
+// states. Then those, as strings, but for the bytes of the state, which are in the D-Bus format,
+// little-endian, from position 0, state after state, and zeros up to a multiple of 8.
+//
+// That ends the record.
 //
 // The file descriptors that go with the record are that of the socket, then those of the `Q`
 // messages, in their order, then those of the tail, then those of the `W` messages, in their order.
@@ -2207,6 +2432,9 @@ struct Layout {
     inbound: usize,
     /// How long the bytes left to write are.
     outbound: usize,
+    /// How long the states of the interfaces are, with their count and their table: nothing in a
+    /// record without the `STATES` feature.
+    states: usize,
     /// How long the whole record is.
     len: usize,
 }
@@ -2228,6 +2456,59 @@ impl Record<'_> {
         head.fill(0);
         self.0 = rest;
     }
+}
+
+/// The states of the interfaces that the section of `record` at `at` holds, and where the section
+/// ends: their count, 4 bytes of zeros, then the table of their lengths, then their bytes, as
+/// [`SavedState::lens`] has them, and zeros up to a multiple of 8.
+fn states_at(record: &[u8], at: usize) -> Result<(Vec<SavedState>, usize)> {
+    let count = u32::from_le_bytes(field(record, at)?) as usize;
+    // A record holds states only where there are some.
+    if count == 0 || u32::from_le_bytes(field(record, at + 4)?) != 0 {
+        return Err(malformed());
+    }
+    let table_len = count.checked_mul(16).ok_or_else(malformed)?;
+    let table = bytes(record, at + 8, table_len)?;
+    let lens: Vec<usize> = table
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|len| u32::from_le_bytes(*len) as usize)
+        .collect();
+    let total = lens
+        .iter()
+        .try_fold(0usize, |total, len| total.checked_add(*len))
+        .ok_or_else(malformed)?;
+    let (mut all, end) = section(record, at + 8 + table_len, total)?;
+    let mut next = |len: usize| {
+        let (bytes, rest) = all.split_at(len);
+        all = rest;
+
+        bytes
+    };
+    let utf8 = |bytes| str::from_utf8(bytes).map_err(|_| malformed());
+    let states = lens
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&[path, interface, signature, state]| {
+            let path = OwnedObjectPath::try_from(utf8(next(path))?).map_err(|_| malformed())?;
+            let interface = InterfaceName::try_from(utf8(next(interface))?)
+                .map_err(|_| malformed())?
+                .into();
+            let signature = utf8(next(signature))?;
+            signature::validate(signature.as_bytes()).map_err(|_| malformed())?;
+
+            Ok(SavedState {
+                path,
+                interface,
+                signature: signature.to_owned(),
+                data: Data::new(next(state).to_vec(), Context::new(LE, 0)),
+            })
+        })
+        .collect::<Result<_>>()?;
+
+    Ok((states, end))
 }
 
 /// The `N` bytes of `record` at `at`.
@@ -2262,6 +2543,45 @@ fn section(record: &[u8], at: usize, len: usize) -> Result<(&[u8], usize)> {
 
     Ok((section, at + padded))
 }
+
+/// The state of an interface of the object server of a connection, which the interface saved
+/// (`#[zbus(save)]`) for a hand-over of the connection, with the path of its object and its name.
+#[derive(Clone, Debug)]
+pub(super) struct SavedState {
+    pub(super) path: OwnedObjectPath,
+    pub(super) interface: OwnedInterfaceName,
+    /// The signature of the state, as a string.
+    pub(super) signature: String,
+    /// The state, in the D-Bus format, little-endian, from position 0: as the interface saved it,
+    /// or as copied out of a record.
+    pub(super) data: Data<'static, 'static>,
+}
+
+impl SavedState {
+    /// The lengths of the path, the name of the interface, the signature and the bytes, in that
+    /// order, as the table of the states of a record gives them.
+    fn lens(&self) -> [usize; 4] {
+        [
+            self.path.as_str().len(),
+            self.interface.as_str().len(),
+            self.signature.len(),
+            self.data.len(),
+        ]
+    }
+}
+
+/// Two states are the same where they are of the same interface at the same path, and of the same
+/// signature and bytes.
+impl PartialEq for SavedState {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.interface == other.interface
+            && self.signature == other.signature
+            && self.data.bytes() == other.data.bytes()
+    }
+}
+
+impl Eq for SavedState {}
 
 /// The message that `entry` of the table of a record tells of, which `bytes` start with, with as
 /// many of `fds` as the entry counts, which it takes off them.
@@ -2321,10 +2641,15 @@ const MAGIC: &[u8; 8] = b"zbus-hov";
 const MAJOR: u16 = 1;
 /// The features of the format of the record that this version of zbus knows, as the bits of those
 /// that a record needs.
-const KNOWN_FEATURES: u32 = HAD;
+const KNOWN_FEATURES: u32 = HAD | STATES;
 /// The feature of a record that tells who had each of the messages that it hands over. A record of
-/// messages that nobody had does without it, so that every version of zbus restores it.
+/// messages that nobody had does without it, so that a version of zbus that doesn't know it
+/// restores the record, if it knows the other features that the record needs.
 const HAD: u32 = 1;
+/// The feature of a record that holds the states of interfaces (`#[zbus(save)]`). A record of a
+/// connection whose interfaces have none does without it, so that a version of zbus that doesn't
+/// know it restores the record, if it knows the other features that the record needs.
+const STATES: u32 = 4;
 /// Where the unique name starts in a record, after the fields that every header has.
 const NAME: usize = 104;
 /// The kind of socket of a record of a unix-domain stream.
@@ -2363,6 +2688,8 @@ fn not_connected(reason: &'static str) -> io::Error {
 
 #[cfg(all(test, feature = "p2p"))]
 mod tests {
+    #[cfg(feature = "service")]
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::{
         collections::VecDeque,
         fmt::Debug,
@@ -2388,8 +2715,8 @@ mod tests {
     use zoter::{Restore, Restored, Save, Store, testing::Manager};
 
     use super::{
-        HAD, Had, Handover, HandoverSocket, KNOWN_FEATURES, MAJOR, NAME, ReaderEnd, TCP_STREAM,
-        UNIX_STREAM,
+        HAD, Had, Handover, HandoverSocket, KNOWN_FEATURES, MAJOR, NAME, ReaderEnd, STATES,
+        SavedState, TCP_STREAM, UNIX_STREAM,
     };
     #[cfg(feature = "service")]
     use crate::object_server::{ResponseDispatchNotifier, SignalEmitter};
@@ -2413,6 +2740,10 @@ mod tests {
                 tests::{DropsOne, assert_fds_dropped, stuck, unread_len},
             },
             test_runtime::{AbortingRuntime, GatedRuntime, TestRuntime, under_every_runtime},
+        },
+        wire::{
+            LE,
+            serialized::{Context, Data},
         },
     };
 
@@ -5611,6 +5942,342 @@ mod tests {
         });
     }
 
+    /// The interfaces of a connection that is handed over save their states, and those that the
+    /// connection that takes over serves at the same paths, under the same names, go on from them,
+    /// whether it takes over in the same process (`Builder::handover`) or through the store
+    /// (`Builder::take_over`).
+    #[cfg(feature = "service")]
+    #[test]
+    #[timeout(15000)]
+    fn interfaces_go_on_from_the_states_of_those_handed_over() {
+        under_every_runtime(|runtime| async move {
+            for store in [false, true] {
+                let manager = Manager::new().unwrap();
+                let (ours, _peer) = UnixStream::pair().unwrap();
+                let conn = counting(&runtime, ours, 3).await;
+                let builder = if store {
+                    conn.hand_over(store_of(&manager)).await.unwrap();
+
+                    next_instance(taken_over(&manager))
+                } else {
+                    let handover = conn.take_handover().await.unwrap();
+                    assert_eq!(handover.states.len(), 1);
+
+                    Builder::handover(handover)
+                };
+
+                let conn = on(builder, &runtime)
+                    .serve_at(PATH, Counter::default())
+                    .build()
+                    .await
+                    .unwrap();
+
+                assert_eq!(count_at(&conn, PATH).await, 3, "through the store: {store}");
+            }
+        });
+    }
+
+    /// A state that an interface of the connection that takes over can't read, as one of another
+    /// type than its own, which another version of the program may have saved, fails the build of
+    /// a connection that takes over in the same process, and has one that takes over through the
+    /// store connect afresh, as where nothing was handed over, with no interface going on from a
+    /// state.
+    #[cfg(feature = "service")]
+    #[test]
+    #[timeout(15000)]
+    fn a_state_that_an_interface_cant_read_is_not_gone_on_from() {
+        under_every_runtime(|runtime| async move {
+            let (ours, _peer) = UnixStream::pair().unwrap();
+            let handover = counting(&runtime, ours, 3)
+                .await
+                .take_handover()
+                .await
+                .unwrap();
+
+            let built = on(Builder::handover(handover), &runtime)
+                .serve_at(PATH, Tally::default())
+                .build()
+                .await;
+
+            assert!(
+                matches!(built, Err(Error::SignatureMismatch(..))),
+                "{built:?}"
+            );
+
+            let manager = Manager::new().unwrap();
+            let (ours, _peer) = UnixStream::pair().unwrap();
+            counting(&runtime, ours, 3)
+                .await
+                .hand_over(store_of(&manager))
+                .await
+                .unwrap();
+            let (peer, afresh) = UnixStream::pair().unwrap();
+            let socket = registered(&runtime, afresh, UnixOps).unwrap();
+
+            let conn = on(
+                Builder::authenticated_socket(socket, Guid::generate()),
+                &runtime,
+            )
+            .p2p()
+            .take_over(taken_over(&manager))
+            .serve_at(PATH, Tally(7))
+            .build()
+            .await
+            .unwrap();
+
+            let tally = conn
+                .object_server()
+                .interface::<_, Tally>(PATH)
+                .await
+                .unwrap();
+            assert_eq!(tally.get().await.0, 7);
+            let msg = signal(1);
+            conn.send(&msg).await.unwrap();
+            let mut sent = vec![0; msg.data().len()];
+            (&peer).read_exact(&mut sent).unwrap();
+            assert_eq!(sent, &msg.data()[..]);
+        });
+    }
+
+    /// No interface goes on from its state as a hand-over of a connection to a bus is taken over
+    /// as a peer-to-peer connection, which fails the build with `Error::Unsupported`, whether the
+    /// interface can read the state or not.
+    #[cfg(feature = "service")]
+    #[test]
+    #[timeout(15000)]
+    fn no_interface_goes_on_from_its_state_in_a_connection_of_the_other_kind() {
+        under_every_runtime(|runtime| async move {
+            // A hand-over of a connection to a bus, with a state of the interface at `PATH`, and
+            // the other end of its channel.
+            let of_a_bus = || {
+                let (ours, theirs) = Channel::pair();
+                let mut handover = handover(HandoverSocket::Socket(ours.into()), false);
+                handover.states = states();
+
+                (handover, theirs)
+            };
+            let tracked = Tracked::default();
+            let (bus_handover, _theirs) = of_a_bus();
+            let _conn = on(Builder::handover(bus_handover), &runtime)
+                .serve_at(PATH, tracked.clone())
+                .build()
+                .await
+                .unwrap();
+            assert_eq!(tracked.resumes.load(Ordering::Relaxed), 1);
+
+            let (bus_handover, _theirs) = of_a_bus();
+            let built = on(Builder::handover(bus_handover), &runtime)
+                .p2p()
+                .serve_at(PATH, tracked.clone())
+                .build()
+                .await;
+
+            assert!(matches!(built, Err(Error::Unsupported)), "{built:?}");
+            assert_eq!(tracked.resumes.load(Ordering::Relaxed), 1);
+
+            let (bus_handover, _theirs) = of_a_bus();
+            let built = on(Builder::handover(bus_handover), &runtime)
+                .p2p()
+                .serve_at(PATH, Tally::default())
+                .build()
+                .await;
+
+            assert!(matches!(built, Err(Error::Unsupported)), "{built:?}");
+        });
+    }
+
+    /// A hand-over of a connection that a hand-over through a clone of it handed over already, that
+    /// a clone of it closed, or whose reader failed, fails before any interface saves its state,
+    /// which runs code of the program.
+    #[cfg(feature = "service")]
+    #[test]
+    #[timeout(15000)]
+    fn no_interface_saves_its_state_for_a_connection_that_is_gone() {
+        under_every_runtime(|runtime| async move {
+            let tracked = Tracked::default();
+            let serving = |socket| {
+                on(
+                    Builder::handover(handover(HandoverSocket::UnixStream(socket), true)),
+                    &runtime,
+                )
+                .serve_at(PATH, tracked.clone())
+                .build()
+            };
+            let (ours, _peer) = UnixStream::pair().unwrap();
+            let conn = serving(ours).await.unwrap();
+
+            let _handover = conn.clone().take_handover().await.unwrap();
+            assert_eq!(tracked.saves.load(Ordering::Relaxed), 1);
+            assert_not_connected(conn.take_handover().await);
+            assert_eq!(tracked.saves.load(Ordering::Relaxed), 1);
+
+            let (ours, _peer) = UnixStream::pair().unwrap();
+            let conn = serving(ours).await.unwrap();
+            conn.clone().close().await.unwrap();
+
+            assert_not_connected(conn.take_handover().await);
+            assert_eq!(tracked.saves.load(Ordering::Relaxed), 1);
+
+            let (ours, peer) = UnixStream::pair().unwrap();
+            let conn = serving(ours).await.unwrap();
+            // Bytes that start no message, of no byte order.
+            (&peer).write_all(&[0xff; 16]).unwrap();
+            wait_until(|| !conn.inner.socket_status.stop.reading());
+
+            assert_not_connected(conn.take_handover().await);
+            assert_eq!(tracked.saves.load(Ordering::Relaxed), 1);
+        });
+    }
+
+    /// Of hand-overs of a connection at once, one at a time saves the states of the interfaces and
+    /// takes the connection apart: one that waits for another that hands the connection over saves
+    /// no state, and one that waits for another whose future is dropped goes on.
+    #[cfg(feature = "service")]
+    #[test]
+    #[timeout(15000)]
+    fn hand_overs_at_once_save_the_states_one_at_a_time() {
+        under_every_runtime(|runtime| async move {
+            let tracked = Tracked::default();
+            let serving = |socket| {
+                on(
+                    Builder::handover(handover(HandoverSocket::UnixStream(socket), true)),
+                    &runtime,
+                )
+                .serve_at(PATH, tracked.clone())
+                .build()
+            };
+            let (ours, _peer) = UnixStream::pair().unwrap();
+            let conn = serving(ours).await.unwrap();
+            let interface = conn
+                .object_server()
+                .interface::<_, Tracked>(PATH)
+                .await
+                .unwrap();
+            let mut first = pin!(conn.clone().take_handover());
+            let mut second = pin!(conn.clone().take_handover());
+            {
+                let _held = interface.get_mut().await;
+                until_waiting_to_save(&conn, first.as_mut(), second.as_mut()).await;
+            }
+
+            let _handover = first.await.unwrap();
+            assert_not_connected(second.await);
+            assert_eq!(tracked.saves.load(Ordering::Relaxed), 1);
+
+            let (ours, _peer) = UnixStream::pair().unwrap();
+            let conn = serving(ours).await.unwrap();
+            let interface = conn
+                .object_server()
+                .interface::<_, Tracked>(PATH)
+                .await
+                .unwrap();
+            let mut second = pin!(conn.clone().take_handover());
+            {
+                let _held = interface.get_mut().await;
+                let mut first = pin!(conn.clone().take_handover());
+                until_waiting_to_save(&conn, first.as_mut(), second.as_mut()).await;
+            }
+
+            let _handover = second.await.unwrap();
+            assert_eq!(tracked.saves.load(Ordering::Relaxed), 2);
+        });
+    }
+
+    /// An interface with no state to go on from, as the connection that was handed over served
+    /// none with a state at its path, starts as it was served, and a state that no interface of
+    /// the connection that takes over goes on from is let go of.
+    #[cfg(feature = "service")]
+    #[test]
+    #[timeout(15000)]
+    fn an_interface_with_no_state_to_go_on_from_starts_as_served() {
+        under_every_runtime(|runtime| async move {
+            let (ours, _peer) = UnixStream::pair().unwrap();
+            let conn = on(
+                Builder::handover(handover(HandoverSocket::UnixStream(ours), true)),
+                &runtime,
+            )
+            .serve_at(PATH, Counter(3))
+            .serve_at(OTHER_PATH, Echo)
+            .build()
+            .await
+            .unwrap();
+            let handover = conn.take_handover().await.unwrap();
+
+            let conn = on(Builder::handover(handover), &runtime)
+                .serve_at(OTHER_PATH, Counter(7))
+                .build()
+                .await
+                .unwrap();
+
+            assert_eq!(count_at(&conn, OTHER_PATH).await, 7);
+        });
+    }
+
+    /// A hand-over takes the lock of no interface that has no state, so that a guard of one for
+    /// writing that is held meanwhile, as for a state of the service's own that it hands over
+    /// itself, doesn't hold it up, and it saves the states of the others.
+    #[cfg(feature = "service")]
+    #[test]
+    #[timeout(15000)]
+    fn a_hand_over_takes_no_lock_of_an_interface_without_a_state() {
+        under_every_runtime(|runtime| async move {
+            let (ours, _peer) = UnixStream::pair().unwrap();
+            let conn = on(
+                Builder::handover(handover(HandoverSocket::UnixStream(ours), true)),
+                &runtime,
+            )
+            .serve_at(PATH, Counter(3))
+            .serve_at(OTHER_PATH, Echo)
+            .build()
+            .await
+            .unwrap();
+            let echo = conn
+                .object_server()
+                .interface::<_, Echo>(OTHER_PATH)
+                .await
+                .unwrap();
+            let _held = echo.get_mut().await;
+
+            let handover = conn.take_handover().await.unwrap();
+
+            assert_eq!(handover.states.len(), 1);
+            assert_eq!(handover.states[0].path.as_str(), PATH);
+        });
+    }
+
+    /// A state that can't be saved, as one that carries a file descriptor, fails the hand-over,
+    /// which goes through once the interface is gone.
+    #[cfg(feature = "service")]
+    #[test]
+    #[timeout(15000)]
+    fn a_state_that_cant_be_saved_fails_the_hand_over() {
+        under_every_runtime(|runtime| async move {
+            let (ours, _peer) = UnixStream::pair().unwrap();
+            let conn = on(
+                Builder::handover(handover(HandoverSocket::UnixStream(ours), true)),
+                &runtime,
+            )
+            .serve_at(PATH, Holder(pipe()))
+            .build()
+            .await
+            .unwrap();
+
+            let handed_over = conn.clone().take_handover().await;
+
+            assert!(
+                matches!(
+                    &handed_over,
+                    Err(Error::InputOutput(e)) if e.kind() == ErrorKind::InvalidInput,
+                ),
+                "{handed_over:?}",
+            );
+            let removed = conn.object_server().remove::<Holder, _>(PATH).await;
+            assert!(removed.unwrap());
+            let handover = conn.take_handover().await.unwrap();
+            assert!(handover.states.is_empty());
+        });
+    }
+
     /// A hand-over that goes through its record and its file descriptors has all that it had,
     /// and a connection that takes over from it goes on where the one that was handed over
     /// stopped, with the messages and the descriptors that it left unread.
@@ -5780,6 +6447,68 @@ mod tests {
             record[at] = value;
             assert_invalid_data(Handover::restore(&record, duplicates(&handover)));
         }
+    }
+
+    /// The record of a hand-over holds the states of the interfaces of its connection, after all
+    /// else, and the hand-over that it restores has them as they were saved. The record of a
+    /// connection whose interfaces have none is as it was before states: here, it needs no feature
+    /// of the format, and is as long, so that a version of zbus that knows nothing of states
+    /// restores it. A record whose states are not as `save` copies them is not one.
+    #[test]
+    fn a_record_holds_the_states_of_the_interfaces() {
+        let (mut handover, _peer) = every_part();
+        let (plain, _) = saved(&handover);
+        assert_eq!(plain[12..16], [0; 4], "the record needs a feature");
+        handover.states = states();
+
+        let (record, fds) = saved(&handover);
+
+        assert_eq!(record[12..16], STATES.to_le_bytes());
+        // The count of the two states, the table of their lengths, the 36 and 23 bytes of them,
+        // and zeros up to a multiple of 8.
+        assert_eq!(record.len(), plain.len() + 8 + 2 * 16 + 64);
+        let restored = Handover::restore(&record, fds).unwrap();
+        assert_eq!(restored.states, handover.states);
+        assert_eq!(saved(&restored).0, record);
+
+        let refused = |what: &str, record: &[u8]| {
+            let restored = Handover::restore(record, duplicates(&handover));
+
+            let Err(Error::InputOutput(e)) = &restored else {
+                panic!("a record with a wrong {what} was restored: {restored:?}");
+            };
+            assert_eq!(e.kind(), ErrorKind::InvalidData, "{what}: {e}");
+        };
+        // The states come where the record would end without them, and their strings after their
+        // count and the table of their lengths.
+        let at = plain.len();
+        let strings = at + 8 + 2 * 16;
+        let fields: [(&str, usize, &[u8]); 9] = [
+            ("count, as none", at, &0u32.to_le_bytes()),
+            ("count, as fewer", at, &1u32.to_le_bytes()),
+            ("count, as more", at, &3u32.to_le_bytes()),
+            ("reserved field", at + 4, &1u32.to_le_bytes()),
+            ("length of a state", at + 8 + 12, &u32::MAX.to_le_bytes()),
+            ("path", strings, b"x"),
+            ("path, as UTF-8", strings, &[0xff]),
+            ("interface", strings + 14, b"0"),
+            ("signature", strings + 14 + 13, b"z"),
+        ];
+        for (what, at, value) in fields {
+            let mut record = record.clone();
+            record[at..at + value.len()].copy_from_slice(value);
+            refused(what, &record);
+        }
+        let mut padding = record.clone();
+        *padding.last_mut().unwrap() = 1;
+        refused("padding", &padding);
+        // A record that needs the feature, with no states, and one with states that doesn't.
+        let mut without_states = plain.clone();
+        without_states[12..16].copy_from_slice(&STATES.to_le_bytes());
+        refused("feature, as needed", &without_states);
+        let mut without_feature = record.clone();
+        without_feature[12..16].copy_from_slice(&[0; 4]);
+        refused("feature, as not needed", &without_feature);
     }
 
     /// A record that a later minor version of the format saved, with more fields at the end of its
@@ -6147,6 +6876,7 @@ mod tests {
             tail: vec![],
             tail_fds: vec![],
             unwritten: Unwritten::default(),
+            states: vec![],
         }
     }
 
@@ -6173,6 +6903,27 @@ mod tests {
         };
 
         (handover, theirs)
+    }
+
+    /// The states of two interfaces, as a connection saved them: a count, of an interface at
+    /// `PATH`, and a string, of one at the root.
+    fn states() -> Vec<SavedState> {
+        let data = |bytes| Data::new(bytes, Context::new(LE, 0));
+
+        vec![
+            SavedState {
+                path: PATH.try_into().unwrap(),
+                interface: INTERFACE.try_into().unwrap(),
+                signature: "t".to_string(),
+                data: data(42u64.to_le_bytes().to_vec()),
+            },
+            SavedState {
+                path: "/".try_into().unwrap(),
+                interface: "org.zbus.Other".try_into().unwrap(),
+                signature: "s".to_string(),
+                data: data([&2u32.to_le_bytes()[..], b"hi\0"].concat()),
+            },
+        ]
     }
 
     /// `handover`, passed on through its record, which `save` copies into memory `at` bytes into
@@ -6759,6 +7510,32 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
     }
 
+    /// A peer-to-peer connection over `socket`, on `runtime`, which serves at `PATH` a [`Counter`]
+    /// that counted `count` calls.
+    #[cfg(feature = "service")]
+    async fn counting(runtime: &Runtime, socket: UnixStream, count: u64) -> Connection {
+        on(
+            Builder::handover(handover(HandoverSocket::UnixStream(socket), true)),
+            runtime,
+        )
+        .serve_at(PATH, Counter(count))
+        .build()
+        .await
+        .unwrap()
+    }
+
+    /// The count of the [`Counter`] that `conn` serves at `path`.
+    #[cfg(feature = "service")]
+    async fn count_at(conn: &Connection, path: &str) -> u64 {
+        let counter = conn
+            .object_server()
+            .interface::<_, Counter>(path)
+            .await
+            .unwrap();
+
+        counter.get().await.0
+    }
+
     /// The stream of a connection over a channel, which serves `iface` at `PATH`, and its peer,
     /// both on `runtime`.
     #[cfg(feature = "service")]
@@ -6873,6 +7650,30 @@ mod tests {
         }
     }
 
+    /// Poll `first`, a hand-over of `conn`, until the connection stopped reading and the task of
+    /// its object server ended, then once more, which takes it as far as it goes without waiting
+    /// for the peer: to the states of the interfaces. Only then poll `second`, another hand-over
+    /// of `conn`, for the first time, which takes it as far, so that `first` saves the states
+    /// first.
+    #[cfg(feature = "service")]
+    async fn until_waiting_to_save<F>(
+        conn: &Connection,
+        mut first: Pin<&mut F>,
+        second: Pin<&mut F>,
+    ) where
+        F: Future<Output = Result<Handover>>,
+    {
+        let handed_over = futures_lite::future::poll_once(first.as_mut()).await;
+        assert!(handed_over.is_none(), "{handed_over:?}");
+        wait_until(|| !conn.inner.socket_status.stop.reading());
+        conn.inner.calls.existing().unwrap().ended().await;
+
+        for handing_over in [first, second] {
+            let handed_over = futures_lite::future::poll_once(handing_over).await;
+            assert!(handed_over.is_none(), "{handed_over:?}");
+        }
+    }
+
     /// Takes the next message that the bus that `bus` plays gets, a call to its method `member`,
     /// and answers it. Gives the call.
     async fn answer(bus: &mut MessageStream, member: &str) -> Message {
@@ -6903,6 +7704,94 @@ mod tests {
         fn echo(&self, text: String) -> String {
             text
         }
+    }
+
+    /// An interface that counts the calls to it, and goes on from the count of the one that was
+    /// handed over.
+    #[cfg(all(unix, feature = "service"))]
+    #[derive(Default)]
+    struct Counter(u64);
+
+    #[cfg(all(unix, feature = "service"))]
+    #[crate::interface(name = "org.zbus.Test")]
+    impl Counter {
+        fn count(&mut self) -> u64 {
+            self.0 += 1;
+
+            self.0
+        }
+
+        #[zbus(save)]
+        fn save(&self) -> u64 {
+            self.0
+        }
+
+        #[zbus(resume)]
+        fn resume(&mut self, count: u64) {
+            self.0 = count;
+        }
+    }
+
+    /// An interface of the name of a [`Counter`], whose state is of another type, as that of
+    /// another version of a program may be.
+    #[cfg(all(unix, feature = "service"))]
+    #[derive(Default)]
+    struct Tally(u32);
+
+    #[cfg(all(unix, feature = "service"))]
+    #[crate::interface(name = "org.zbus.Test")]
+    impl Tally {
+        #[zbus(save)]
+        async fn save(&self) -> u32 {
+            self.0
+        }
+
+        #[zbus(resume)]
+        async fn resume(&mut self, tally: u32) {
+            self.0 = tally;
+        }
+    }
+
+    /// An interface of the name of a [`Counter`], and of the type of its state, which counts the
+    /// times that it saves its state and that it goes on from one, in counts that its clones
+    /// share, and that outlive it.
+    #[cfg(all(unix, feature = "service"))]
+    #[derive(Clone, Default)]
+    struct Tracked {
+        saves: Arc<AtomicUsize>,
+        resumes: Arc<AtomicUsize>,
+    }
+
+    #[cfg(all(unix, feature = "service"))]
+    #[crate::interface(name = "org.zbus.Test")]
+    impl Tracked {
+        #[zbus(save)]
+        fn save(&self) -> u64 {
+            self.saves.fetch_add(1, Ordering::Relaxed);
+
+            0
+        }
+
+        #[zbus(resume)]
+        fn resume(&mut self, _count: u64) {
+            self.resumes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// An interface whose state is a file descriptor, which a hand-over doesn't save.
+    #[cfg(all(unix, feature = "service"))]
+    struct Holder(OwnedFd);
+
+    #[cfg(all(unix, feature = "service"))]
+    #[crate::interface(name = "org.zbus.Test")]
+    impl Holder {
+        #[zbus(save)]
+        fn save(&self) -> crate::wire::OwnedFd {
+            self.0.try_clone().unwrap().into()
+        }
+
+        #[zbus(resume)]
+        fn resume(&self, _fd: crate::wire::OwnedFd) {}
     }
 
     /// An interface that answers a call with what it was given, or once it was released, in the
@@ -7053,6 +7942,9 @@ mod tests {
     /// The path of an `ObjectManager` whose objects include that at `PATH`.
     #[cfg(feature = "object-manager")]
     const MANAGER_PATH: &str = "/org/zbus";
+    /// The path of an object other than that at `PATH`.
+    #[cfg(feature = "service")]
+    const OTHER_PATH: &str = "/org/zbus/Test/Other";
     const INTERFACE: &str = "org.zbus.Test";
     /// The unique name that a bus gave a connection that it handed over.
     const UNIQUE_NAME: &str = ":1.42";
@@ -7122,6 +8014,7 @@ mod tests_without_p2p {
             tail: vec![1, 2, 3],
             tail_fds: vec![],
             unwritten: Unwritten::default(),
+            states: vec![],
         }
     }
 

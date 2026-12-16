@@ -43,6 +43,8 @@ def_attrs! {
     pub MethodAttributes("method") {
         name str,
         signal none,
+        save none,
+        resume none,
         property {
             pub PropertyAttributes("property") {
                 emits_changed_signal str
@@ -345,6 +347,8 @@ pub fn expand(args: Punctuated<Meta, Token![,]>, mut input: ItemImpl) -> syn::Re
 
     // Store parsed information about each method
     let mut methods = vec![];
+    // The methods that `#[zbus(save)]` and `#[zbus(resume)]` mark, if any.
+    let mut state_methods = StateMethods::default();
     for item in &mut input.items {
         let (method, is_signal) = match item {
             ImplItem::Fn(m) => (m, false),
@@ -390,6 +394,14 @@ pub fn expand(args: Punctuated<Meta, Token![,]>, mut input: ItemImpl) -> syn::Re
             .iter()
             .filter(|a| a.path().is_ident("doc"))
             .collect();
+
+        // Neither is a D-Bus method, so it is left as it is, with no dispatch, no introspection and
+        // no proxy method.
+        if method_attrs.save || method_attrs.resume {
+            state_methods.add(method, &method_attrs, &cfg_attrs)?;
+
+            continue;
+        }
 
         let method_info = MethodInfo::new(
             &zbus,
@@ -843,6 +855,7 @@ pub fn expand(args: Punctuated<Meta, Token![,]>, mut input: ItemImpl) -> syn::Re
     }
 
     introspect_properties(&mut introspect, properties)?;
+    let state_methods = state_methods.expand(&zbus)?;
 
     let generics = &input.generics;
     let where_clause = &generics.where_clause;
@@ -1022,10 +1035,227 @@ pub fn expand(args: Punctuated<Meta, Token![,]>, mut input: ItemImpl) -> syn::Re
                 }
                 ::std::writeln!(writer, r#"{:indent$}</interface>"#, "", indent = level).unwrap();
             }
+
+            #state_methods
         }
 
         #proxy
     })
+}
+
+/// The methods of an interface that `#[zbus(save)]` and `#[zbus(resume)]` mark, which save the
+/// state of the interface for a hand-over of its connection, and go on from it in the connection
+/// that takes over. Neither is a D-Bus method, and each goes with the other.
+#[derive(Default)]
+struct StateMethods {
+    save: Option<StateMethod>,
+    resume: Option<StateMethod>,
+}
+
+/// A method that `#[zbus(save)]` or `#[zbus(resume)]` marks.
+struct StateMethod {
+    ident: Ident,
+    /// What is appended to a call of the method: `.await` for an `async` one.
+    method_await: TokenStream,
+    /// The type of the state: what the method returns, or takes.
+    ty: Type,
+    /// The `cfg` attributes of the method, which the methods of `Interface` that call it take on.
+    cfg_attrs: Vec<Attribute>,
+}
+
+impl StateMethods {
+    /// Add `method`, which `attrs` mark `#[zbus(save)]` or `#[zbus(resume)]`, and whose `cfg`
+    /// attributes are `cfg_attrs`, unless it is not of the shape that its attribute asks for.
+    fn add(
+        &mut self,
+        method: &ImplItemFn,
+        attrs: &MethodAttributes,
+        cfg_attrs: &[&Attribute],
+    ) -> syn::Result<()> {
+        let marked = if attrs.save { "save" } else { "resume" };
+        let sig = &method.sig;
+        if (attrs.save && attrs.resume)
+            || attrs.signal
+            || attrs.property.is_some()
+            || attrs.name.is_some()
+            || attrs.out_args.is_some()
+            || attrs.proxy.is_some()
+        {
+            return Err(Error::new_spanned(
+                sig,
+                format!("`#[zbus({marked})]` goes with no other attribute of `zbus`"),
+            ));
+        }
+        if !sig.generics.params.is_empty() || sig.generics.where_clause.is_some() {
+            return Err(Error::new_spanned(
+                &sig.generics,
+                format!("the method that `#[zbus({marked})]` marks can't be generic"),
+            ));
+        }
+        let mut inputs = sig.inputs.iter();
+        // Whether the method takes `&mut self`, if it takes `self` by reference.
+        let takes_mut = match inputs.next() {
+            Some(FnArg::Receiver(receiver)) => match &receiver.kind {
+                syn::ReceiverKind::Reference(_, _, mutability) => Some(mutability.is_some()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let (ty, slot) = if attrs.save {
+            let ty = match &sig.output {
+                ReturnType::Type(_, ty) if !is_unit(ty) => Some(ty),
+                _ => None,
+            };
+            let ty = match (takes_mut, inputs.next(), ty) {
+                (Some(false), None, Some(ty)) => ty,
+                _ => {
+                    return Err(Error::new_spanned(
+                        sig,
+                        "`#[zbus(save)]` marks a method that takes `&self` alone, and returns \
+                         the state of the interface",
+                    ));
+                }
+            };
+
+            (ty, &mut self.save)
+        } else {
+            let returns_nothing = match &sig.output {
+                ReturnType::Default => true,
+                ReturnType::Type(_, ty) => is_unit(ty),
+            };
+            let state = match (takes_mut, inputs.next(), inputs.next(), returns_nothing) {
+                (Some(_), Some(FnArg::Typed(state)), None, true) => state,
+                _ => {
+                    return Err(Error::new_spanned(
+                        sig,
+                        "`#[zbus(resume)]` marks a method that takes `&mut self`, or `&self`, and \
+                         the state of the interface, and returns nothing",
+                    ));
+                }
+            };
+            // Nothing else strips them from the method, which is emitted as it is.
+            if let Some(attr) = state.attrs.iter().find(|attr| attr.path().is_ident("zbus")) {
+                return Err(Error::new_spanned(
+                    attr,
+                    "the state that `#[zbus(resume)]` takes is an argument with no attribute of \
+                     `zbus`",
+                ));
+            }
+            let ty = &state.ty;
+
+            (ty, &mut self.resume)
+        };
+        if matches!(**ty, Type::Reference(_)) {
+            return Err(Error::new_spanned(
+                ty,
+                "the state of an interface is a type of its own, not a reference: it goes over to \
+                 another process",
+            ));
+        }
+        if slot.is_some() {
+            return Err(Error::new_spanned(
+                sig,
+                format!("only one method of an interface can be marked `#[zbus({marked})]`"),
+            ));
+        }
+        *slot = Some(StateMethod {
+            ident: sig.ident.clone(),
+            method_await: if sig.asyncness.is_some() {
+                quote!(.await)
+            } else {
+                quote!()
+            },
+            ty: (**ty).clone(),
+            cfg_attrs: cfg_attrs.iter().map(|attr| (*attr).clone()).collect(),
+        });
+
+        Ok(())
+    }
+
+    /// The methods of `Interface` that tell that the interface has a state and call the two
+    /// methods, if there are any, which can't go one without the other.
+    ///
+    /// Only an interface that marks them has them, so that the code generated for any other
+    /// works with the earlier `zbus` 6 releases as well, whose `Interface` has no such methods.
+    fn expand(self, zbus: &TokenStream) -> syn::Result<TokenStream> {
+        let (save, resume) = match (self.save, self.resume) {
+            (Some(save), Some(resume)) => (save, resume),
+            (None, None) => return Ok(quote!()),
+            (Some(save), None) => {
+                return Err(Error::new(
+                    save.ident.span(),
+                    "`#[zbus(save)]` goes with a method marked `#[zbus(resume)]`, which takes \
+                     the state that it returns",
+                ));
+            }
+            (None, Some(resume)) => {
+                return Err(Error::new(
+                    resume.ident.span(),
+                    "`#[zbus(resume)]` goes with a method marked `#[zbus(save)]`, which returns \
+                     the state that it takes",
+                ));
+            }
+        };
+        // Each of the methods of `Interface` is there only where both methods are.
+        let cfg_attrs: Vec<_> = save.cfg_attrs.iter().chain(&resume.cfg_attrs).collect();
+        let (save_ident, save_await) = (&save.ident, &save.method_await);
+        let (resume_ident, resume_await) = (&resume.ident, &resume.method_await);
+        let ty = &resume.ty;
+        let any = quote! { dyn ::std::any::Any + ::std::marker::Send };
+        // The methods are called by their paths, which find those of the interface before any of
+        // `Interface` of the same names: a method call on the `&mut self` of `resume_state` would
+        // find `Interface::resume_state`, where the trait is in scope, before a method of the
+        // interface of that name that takes `&self`.
+        //
+        // The state that `save` returns is the one that `resume` takes, which the compiler
+        // checks here, and points at what `save` returns where they differ.
+        let saved = quote_spanned! {save.ty.span()=>
+            let state: #ty = Self::#save_ident(self)#save_await;
+        };
+
+        Ok(quote! {
+            #(#cfg_attrs)*
+            #[doc(hidden)]
+            fn has_state(&self) -> bool {
+                true
+            }
+
+            #(#cfg_attrs)*
+            #[doc(hidden)]
+            async fn save_state(
+                &self,
+            ) -> ::std::option::Option<#zbus::Result<#zbus::object_server::InterfaceState>> {
+                #saved
+                ::std::option::Option::Some(#zbus::object_server::InterfaceState::save(&state))
+            }
+
+            #(#cfg_attrs)*
+            #[doc(hidden)]
+            fn read_state(
+                &self,
+                state: &#zbus::object_server::InterfaceState,
+            ) -> ::std::option::Option<#zbus::Result<::std::boxed::Box<#any>>> {
+                ::std::option::Option::Some(
+                    state
+                        .read::<#ty>()
+                        .map(|state| ::std::boxed::Box::new(state) as ::std::boxed::Box<#any>),
+                )
+            }
+
+            #(#cfg_attrs)*
+            #[doc(hidden)]
+            async fn resume_state(&mut self, state: ::std::boxed::Box<#any>) {
+                if let ::std::result::Result::Ok(state) = state.downcast::<#ty>() {
+                    Self::#resume_ident(self, *state)#resume_await;
+                }
+            }
+        })
+    }
+}
+
+/// Whether `ty` is the unit type, `()`.
+fn is_unit(ty: &Type) -> bool {
+    matches!(ty, Type::Tuple(tuple) if tuple.elems.is_empty())
 }
 
 /// The arguments, of a method or of a property setter, that `ref_arg_items` are for.
@@ -1929,5 +2159,242 @@ mod tests {
             expanded.contains(":: mybus :: as_variant :: deserialize_for_property"),
             "generated code lost the value deserialization: {expanded}"
         );
+    }
+
+    /// The methods that `#[zbus(save)]` and `#[zbus(resume)]` mark are no D-Bus methods: the
+    /// generated code calls them from the methods of `Interface` that save and resume the state of
+    /// the interface, and nothing else.
+    #[test]
+    fn state_methods_are_no_dbus_methods() {
+        let expanded = expand(
+            args(),
+            parse_quote! {
+                impl StateTest {
+                    fn greet(&self) {}
+
+                    #[zbus(save)]
+                    async fn save(&self) -> u64 {
+                        0
+                    }
+
+                    #[zbus(resume)]
+                    fn resume(&mut self, greetings: u64) {}
+                }
+            },
+        )
+        .unwrap()
+        .to_string();
+
+        for generated in [
+            "fn has_state",
+            "fn save_state",
+            "fn read_state",
+            "fn resume_state",
+        ] {
+            assert!(expanded.contains(generated), "no `{generated}`: {expanded}");
+        }
+        assert!(expanded.contains("\"Greet\""), "{expanded}");
+        for member in ["\"Save\"", "\"Resume\""] {
+            assert!(
+                !expanded.contains(member),
+                "{member} is dispatched: {expanded}"
+            );
+        }
+    }
+
+    /// An interface that marks no state gets none of the methods of `Interface` for a state, so
+    /// that its code works with the earlier `zbus` 6 releases as well.
+    #[test]
+    fn an_interface_without_state_methods_saves_nothing() {
+        let expanded = expand(
+            args(),
+            parse_quote! {
+                impl StateTest {
+                    fn greet(&self) {}
+                }
+            },
+        )
+        .unwrap()
+        .to_string();
+
+        assert!(!expanded.contains("has_state"), "{expanded}");
+        assert!(!expanded.contains("save_state"), "{expanded}");
+        assert!(!expanded.contains("InterfaceState"), "{expanded}");
+    }
+
+    #[test]
+    fn save_and_resume_go_together() {
+        let cases: [(ItemImpl, &str); 2] = [
+            (
+                parse_quote! {
+                    impl StateTest {
+                        #[zbus(save)]
+                        fn save(&self) -> u64 {
+                            0
+                        }
+                    }
+                },
+                "`#[zbus(save)]` goes with a method marked `#[zbus(resume)]`",
+            ),
+            (
+                parse_quote! {
+                    impl StateTest {
+                        #[zbus(resume)]
+                        fn resume(&mut self, greetings: u64) {}
+                    }
+                },
+                "`#[zbus(resume)]` goes with a method marked `#[zbus(save)]`",
+            ),
+        ];
+
+        for (input, expected) in cases {
+            let error = expand(args(), input).unwrap_err().to_string();
+
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn state_methods_of_another_shape_are_refused() {
+        let save_shape = "`#[zbus(save)]` marks a method that takes `&self` alone";
+        let resume_shape = "`#[zbus(resume)]` marks a method that takes `&mut self`, or `&self`";
+        let cases: [(ItemImpl, &str); 11] = [
+            (
+                parse_quote! {
+                    impl StateTest {
+                        #[zbus(save)]
+                        fn save(&mut self) -> u64 { 0 }
+                        #[zbus(resume)]
+                        fn resume(&mut self, greetings: u64) {}
+                    }
+                },
+                save_shape,
+            ),
+            (
+                parse_quote! {
+                    impl StateTest {
+                        #[zbus(save)]
+                        fn save(&self, extra: u32) -> u64 { 0 }
+                        #[zbus(resume)]
+                        fn resume(&mut self, greetings: u64) {}
+                    }
+                },
+                save_shape,
+            ),
+            (
+                parse_quote! {
+                    impl StateTest {
+                        #[zbus(save)]
+                        fn save(&self) {}
+                        #[zbus(resume)]
+                        fn resume(&mut self, greetings: u64) {}
+                    }
+                },
+                save_shape,
+            ),
+            (
+                parse_quote! {
+                    impl StateTest {
+                        #[zbus(save)]
+                        fn save(&self) -> u64 { 0 }
+                        #[zbus(resume)]
+                        fn resume(&mut self, greetings: u64) -> bool { true }
+                    }
+                },
+                resume_shape,
+            ),
+            (
+                parse_quote! {
+                    impl StateTest {
+                        #[zbus(save)]
+                        fn save(&self) -> u64 { 0 }
+                        #[zbus(resume)]
+                        fn resume(&mut self, greetings: u64, extra: u32) {}
+                    }
+                },
+                resume_shape,
+            ),
+            (
+                parse_quote! {
+                    impl StateTest {
+                        #[zbus(save)]
+                        fn save(&self) -> u64 { 0 }
+                        #[zbus(resume)]
+                        fn resume(self, greetings: u64) {}
+                    }
+                },
+                resume_shape,
+            ),
+            (
+                parse_quote! {
+                    impl StateTest {
+                        #[zbus(save)]
+                        fn save(&self) -> u64 { 0 }
+                        #[zbus(resume)]
+                        fn resume(&mut self, #[zbus(header)] greetings: u64) {}
+                    }
+                },
+                "the state that `#[zbus(resume)]` takes is an argument with no attribute of `zbus`",
+            ),
+            (
+                parse_quote! {
+                    impl StateTest {
+                        #[zbus(save)]
+                        fn save(&self) -> &str { "" }
+                        #[zbus(resume)]
+                        fn resume(&mut self, name: &str) {}
+                    }
+                },
+                "the state of an interface is a type of its own, not a reference",
+            ),
+            (
+                parse_quote! {
+                    impl StateTest {
+                        #[zbus(save)]
+                        fn save<T>(&self) -> u64 { 0 }
+                        #[zbus(resume)]
+                        fn resume(&mut self, greetings: u64) {}
+                    }
+                },
+                "the method that `#[zbus(save)]` marks can't be generic",
+            ),
+            (
+                parse_quote! {
+                    impl StateTest {
+                        #[zbus(save, property)]
+                        fn save(&self) -> u64 { 0 }
+                        #[zbus(resume)]
+                        fn resume(&mut self, greetings: u64) {}
+                    }
+                },
+                "`#[zbus(save)]` goes with no other attribute of `zbus`",
+            ),
+            (
+                parse_quote! {
+                    impl StateTest {
+                        #[zbus(save)]
+                        fn save(&self) -> u64 { 0 }
+                        #[zbus(save)]
+                        fn save_again(&self) -> u64 { 0 }
+                        #[zbus(resume)]
+                        fn resume(&mut self, greetings: u64) {}
+                    }
+                },
+                "only one method of an interface can be marked `#[zbus(save)]`",
+            ),
+        ];
+
+        for (input, expected) in cases {
+            let error = expand(args(), input).unwrap_err().to_string();
+
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    /// The arguments of the `#[interface]` attribute of the interfaces of the tests above.
+    fn args() -> Punctuated<Meta, Token![,]> {
+        Punctuated::<Meta, Token![,]>::parse_terminated
+            .parse2(quote! { name = "org.zbus.StateTest" })
+            .unwrap()
     }
 }

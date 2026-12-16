@@ -56,6 +56,10 @@ use super::{
     handover::{Had, HandoverSocket},
     socket_write::Unwritten,
 };
+#[cfg(all(target_os = "linux", feature = "handover", feature = "service"))]
+use crate::{connection::handover::SavedState, log::debug, object_server::InterfaceState};
+#[cfg(all(target_os = "linux", feature = "handover", feature = "service"))]
+use std::any::Any;
 
 #[derive(Debug)]
 enum Target {
@@ -294,9 +298,11 @@ impl<'a> Builder<'a> {
 
     /// A builder for the connection that goes on from `handover`, which a hand-over of a
     /// connection in this process gave, as [`Builder::take_over`] goes on from one that the store
-    /// kept. Unlike that, it fails the build where the hand-over is of a connection to a bus and
-    /// `Builder::p2p` was called, with [`Error::Unsupported`], and the connection that goes on
-    /// leaves what the other one left to write for its first send or [`Connection::flush`].
+    /// kept. Unlike that, it fails the build where an interface of the builder can't read the
+    /// state that the one at its path, and of its name, saved, and, with the `p2p` feature, where
+    /// the hand-over is of a connection to a bus and `Builder::p2p` was called, with
+    /// [`Error::Unsupported`], and the connection that goes on leaves what the other one left to
+    /// write for its first send or [`Connection::flush`].
     ///
     /// [`Connection::flush`]: crate::Connection::flush
     #[cfg(all(test, target_os = "linux", feature = "handover", feature = "p2p"))]
@@ -349,6 +355,13 @@ impl<'a> Builder<'a> {
     /// add its interfaces with `Builder::serve_at` (which requires the `service` feature). An
     /// object server that starts once the connection is built gets none of them.
     ///
+    /// Each of those interfaces goes on from the state that the interface at its path, and of its
+    /// name, of the connection that was handed over saved, if it saved one: the method of the
+    /// interface that `#[zbus(resume)]` marks (see `#[interface]`) gets the state before the object
+    /// server serves the interface. The states that no interface goes on from are let go of. [The
+    /// module of the hand-over](crate::connection::handover#the-state-of-the-interfaces) tells
+    /// more.
+    ///
     /// A bus has the connection as the one that was handed over, with its well-known names, which
     /// the connection knows nothing of until it is given them again (`Builder::name`). The calls
     /// that the connection writes first remove the match rules that the one that was handed over
@@ -387,13 +400,17 @@ impl<'a> Builder<'a> {
     /// - the record of the item can't be read, as one that a later version of zbus saved may not
     ///   be;
     /// - the item is the hand-over of the other kind of connection than the builder's, peer-to-peer
-    ///   or to a bus (`Builder::p2p`).
+    ///   or to a bus (`Builder::p2p`);
+    /// - an interface of the builder can't read the state that the one at its path, and of its
+    ///   name, saved, as one of another type than it takes, which another version of the program
+    ///   may have saved.
     ///
     /// The program then starts all the same, under a new unique name, as it would without a
-    /// hand-over. A bus may still have the connection that was handed over as the owner of the
-    /// names of the builder (`Builder::name`), until it finds the socket of that connection closed.
-    /// So where a name has another owner, the build asks for it again each time that its owner
-    /// changes, for up to 5 s in all, before it fails with [`Error::NameTaken`].
+    /// hand-over, and every interface starts afresh. A bus may still have the connection that was
+    /// handed over as the owner of the names of the builder (`Builder::name`), until it finds the
+    /// socket of that connection closed. So where a name has another owner, the build asks for it
+    /// again each time that its owner changes, for up to 5 s in all, before it fails with
+    /// [`Error::NameTaken`].
     ///
     /// [`Connection::close`]: crate::Connection::close
     /// [`Connection::hand_over`]: crate::Connection::hand_over
@@ -805,13 +822,35 @@ impl<'a> Builder<'a> {
     ) -> Result<(Connection, Option<ActiveReceiver<Result<Message>>>)> {
         // Before anything of the builder is taken, as the hand-over takes the place of its target.
         #[cfg(all(target_os = "linux", feature = "handover"))]
-        let settled = self.settle_from_store();
+        let settled = self.settle_from_store().await;
         #[cfg(feature = "p2p")]
         let is_bus_conn = !self.p2p;
         #[cfg(not(feature = "p2p"))]
         let is_bus_conn = true;
 
         let mut auth = self.connect(is_bus_conn, &runtime).await?;
+        // The interfaces of a build of the test-only `Builder::handover` go on from their states
+        // here: once `connect` found the hand-over to be of the kind of connection of the builder
+        // (`TakenOver::authenticated`), and before anything is sent or served, so that a state
+        // that can't be read fails the build before then. Those of a build of
+        // `Builder::take_over` went on from theirs as it settled on taking the hand-over over
+        // (`settle_from_store`), so that it could connect afresh where one couldn't read its
+        // state.
+        #[cfg(all(
+            test,
+            target_os = "linux",
+            feature = "handover",
+            feature = "service",
+            feature = "p2p"
+        ))]
+        {
+            let states = self
+                .taken_over
+                .as_mut()
+                .map(|taken_over| mem::take(&mut taken_over.states))
+                .unwrap_or_default();
+            self.resume(states).await?;
+        }
         // What is left of a hand-over that the connection takes over, if any: the messages that it
         // yields first, and what it writes first.
         #[cfg(all(target_os = "linux", feature = "handover"))]
@@ -972,9 +1011,10 @@ impl<'a> Builder<'a> {
 
     /// Settle how the connection of a builder of [`Builder::take_over`] goes on, if this is
     /// one: from the hand-over, unless it is of the other kind of connection than the builder's,
-    /// and afresh otherwise, in place of the connection that was handed over.
+    /// or holds a state that an interface of the builder can't read, and afresh otherwise, in
+    /// place of the connection that was handed over.
     #[cfg(all(target_os = "linux", feature = "handover"))]
-    fn settle_from_store(&mut self) -> Option<Settled> {
+    async fn settle_from_store(&mut self) -> Option<Settled> {
         let handover = match self.from_store.take()? {
             FromStore::Handover(handover) => handover,
             FromStore::Lost => return Some(Settled::Afresh),
@@ -991,6 +1031,21 @@ impl<'a> Builder<'a> {
 
             return Some(Settled::Afresh);
         }
+        // Before anything is taken over, so that the build can still connect afresh.
+        #[cfg(feature = "service")]
+        let handover = {
+            let mut handover = handover;
+            if let Err(e) = self.resume(mem::take(&mut handover.states)).await {
+                warn!(
+                    "Connecting afresh, as an interface can't read the state that the one before \
+                     it saved: {e}"
+                );
+
+                return Some(Settled::Afresh);
+            }
+
+            handover
+        };
         self.go_on_from(*handover);
 
         Some(Settled::TakesOver)
@@ -1012,7 +1067,13 @@ impl<'a> Builder<'a> {
             tail,
             tail_fds,
             unwritten,
+            states,
         } = handover;
+        // Only a build of the test-only `Builder::handover` reads them from here on: one of
+        // `Builder::take_over` took them out of the hand-over before (`settle_from_store`), and
+        // without an object server, there is no interface to go on from them.
+        #[cfg(not(all(test, feature = "service", feature = "p2p")))]
+        let _ = states;
         // The handshake is behind the socket, so it is taken as authenticated.
         self.target = Some(match socket {
             HandoverSocket::UnixStream(stream) => Target::UnixStream(stream),
@@ -1030,7 +1091,69 @@ impl<'a> Builder<'a> {
             tail,
             tail_fds,
             unwritten,
+            #[cfg(all(test, feature = "service", feature = "p2p"))]
+            states,
         });
+    }
+
+    /// Have the interfaces of the builder go on from their states of `states` (`#[zbus(resume)]`),
+    /// once each read its own: those saved at the path of an interface of the builder and under
+    /// its name. The others are let go of.
+    ///
+    /// It fails as an interface fails to read its state, as one of another type than the one that
+    /// it takes, before any interface goes on from its state.
+    #[cfg(all(target_os = "linux", feature = "handover", feature = "service"))]
+    async fn resume(&self, states: Vec<SavedState>) -> Result<()> {
+        // A local, not a field of the builder, which it would make `!Sync`.
+        let resumes = self.read_states(states).await?;
+        for Resume { iface, state } in resumes {
+            iface.instance.write().await.resume_state(state).await;
+        }
+
+        Ok(())
+    }
+
+    /// Read those of the saved `states` that the interfaces of the builder go on from
+    /// (`#[zbus(resume)]`), each saved at the path of one of them and under its name, and give
+    /// each with its interface. The others are let go of.
+    ///
+    /// It fails as an interface fails to read its state, as one of another type than the one that
+    /// it takes, so that [`Builder::resume`] has no interface go on from its state unless all of
+    /// them can.
+    #[cfg(all(target_os = "linux", feature = "handover", feature = "service"))]
+    async fn read_states(&self, states: Vec<SavedState>) -> Result<Vec<Resume>> {
+        let mut resumes = Vec::new();
+        for SavedState {
+            path,
+            interface,
+            signature,
+            data,
+        } in states
+        {
+            let Some(iface) = self
+                .interfaces
+                .get(&*path)
+                .and_then(|interfaces| interfaces.get(&*interface))
+            else {
+                debug!("Letting go of the state of `{interface}` at `{path}`, served no more");
+
+                continue;
+            };
+            let state = InterfaceState { signature, data };
+            let read = iface.instance.read().await.read_state(&state);
+            match read {
+                Some(state) => resumes.push(Resume {
+                    iface: iface.clone(),
+                    state: state?,
+                }),
+                None => debug!(
+                    "Letting go of the state of `{interface}` at `{path}`, which it doesn't go on \
+                     from"
+                ),
+            }
+        }
+
+        Ok(resumes)
     }
 
     async fn connect(&mut self, is_bus_conn: bool, runtime: &Runtime) -> Result<Authenticated> {
@@ -1198,6 +1321,10 @@ struct TakenOver {
     tail: Vec<u8>,
     tail_fds: Vec<OwnedFd>,
     unwritten: Unwritten,
+    /// The states of the interfaces of a build of the test-only `Builder::handover`, until the
+    /// build reads them.
+    #[cfg(all(test, feature = "service", feature = "p2p"))]
+    states: Vec<SavedState>,
 }
 
 #[cfg(all(target_os = "linux", feature = "handover"))]
@@ -1260,6 +1387,14 @@ enum Settled {
     Afresh,
 }
 
+/// An interface of a builder, and the state, as it read it, that it goes on from.
+#[cfg(all(target_os = "linux", feature = "handover", feature = "service"))]
+#[derive(Debug)]
+struct Resume {
+    iface: ArcInterface,
+    state: Box<dyn Any + Send>,
+}
+
 /// Shows how many messages, bytes and file descriptors were left unread and unwritten rather than
 /// which, as a `Handover` does.
 #[cfg(all(target_os = "linux", feature = "handover"))]
@@ -1294,6 +1429,27 @@ mod tests {
 
     // Syntactically valid, so that the builder records no error for the target itself.
     const ADDRESS: &str = "unix:path=/tmp/zbus-connection-builder-tests";
+
+    /// A builder can go to another thread, and be shared between threads, and the futures of its
+    /// builds can go to another thread, whatever the features, so whatever a build takes over.
+    #[test]
+    fn a_builder_and_its_builds_go_to_other_threads() {
+        fn shareable<T>(_: &T)
+        where
+            T: Send + Sync,
+        {
+        }
+        fn sendable<T>(_: &T)
+        where
+            T: Send,
+        {
+        }
+
+        let builder = Builder::address(ADDRESS);
+        shareable(&builder);
+        sendable(&builder.build());
+        sendable(&Builder::address(ADDRESS).build_message_stream());
+    }
 
     #[test]
     fn strings() {

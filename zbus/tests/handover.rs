@@ -10,14 +10,20 @@
     any(feature = "default-rt", feature = "tokio")
 ))]
 
-use std::{collections::HashMap, os::fd::OwnedFd, thread, time::Duration};
+use std::{
+    collections::HashMap,
+    os::fd::OwnedFd,
+    sync::atomic::{AtomicU64, Ordering},
+    thread,
+    time::Duration,
+};
 
 use futures_util::StreamExt;
 use ntest::timeout;
 use test_log::test;
 use zbus::{
     Connection, Error, MatchRule, MessageStream, block_on, connection::Builder, interface,
-    message::Type, names::OwnedUniqueName,
+    message::Type, names::OwnedUniqueName, object_server::Interface,
 };
 use zoter::{
     Restored, Store,
@@ -30,7 +36,8 @@ use zoter::{
 /// that was handed over, which the bus has as the owner of the name of the service still. A call
 /// that a client made before the hand-over was answered once, one that it makes while no
 /// connection reads is answered by the connection that takes over, and so are those that it makes
-/// after that. The bus has the same match rules for the connection as before, where it tells them.
+/// after that. The interface goes on counting them from the count of the one that was handed over,
+/// and the bus has the same match rules for the connection as before, where it tells them.
 #[test]
 #[timeout(15000)]
 fn a_service_restarts_through_the_store() {
@@ -58,6 +65,7 @@ fn a_service_restarts_through_the_store() {
         assert_eq!(owner(&client, STORE_NAME).await, unique_name);
         assert_eq!(rules_of(&client, &unique_name).await, rules);
         assert_eq!(greeting(&client, STORE_NAME, "after").await, "Hello after!");
+        assert_eq!(greeted(&client, STORE_NAME).await, 3);
     });
 }
 
@@ -65,7 +73,7 @@ fn a_service_restarts_through_the_store() {
 /// previous one handed over to the store can't be taken over, as a record that a later version of
 /// zbus saved may not be. The bus has the connection that was handed over as the owner of the name
 /// of the service until it finds the connection gone, as the service let no other connection take
-/// the name, so the next instance waits for that.
+/// the name, so the next instance waits for that. Its interface counts afresh.
 #[test]
 #[timeout(15000)]
 fn a_service_that_cant_be_taken_over_connects_afresh() {
@@ -75,7 +83,7 @@ fn a_service_that_cant_be_taken_over_connects_afresh() {
         let service = Builder::session()
             .name(AFRESH_NAME)
             .allow_name_replacements(false)
-            .serve_at(PATH, Greeter)
+            .serve_at(PATH, Greeter::default())
             .build()
             .await
             .unwrap();
@@ -114,6 +122,7 @@ fn a_service_that_cant_be_taken_over_connects_afresh() {
             greeting(&client, AFRESH_NAME, "after").await,
             "Hello after!"
         );
+        assert_eq!(greeted(&client, AFRESH_NAME).await, 1);
     });
 }
 
@@ -203,6 +212,35 @@ fn match_rules_dont_add_up_with_each_hand_over() {
     });
 }
 
+/// An interface whose methods that save and resume its state have the names of the methods of
+/// `Interface` that call them goes on from the count of the interface that was handed over, with
+/// `Interface` in scope, as it is here, and its method that resumes taking `&self`.
+#[test]
+#[timeout(15000)]
+fn state_methods_may_have_the_names_of_those_of_interface() {
+    block_on(async {
+        let manager = Manager::new().unwrap();
+        let service = Builder::session()
+            .serve_at(PATH, Counter::default())
+            .build()
+            .await
+            .unwrap();
+        let unique_name = service.unique_name().unwrap().clone();
+        let client = Connection::session().await.unwrap();
+        assert_eq!(counted(&client, &unique_name).await, 1);
+
+        service.hand_over(store_of(&manager)).await.unwrap();
+        let _service = Builder::session()
+            .take_over(taken_over(&manager))
+            .serve_at(PATH, Counter::default())
+            .build()
+            .await
+            .unwrap();
+
+        assert_eq!(counted(&client, &unique_name).await, 2);
+    });
+}
+
 /// The match rules that the bus has for the connection of `name`, sorted, as it tells them
 /// (`GetAllMatchRules` of `org.freedesktop.DBus.Debug.Stats`), if it does: dbus-broker, for one,
 /// has the method, but answers it with an error.
@@ -250,7 +288,7 @@ async fn start(manager: &Manager, name: &str) -> Connection {
     Builder::session()
         .take_over(taken_over(manager))
         .name(name)
-        .serve_at(PATH, Greeter)
+        .serve_at(PATH, Greeter::default())
         .build()
         .await
         .unwrap()
@@ -281,6 +319,18 @@ async fn greeting(client: &Connection, name: &str, who: &str) -> String {
         .unwrap()
 }
 
+/// How many greetings the service that owns `name` gave, as it answers a call of `client` to its
+/// `Greeted` method.
+async fn greeted(client: &Connection, name: &str) -> u64 {
+    client
+        .call_method(Some(name), PATH, Some(NAME), "Greeted", &())
+        .await
+        .unwrap()
+        .body()
+        .deserialize()
+        .unwrap()
+}
+
 /// The unique name of the connection that the bus has as the owner of `name`.
 async fn owner(client: &Connection, name: &str) -> OwnedUniqueName {
     client
@@ -298,13 +348,78 @@ async fn owner(client: &Connection, name: &str) -> OwnedUniqueName {
         .unwrap()
 }
 
-/// The interface of the service.
-struct Greeter;
+/// How many calls the `Counter` of the connection `name` had, as it answers one more of `client`,
+/// which it counts.
+async fn counted(client: &Connection, name: &OwnedUniqueName) -> u64 {
+    client
+        .call_method(
+            Some(name),
+            PATH,
+            Some(<Counter as Interface>::name()),
+            "Count",
+            &(),
+        )
+        .await
+        .unwrap()
+        .body()
+        .deserialize()
+        .unwrap()
+}
+
+/// The interface of the service, which counts the greetings that it gave, and goes on from the
+/// count of the interface that was handed over.
+#[derive(Default)]
+struct Greeter {
+    greeted: u64,
+}
 
 #[interface(name = "org.zbus.HandoverTest")]
 impl Greeter {
-    fn greet(&self, who: &str) -> String {
+    fn greet(&mut self, who: &str) -> String {
+        self.greeted += 1;
+
         format!("Hello {who}!")
+    }
+
+    fn greeted(&self) -> u64 {
+        self.greeted
+    }
+
+    #[zbus(save)]
+    fn save(&self) -> u64 {
+        self.greeted
+    }
+
+    #[zbus(resume)]
+    fn resume(&mut self, greeted: u64) {
+        self.greeted = greeted;
+    }
+}
+
+/// An interface that counts the calls to it, and goes on from the count of the interface that was
+/// handed over, through methods that have the names of the methods of `Interface` that call them.
+/// The one that resumes takes `&self`: a method call of it on the `&mut self` of
+/// `Interface::resume_state` would find that method instead, where `Interface` is in scope.
+#[derive(Default)]
+struct Counter {
+    count: AtomicU64,
+}
+
+#[interface(name = "org.zbus.HandoverTest.Counter")]
+impl Counter {
+    /// The number of calls to this method, this one included.
+    fn count(&self) -> u64 {
+        self.count.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    #[zbus(save)]
+    fn save_state(&self) -> u64 {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    #[zbus(resume)]
+    fn resume_state(&self, count: u64) {
+        self.count.store(count, Ordering::Relaxed);
     }
 }
 
