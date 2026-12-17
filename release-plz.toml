@@ -55,7 +55,7 @@ body = """
 {% if group is ending_with("Other") %}\
 {% set title = subject | upper_first %}\
 {% else %}\
-{% set title = subject | replace_regex(from="^\\s*(?:✨|🎉|🚸|🐛|🚑|🩹|🥅|⚡|📝|💡|♻|🎨|🚚|🔧|🏗|💄|💥|🔥|🗑|⬆|⬇|📌|➕|➖|🔒|✅|🧪|👷|💚|🚩)\\u{FE0F}?\\s+", to="") %}\
+{% set title = subject | replace_regex(from="^\\s*(?:✨|🎉|🚸|🐛|🚑|🩹|🥅|⚡|📝|💡|♻|🎨|🚚|🔧|🏗|💄|💥|🔥|🗑|⬆|⬇|📌|➕|➖|🔒|✅|🧪|👷|💚|🚩|💣|🚨)\\u{FE0F}?\\s+", to="") %}\
 {% if title == subject %}{% set title = title | upper_first %}{% endif %}\
 {% endif %}\
 - {{ title | trim | trim_end_matches(pat=".") }}\
@@ -104,6 +104,8 @@ commit_parsers = [
     { message = "^🚑", group = "<!-- 07 -->🐛 Fixed" },
     { message = "^🩹", group = "<!-- 07 -->🐛 Fixed" },
     { message = "^🥅", group = "<!-- 07 -->🐛 Fixed" },
+    # Crash fixes.
+    { message = "^💣", group = "<!-- 07 -->🐛 Fixed" },
 
     # Performance.
     { message = "^⚡", group = "<!-- 09 -->⚡️ Performance" },
@@ -143,6 +145,8 @@ commit_parsers = [
     # CI/Build.
     { message = "^👷", group = "<!-- 02 -->👷 CI" },
     { message = "^💚", group = "<!-- 02 -->👷 CI" },
+    # Lints.
+    { message = "^🚨", group = "<!-- 02 -->👷 CI" },
 
     # Everything else.
     { message = ".*", group = "<!-- 08 -->⚙️ Other" },
