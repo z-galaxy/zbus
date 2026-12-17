@@ -14,6 +14,8 @@ use crate::Type;
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Deserialize_repr, PartialEq, Eq, Serialize_repr, Type)]
 pub(crate) enum FieldCode {
+    /// Code 0, which the specification reserves as invalid.
+    Invalid = 0,
     /// Code for [`Field::Path`](enum.Field.html#variant.Path).
     Path = 1,
     /// Code for [`Field::Interface`](enum.Field.html#variant.Interface).
@@ -32,4 +34,7 @@ pub(crate) enum FieldCode {
     Signature = 8,
     /// Code for [`Field::UnixFDs`](enum.Field.html#variant.UnixFDs).
     UnixFDs = 9,
+    /// A code that zbus doesn't know, of a field that it ignores.
+    #[serde(other)]
+    Unknown,
 }
