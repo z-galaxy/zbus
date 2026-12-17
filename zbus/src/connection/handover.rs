@@ -446,9 +446,9 @@ impl zoter::Save for Handover {
     ///
     /// They are borrowed, so none is duplicated, and this can't fail on the limit of descriptors
     /// that a process may have open. That of the socket is close-on-exec in a hand-over that
-    /// [`Connection::hand_over`](crate::Connection::hand_over) gave. The others, and all
-    /// those of a restored hand-over, are as they came in, and zbus receives descriptors without
-    /// close-on-exec.
+    /// [`Connection::hand_over`](crate::Connection::hand_over) gave, and so are those that came in
+    /// with messages, as zbus receives them so. All those of a restored hand-over are as they came
+    /// in.
     ///
     /// [`Save::saved_len`]: zoter::Save::saved_len
     /// [`Restore::restore`]: zoter::Restore::restore
