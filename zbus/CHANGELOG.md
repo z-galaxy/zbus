@@ -5,6 +5,51 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 6.7.0 - 2026-12-17
+
+### ✨ Added
+- Add UniqueName::is_bus, which tells the bus's own name, org.freedesktop.DBus, from the unique
+  names of its peers.
+- Tell the process ID of the peer of a unix socket on Apple's platforms, FreeBSD 13 and later,
+  NetBSD and OpenBSD, and the credentials of the peer on tvOS, watchOS and visionOS too.
+
+### 📦 Dependencies
+- Drop the direct dependencies on rustix and socket2: zbus makes its system calls through std and
+  libc, and passes file descriptors and asks for the credentials of a peer through zocket 0.2, a new
+  dependency on unix. #2205
+- Require zruntime 0.2.5, which doesn't depend on them either.
+- Build the core feature without libc and rustix.
+
+### 📝 Documentation
+- Write the docs that depend on features as plain doc comments, so that they read the same in every
+  build. #2116
+- Trim the README down to what newcomers need.
+
+### 🐛 Fixed
+- Make received file descriptors close-on-exec, atomically where the platform can, and right after
+  the read elsewhere, such as on Apple's platforms.
+- Send with MSG_NOSIGNAL on Apple's platforms too, from macOS 11 and iOS 14 on, so that a send to a
+  peer that closed its end fails, rather than raise SIGPIPE.
+- Fail the message whose file descriptors the kernel dropped, which could take those of a later
+  message, and don't hand its connection over.
+- Fail ConnectionCredentials::from_socket on Linux and Android for a socket that holds no
+  credentials of a peer, such as one that isn't connected or a datagram socket that connect(2)
+  connected, rather than tell a user ID of 4294967295.
+- Decode percent-escapes in the paths, abstract names and directories of unix addresses, the path
+  and arguments of unixexec ones, and the host and family of TCP ones, so that a literal `%` in
+  them is written `%25` now. #2140
+
+### ⚡️ Performance
+- Upgrade the object server's reference to the connection once for each method call, not twice.
+  #2139
+
+### 🔒️ Security
+- Fail the handshake, rather than panic, on a line that a peer starts with a line feed.
+
+### ✅ Testing
+- Make the tests' system calls through std, libc, Tokio and zocket, rather than rustix and socket2.
+- Have the unixexec tests' stdio bridge connect to the session bus. #2138
+
 ## 6.6.0 - 2026-11-30
 
 ### ✨ Added
