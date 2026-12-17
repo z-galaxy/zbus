@@ -92,7 +92,19 @@ pub(crate) struct ConnectionInner {
     #[cfg(feature = "p2p")]
     bus_conn: bool,
     unique_name: OnceLock<OwnedUniqueName>,
-    registered_names: Mutex<HashMap<WellKnownName<'static>, NameStatus>>,
+    /// The well-known names that the connection requested and has, which no one holds while
+    /// waiting for the bus to answer a call, so that a hand-over of the connection, which takes
+    /// them, never waits for a request that its program doesn't poll. Where both are held, this is
+    /// locked after `socket_write`: a release of a name lets go of the name under the two, and
+    /// then sends its call under the lock of the socket, under which a hand-over takes the names.
+    registered_names: Mutex<HashMap<WellKnownName<'static>, RegisteredName>>,
+    /// Held by each request and release of a well-known name for as long as it lasts, so that they
+    /// go one at a time.
+    name_requests: Mutex<()>,
+    /// The tasks that watch the well-known names of the connection for the signals that tell how
+    /// their ownership changes, which a hand-over of the connection waits for.
+    #[cfg(all(target_os = "linux", feature = "handover"))]
+    name_watches: Arc<handover::NameWatches>,
 
     socket_status: Arc<SocketStatus>,
     /// In an `Arc`, so that the task that writes what the connection that this one took over left
@@ -545,11 +557,7 @@ impl Connection {
             .await?
             .expect("no reply");
 
-        if let Some(tout) = self.method_timeout() {
-            self.inner.runtime.timeout(method, tout).await
-        } else {
-            method.await
-        }
+        self.wait_for_reply(method).await
     }
 
     /// Send a method call.
@@ -645,6 +653,15 @@ impl Connection {
             self.send(&msg).await?;
 
             Ok(Some(pending_call))
+        }
+    }
+
+    /// Wait for the reply to `call`, a method call that the connection sent, for as long as the
+    /// method timeout of the connection allows, if it has one.
+    async fn wait_for_reply(&self, call: PendingMethodCall) -> Result<Message> {
+        match self.method_timeout() {
+            Some(timeout) => self.inner.runtime.timeout(call, timeout).await,
+            None => call.await,
         }
     }
 
@@ -897,18 +914,26 @@ impl Connection {
                 Consider using `connection::Builder::serve_at()` and `::name()` instead.",
             );
         }
-        // We keep the lock until the end of this function so that the (possibly) spawned task
-        // doesn't end up accessing the name entry before it's inserted.
-        let mut names = self.inner.registered_names.lock().await;
-
-        match names.get(&well_known_name) {
-            Some(NameStatus::Owner(_)) => return Ok(RequestNameReply::AlreadyOwner),
-            Some(NameStatus::Queued(_)) => return Ok(RequestNameReply::InQueue),
-            None => (),
+        let _requesting = self.inner.name_requests.lock().await;
+        let status = self
+            .inner
+            .registered_names
+            .lock()
+            .await
+            .get(&well_known_name)
+            .map(|registered| match registered.status {
+                NameStatus::Owner(_) => RequestNameReply::AlreadyOwner,
+                NameStatus::Queued(_) => RequestNameReply::InQueue,
+            });
+        if let Some(status) = status {
+            return Ok(status);
         }
 
         if !self.is_bus() {
-            names.insert(well_known_name.to_owned(), NameStatus::Owner(None));
+            self.inner.registered_names.lock().await.insert(
+                well_known_name.to_owned(),
+                RegisteredName::new(flags, NameStatus::Owner(None)),
+            );
 
             return Ok(RequestNameReply::PrimaryOwner);
         }
@@ -941,8 +966,15 @@ impl Connection {
         let lost_stream = flags
             .contains(RequestNameFlags::ALLOW_REPLACEMENT)
             .then_some(lost_stream);
+        // Held from before the tasks that watch the name start until the name is in, so that they
+        // find it there, and that a hand-over that takes the names under the lock finds the tasks
+        // counted.
+        let mut names = self.inner.registered_names.lock().await;
         let status = self.watch_name(&well_known_name, acquired_stream, lost_stream, replied_at);
-        names.insert(well_known_name.to_owned(), status);
+        names.insert(
+            well_known_name.to_owned(),
+            RegisteredName::new(flags, status),
+        );
 
         Ok(reply)
     }
@@ -965,8 +997,13 @@ impl Connection {
         let name_lost_fut = lost.map(|mut lost_stream| {
             let weak_conn = WeakConnection::from(self);
             let well_known_name = name.to_owned();
+            // Counted from here on, for a hand-over to wait for, whether the task ever runs or not.
+            #[cfg(all(target_os = "linux", feature = "handover"))]
+            let watch = self.inner.name_watches.start();
 
             async move {
+                #[cfg(all(target_os = "linux", feature = "handover"))]
+                let _watch = watch;
                 loop {
                     let signal = next(&mut lost_stream).await;
                     if let Some(Ok(signal)) = &signal
@@ -997,14 +1034,11 @@ impl Connection {
                         },
                         None => {
                             trace!("`NameLost` signal stream closed");
-                            // This is a very strange state we end up in. Now the name is
-                            // question remains in the queue
-                            // forever. Maybe we can do better here but I
-                            // think it's a very unlikely scenario anyway.
-                            //
-                            // Can happen if the connection is lost/dropped but then the whole
-                            // `Connection` instance will go away soon anyway and hence this
-                            // strange state along with it.
+                            // The stream ends as the connection goes, and the name with it, or
+                            // once the connection stopped reading for a hand-over and the stream
+                            // yielded each signal that the connection read: the hand-over then
+                            // holds the name as this task leaves it in the registry, for the
+                            // connection that takes over to watch from there.
                             break;
                         }
                     }
@@ -1021,9 +1055,14 @@ impl Connection {
         let well_known_name = name.to_owned();
         let task_name = format!("monitor_name_acquired{{name={well_known_name}}}");
         let task_name_span = info_span!("monitor_name_acquired", name = %well_known_name);
+        // As for the other task, which this one spawns, if it does, once it is counted itself.
+        #[cfg(all(target_os = "linux", feature = "handover"))]
+        let watch = self.inner.name_watches.start();
         let task = self.runtime().spawn(
             task_name,
             async move {
+                #[cfg(all(target_os = "linux", feature = "handover"))]
+                let _watch = watch;
                 loop {
                     let signal = next(&mut acquired_stream).await;
                     if let Some(Ok(signal)) = &signal
@@ -1039,10 +1078,10 @@ impl Connection {
                         Some(signal) => match signal {
                             Ok(_) => {
                                 let mut names = inner.registered_names.lock().await;
-                                if let Some(status) = names.get_mut(&well_known_name) {
+                                if let Some(registered) = names.get_mut(&well_known_name) {
                                     let task = name_lost_fut
                                         .map(|fut| inner.runtime.spawn(lost_task_name, fut));
-                                    *status = NameStatus::Owner(task);
+                                    registered.status = NameStatus::Owner(task);
 
                                     break;
                                 }
@@ -1052,8 +1091,7 @@ impl Connection {
                         },
                         None => {
                             trace!("`NameAcquired` signal stream closed");
-                            // See comment above for similar state in case of `NameLost`
-                            // stream.
+                            // As for the `NameLost` stream, above.
                             break;
                         }
                     }
@@ -1079,27 +1117,61 @@ impl Connection {
         W::Error: Into<Error>,
     {
         let well_known_name: WellKnownName<'w> = well_known_name.try_into().map_err(Into::into)?;
-        let mut names = self.inner.registered_names.lock().await;
+        let _releasing = self.inner.name_requests.lock().await;
         // FIXME: Should be possible to avoid cloning/allocation here
-        if names.remove(&well_known_name.to_owned()).is_none() {
+        let well_known_name = well_known_name.to_owned();
+        let names = &self.inner.registered_names;
+        if !names.lock().await.contains_key(&well_known_name) {
             return Ok(false);
-        };
+        }
 
         if !self.is_bus() {
+            names.lock().await.remove(&well_known_name);
+
             return Ok(true);
         }
 
-        self.call_method(
-            Some("org.freedesktop.DBus"),
-            "/org/freedesktop/DBus",
-            Some("org.freedesktop.DBus"),
-            "ReleaseName",
-            &well_known_name,
-        )
-        .await?
-        .body()
-        .deserialize::<ReleaseNameReply>()
-        .map(|r| r == ReleaseNameReply::Released)
+        let release = self
+            .method_call_builder(
+                Some(BusName::WellKnown(
+                    WellKnownName::from_static_str_unchecked("org.freedesktop.DBus"),
+                )),
+                ObjectPath::from_static_str_unchecked("/org/freedesktop/DBus"),
+                Some(InterfaceName::from_static_str_unchecked(
+                    "org.freedesktop.DBus",
+                )),
+                MemberName::from_static_str_unchecked("ReleaseName"),
+                Flags::empty(),
+            )
+            .build(&well_known_name)?;
+        let releasing = self
+            .inner
+            .pending_method_calls
+            .register_call(release.primary_header().serial_num())?;
+        // As for any other call (`Connection::send_method_call`).
+        #[cfg(all(target_os = "linux", feature = "handover"))]
+        self.inner.socket_status.stop.ensure_reading()?;
+        self.inner.socket_status.activity_event.notify(usize::MAX);
+        {
+            // The connection lets go of the name, and of the tasks that watch it, before the call
+            // goes out to the bus, under the lock that a send takes to write and a hand-over takes
+            // the names under. So a hand-over either finds the name gone, and the call among what
+            // the connection wrote or has left to write, or the name there, and takes the write
+            // half, for want of which the call then fails. The name is gone however the send ends,
+            // as one that fails midway, or whose future is dropped as it waits for the socket or
+            // for a flush, leaves the rest of the call for the next send or flush to write. Where
+            // it wrote nothing of the call, the bus still has the name that the connection let go
+            // of, and a request of the name gets it back.
+            let mut write = self.inner.socket_write.lock().await;
+            names.lock().await.remove(&well_known_name);
+            write.send_message(&release).await?;
+        }
+
+        self.wait_for_reply(releasing)
+            .await?
+            .body()
+            .deserialize::<ReleaseNameReply>()
+            .map(|r| r == ReleaseNameReply::Released)
     }
 
     /// Check if `self` is a connection to a message bus.
@@ -1677,6 +1749,9 @@ impl Connection {
                 pending_method_calls,
                 msg_receiver,
                 registered_names: Mutex::new(HashMap::new()),
+                name_requests: Mutex::new(()),
+                #[cfg(all(target_os = "linux", feature = "handover"))]
+                name_watches: Arc::default(),
                 runtime,
                 drop_event: Event::new(),
                 method_timeout,
@@ -1939,6 +2014,32 @@ impl From<&Connection> for WeakConnection {
     fn from(conn: &Connection) -> Self {
         Self {
             inner: Arc::downgrade(&conn.inner),
+        }
+    }
+}
+
+/// A well-known name that the connection requested ([`Connection::request_name_with_flags`]), with
+/// whether it owns the name or waits in its queue.
+#[cfg(feature = "comms")]
+#[derive(Debug)]
+struct RegisteredName {
+    /// The flags that the name was requested with, which a hand-over of the connection carries
+    /// over along with the name.
+    #[cfg(all(target_os = "linux", feature = "handover"))]
+    flags: RequestNameFlags,
+    status: NameStatus,
+}
+
+#[cfg(feature = "comms")]
+impl RegisteredName {
+    fn new(flags: RequestNameFlags, status: NameStatus) -> Self {
+        #[cfg(not(all(target_os = "linux", feature = "handover")))]
+        let _ = flags;
+
+        Self {
+            #[cfg(all(target_os = "linux", feature = "handover"))]
+            flags,
+            status,
         }
     }
 }

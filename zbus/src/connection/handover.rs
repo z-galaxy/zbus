@@ -172,16 +172,19 @@
 //!    message](#who-gets-each-message) tells which), what the connection read off the socket after
 //!    them and made no message of yet, what the connection took to send and didn't write, the file
 //!    descriptors that came with all of those, the match rules that its streams hold at a bus, the
-//!    states of the interfaces, and what a connection that goes on needs to know of this one.
+//!    well-known names that it owns or queues for, the states of the interfaces, and what a
+//!    connection that goes on needs to know of this one.
 //! 4. The next instance takes the hand-over out of the store (zoter's `Store::take_over`), and
 //!    builds the connection that goes on with [`Builder::take_over`], with the interfaces
 //!    (`Builder::serve_at`) and the stream (`build_message_stream`) that the one that was handed
-//!    over had. Its interfaces go on from the states of those. It hands each message of the
-//!    hand-over to those that are yet to get it before it reads the socket on from where the other
-//!    one stopped, and meanwhile writes what the other one left unwritten, ahead of anything that
-//!    it sends itself. The first stream that it makes for a match rule of the hand-over, as that of
-//!    a proxy is, yields the signals that came in for the rule since the hand-over before any later
-//!    ones ([What a bus keeps](#what-a-bus-keeps)). It can be handed over in turn.
+//!    over had. Its interfaces go on from the states of those. It has the well-known names of the
+//!    other one, and requests only those of the builder (`Builder::name`) that it doesn't have. It
+//!    hands each message of the hand-over to those that are yet to get it before it reads the
+//!    socket on from where the other one stopped, and meanwhile writes what the other one left
+//!    unwritten, ahead of anything that it sends itself. The first stream that it makes for a match
+//!    rule of the hand-over, as that of a proxy is, yields the signals that came in for the rule
+//!    since the hand-over before any later ones ([What a bus keeps](#what-a-bus-keeps)). It can be
+//!    handed over in turn.
 //!
 //! Nothing that the peer sent is lost on the way, nor anything that was sent to it, and nothing is
 //! written to the socket from the commit of the hand-over until the connection that goes on writes,
@@ -274,8 +277,27 @@
 //!
 //! A bus has the connection that goes on as the one that was handed over: under its unique name,
 //! which [`Builder::take_over`] gives the connection, and with the well-known names that it owns or
-//! queues for. The connection that goes on knows nothing of those names, so give them to it again
-//! (`Builder::name`): it requests them, and the bus answers that it has them already.
+//! queues for. The hand-over carries those names over, with the flags that they were requested
+//! with, as the connection has them once it took in each `NameAcquired` and `NameLost` signal of
+//! them that it read, so the connection that goes on has them with no call to the bus. It learns of
+//! what became of them since from the signals that come in for them after the hand-over (below): a
+//! name that it lost meanwhile, as to a connection that replaced it, stays lost, as it would have
+//! had the connection not been handed over. The build requests the names of the builder
+//! (`Builder::name`) that the connection doesn't have, such as one that it had lost before the
+//! hand-over, with the flags of the builder. A name that the connection has keeps the flags that it
+//! was requested with, and stays the connection's if the builder doesn't name it, until you release
+//! it (`Connection::release_name`). A request for a name that is under way as the connection stops
+//! reading fails, unless the bus answered it first, and the hand-over holds the name only where the
+//! request was over by the time that the hand-over took the names, as it doesn't wait for a request
+//! that waits for the bus to answer, which its program may not poll before then. The bus may give
+//! the connection a name all the same, which the build then asks for again where the builder names
+//! it. A release of a name lets go of it before its call to the bus goes out, which the hand-over
+//! then carries over, if the connection didn't write it. A release that waits to send its call as
+//! the hand-over takes the socket fails, as one does once the connection stopped reading, and
+//! leaves the name to the hand-over: the bus gets either the call or a connection that has the
+//! name, never both. A release whose future is dropped before it wrote any of its call leaves the
+//! name with the bus alone, which a request of the name, as by a build whose builder names it, gets
+//! back.
 //!
 //! The bus keeps the match rules of the connection too, and the hand-over carries those that the
 //! streams of the connection hold over: those of its streams for match rules, those of the streams
@@ -312,7 +334,7 @@
 //!
 //! The hand-over removes the other rules that the bus may have for the connection, which no stream
 //! holds: those of the other signals of its names, as of a name that it didn't get or let go of,
-//! which the connection that goes on adds again as it requests the name, those whose addition the
+//! which the connection that goes on adds again if it requests the name, those whose addition the
 //! bus had yet to answer, or that was given up on before it answered, and those whose removal the
 //! bus had yet to answer, or answered no to, other than to say that it doesn't have them. It holds
 //! a call that removes each from the bus, which the connection that goes on sends ahead of its own
@@ -351,8 +373,8 @@ use std::{
     pin::{Pin, pin},
     str,
     sync::{
-        Mutex, OnceLock, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock, PoisonError,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::Poll,
     time::Duration,
@@ -365,7 +387,10 @@ use zruntime::{
     broadcast::{InactiveReceiver, Receiver, TryRecvError, channel},
 };
 
-use super::{ConnectionInner, MsgBroadcaster, socket_write::Unwritten};
+use super::{
+    ConnectionInner, MsgBroadcaster, NameStatus, RegisteredName, name_signal_rule,
+    socket_write::Unwritten,
+};
 #[cfg(feature = "service")]
 use crate::runtime::locks;
 use crate::{
@@ -428,14 +453,27 @@ impl Connection {
     ///    for writing that is held meanwhile (`InterfaceRef::get_mut`) holds the hand-over up. It
     ///    takes no lock of an interface that has no state. [The module of the
     ///    hand-over](crate::connection::handover#the-state-of-the-interfaces) tells more.
-    /// 6. It commits, once the socket is free (a second time with the `service` feature): a flush
+    /// 6. It waits for the socket to be free (a second time with the `service` feature): a flush
     ///    under way ([`Connection::flush`]), which waits for the peer to take what the connection
     ///    has left to write, holds it until it is through. Nothing else here waits for the peer to
-    ///    take anything. From then on nothing is written to the socket through the connection or
-    ///    any clone of it: sends and flushes fail, and [`Connection::close`] does nothing to the
+    ///    take anything, but a send that is under way, or that waits for the socket, such as that
+    ///    of a method call, or of a request or a release of a name, can hold the hand-over up until
+    ///    its future is polled again or dropped. So keep polling such a future while the hand-over
+    ///    runs, or drop it: one that is kept without being polled, as by a `select!` whose branch
+    ///    awaits the hand-over, holds it up for as long as it is kept.
+    /// 7. It waits for the connection to take in the `NameAcquired` and `NameLost` signals of its
+    ///    well-known names that it read, so that the hand-over holds the names as the connection
+    ///    has them then. It doesn't wait for a request or a release of a name that waits for the
+    ///    bus to answer, which fails as soon as it is polled, as the stop failed its call to the
+    ///    bus, unless the bus answered it first. A release lets go of the name before its call goes
+    ///    out, which the hand-over carries over, if the connection didn't write it: one that waits
+    ///    to send its call by then never sends it, and leaves the name to the hand-over. One whose
+    ///    future was dropped before it wrote any of its call leaves the name with the bus alone.
+    /// 8. It commits. From then on nothing is written to the socket through the connection or any
+    ///    clone of it: sends and flushes fail, and [`Connection::close`] does nothing to the
     ///    socket. The connection is closed, as [`Connection::is_closed`] and [`Connection::closed`]
     ///    tell. The socket is neither shut down nor closed, so the peer sees nothing but a pause.
-    /// 7. It stores the hand-over ([`Store::hand_over`]), and waits up to 5 s for systemd to take
+    /// 9. It stores the hand-over ([`Store::hand_over`]), and waits up to 5 s for systemd to take
     ///    it, on the pool of threads that the runtime of the connection keeps for blocking work.
     ///    This process closes its descriptor of the socket then, whatever came of that.
     ///
@@ -449,9 +487,11 @@ impl Connection {
     /// bus too, those of its proxies and of the names that it watches included, for the connection
     /// that takes over to go on with, and a call that removes each of the other rules that the bus
     /// may have for the connection, after those messages, which expects no reply: [the module of
-    /// the hand-over](crate::connection::handover#what-a-bus-keeps) tells more. With the `service`
-    /// feature, it holds the states of the interfaces too, the only state that it holds: keep what
-    /// the next instance is to go on from in an interface.
+    /// the hand-over](crate::connection::handover#what-a-bus-keeps) tells more. It holds the
+    /// well-known names that the connection owns or queues for as well, with the flags that they
+    /// were requested with, for the connection that takes over to have. With the `service`
+    /// feature, it holds the states of the interfaces too, the only state of the program that it
+    /// holds: keep what the next instance is to go on from in an interface.
     ///
     /// # The calls under way
     ///
@@ -627,7 +667,8 @@ impl Connection {
             taken: &mut taken,
         });
         // From here on, for good, no send waits for the peer, a send under way included, which
-        // lets go of the socket at once, so that the hand-over doesn't wait for the peer either.
+        // lets go of the socket once it is polled again, so that the hand-over doesn't wait for the
+        // peer either.
         // There is nothing to prepare over a write half of your own that can't resume writes, as
         // sends over it wait for the half, and so does the hand-over, for a send under way.
         self.prepare_hand_over();
@@ -813,7 +854,8 @@ impl Connection {
 
     /// Take the connection apart, once its reader stopped or came to the end of the input, with
     /// the messages of `taken`, which the hand-over took off the stream that it goes through, if
-    /// any, and those that the object server left, ahead of what the reader read.
+    /// any, and those that the object server left, ahead of what the reader read, and with the
+    /// well-known names of the connection.
     ///
     /// The messages stay in `taken`, and with the object server, unless the connection is handed
     /// over. An error in `taken` is that which the reader ended on, as it came to the end of the
@@ -824,8 +866,12 @@ impl Connection {
         // Under the lock that every send, flush, shutdown and hand-over takes. A send over a write
         // half of your own that can't resume writes holds it until it is through, and so does a
         // flush, which waits for the peer to take what the connection has left to write. Any other
-        // send lets go of it at once, as the hand-over is prepared.
+        // send lets go of it once it is polled again, as the hand-over is prepared, and so does one
+        // that was waiting for it: one that is no longer polled holds it until it is dropped.
         let mut guard = inner.socket_write.lock().await;
+        // Under the lock of the socket, under which a release of a name lets go of the name before
+        // it sends its call, so the hand-over holds the name only where the call never goes out.
+        let names = self.names_to_hand_over().await;
         let write = &mut *guard;
         let mut end = stop
             .reader_end
@@ -960,7 +1006,43 @@ impl Connection {
             unwritten,
             rules,
             states: Vec::new(),
+            names,
         })
+    }
+
+    /// The well-known names of the connection, as it has them once it took in every
+    /// `NameAcquired` and `NameLost` signal of them that its reader read: a reader that stopped,
+    /// or came to the end of the input, ended the streams that the tasks that watch the names take
+    /// those signals off, so each of those tasks ends once it took in what was queued for it.
+    /// There are none where the reader did neither, which the hand-over fails on as it takes the
+    /// connection apart. A request for a name that is under way isn't waited for, as its program
+    /// may not poll it again before the hand-over is over: the name of one that the bus answered
+    /// before the reader stopped goes over only where the request goes on before this takes the
+    /// names. Taken under the lock of the socket, under which a release of a name lets go of the
+    /// name and then sends its call, so the name of a release under way is here only where its
+    /// call never goes out.
+    async fn names_to_hand_over(&self) -> Vec<HeldName> {
+        let inner = &*self.inner;
+        if !inner.socket_status.stop.ended_streams() {
+            return Vec::new();
+        }
+        loop {
+            inner.name_watches.ended().await;
+            let names = inner.registered_names.lock().await;
+            // A task that watches a name starts under the lock, as a request for a name that the
+            // bus answered before the connection stopped reading goes on, which the wait may have
+            // missed, as the program may poll the request at any time.
+            if inner.name_watches.none_left() {
+                return names
+                    .iter()
+                    .map(|(name, registered)| HeldName {
+                        name: name.clone(),
+                        flags: registered.flags,
+                        owner: matches!(registered.status, NameStatus::Owner(_)),
+                    })
+                    .collect();
+            }
+        }
     }
 
     /// Write what the connection that this one took over left unwritten, if anything, on a task of
@@ -1202,8 +1284,9 @@ impl Connection {
             // Nothing takes the signals off the queue until a stream for the rule does, which may
             // be never, so it lets go of the oldest once it is full, rather than hold the reader
             // up, until the streams for the rule have caught up with it (`MessageStream`). The
-            // connection's own receivers of the signals of its names, which `request_name` takes,
-            // leave it so for good, as of those signals, the latest is what counts.
+            // connection's own receivers of the signals of its names, which `request_name` and
+            // `take_over_names` take, leave it so for good, as of those signals, the latest is what
+            // counts.
             queue.set_overflow(true);
             senders.insert(Some(rule.clone()), sender);
             at_bus.insert(
@@ -1215,6 +1298,60 @@ impl Connection {
                 },
             );
         }
+    }
+
+    /// Go on with `names`, the well-known names of the connection that this one took over, as that
+    /// one had them: watch each for the signals that tell how its ownership changes, from the
+    /// first that comes in for it since the hand-over on. A hand-over holds the match rules of
+    /// those signals (`Handover::from_record` checks that it does), which the bus has already, so
+    /// this takes the queues that the connection keeps for them (`take_over_rules`), with no call
+    /// to the bus. Called once those are taken over, and before the reader starts, which then holds
+    /// up nothing that this waits for.
+    pub(super) async fn take_over_names(&self, names: Vec<HeldName>) -> Result<()> {
+        let mut registered = self.inner.registered_names.lock().await;
+        for HeldName { name, flags, owner } in names {
+            let status = match self.is_bus() {
+                true => {
+                    let acquired = match owner {
+                        true => None,
+                        false => Some(self.take_over_signals("NameAcquired", &name).await?),
+                    };
+                    let lost = match flags.contains(RequestNameFlags::ALLOW_REPLACEMENT) {
+                        true => Some(self.take_over_signals("NameLost", &name).await?),
+                        false => None,
+                    };
+
+                    self.watch_name(&name, acquired, lost, message::Sequence::default())
+                }
+                // A peer-to-peer connection has its names to itself.
+                false => NameStatus::Owner(None),
+            };
+            registered.insert(name, RegisteredName::new(flags, status));
+        }
+
+        Ok(())
+    }
+
+    /// A stream of the `member` signals of the bus of the well-known name `name`, `NameAcquired`
+    /// or `NameLost`, out of the queue that the connection keeps for their rule, which it took
+    /// over. Where the connection has no such queue, which it has for each name of a hand-over that
+    /// `Handover::from_record` gives, this fails, rather than add the rule at the bus, whose answer
+    /// no reader takes in yet.
+    async fn take_over_signals(
+        &self,
+        member: &'static str,
+        name: &WellKnownName<'_>,
+    ) -> Result<Receiver<Result<Message>>> {
+        let rule = name_signal_rule(member, name)?;
+        let queued = self
+            .rules_at_bus()
+            .get(&rule)
+            .is_some_and(|at_bus| at_bus.queue.is_some());
+        if !queued {
+            return Err(malformed());
+        }
+
+        self.add_match(rule, None).await
     }
 
     /// The queue of `rule`, if the connection took the rule over and has no stream for it yet:
@@ -1262,6 +1399,19 @@ pub(crate) struct HeldRule {
     pub(super) times: usize,
     /// The room in the queue of the streams for the rule.
     pub(super) capacity: NonZeroUsize,
+}
+
+/// A well-known name that a connection that is handed over owns, or waits in the queue of, once it
+/// took in every `NameAcquired` and `NameLost` signal of the name that it read, which the
+/// connection that goes on has from there, rather than ask the bus for it again ([What a bus
+/// keeps](self#what-a-bus-keeps)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HeldName {
+    pub(super) name: WellKnownName<'static>,
+    /// The flags that the name was requested with.
+    pub(super) flags: RequestNameFlags,
+    /// Whether the connection owns the name, rather than wait in its queue.
+    pub(super) owner: bool,
 }
 
 /// A connection taken apart by a hand-over ([`Connection::hand_over`], or
@@ -1340,6 +1490,8 @@ pub(crate) struct Handover {
     pub(super) rules: Vec<HeldRule>,
     /// The states of the interfaces of the object server of the connection that have one.
     pub(super) states: Vec<SavedState>,
+    /// The well-known names that the connection owns or waits in the queue of.
+    pub(super) names: Vec<HeldName>,
 }
 
 impl Handover {
@@ -1394,9 +1546,10 @@ impl zoter::Save for Handover {
     /// * [`zoter::Error::Io`] of kind [`io::ErrorKind::Unsupported`] if the connection runs over a
     ///   socket of your own. Such a hand-over can't be saved, and its `saved_len` is `None`.
     /// * [`zoter::Error::Io`] of kind [`io::ErrorKind::InvalidInput`] if `dest` is not `saved_len`
-    ///   bytes long, or if the hand-over has more messages, file descriptors, match rules or states
-    ///   of interfaces than a record can count (4 billion), a match rule whose queue has room for
-    ///   more messages than that, or a match rule or a state longer than a record can tell (4 GiB).
+    ///   bytes long, or if the hand-over has more messages, file descriptors, match rules, states
+    ///   of interfaces or well-known names than a record can count (4 billion), a match rule whose
+    ///   queue has room for more messages than that, or a match rule or a state longer than a
+    ///   record can tell (4 GiB).
     ///
     /// [`Save::saved_len`]: zoter::Save::saved_len
     fn save(&self, dest: &mut [u8]) -> zoter::Result<()> {
@@ -1503,6 +1656,20 @@ impl zoter::Save for Handover {
                 record.put(state.data.bytes());
             }
             record.zeros(layout.states.next_multiple_of(8) - layout.states);
+        }
+        if layout.features & NAMES != 0 {
+            record.put(&(self.names.len() as u32).to_le_bytes());
+            record.zeros(4);
+            for held in &self.names {
+                let len = held.name.as_str().len() as u32;
+                for field in [len, held.flags.bits(), u32::from(held.owner)] {
+                    record.put(&field.to_le_bytes());
+                }
+            }
+            for held in &self.names {
+                record.put(held.name.as_str().as_bytes());
+            }
+            record.zeros(layout.names.next_multiple_of(8) - layout.names);
         }
         debug_assert!(
             record.0.is_empty(),
@@ -1624,9 +1791,9 @@ impl Handover {
         };
 
         // The table, who had each of the messages that were queued, if the record tells, the
-        // inbound bytes, the outbound ones, then the match rules and the states of the interfaces,
-        // each if the record has them, in that order, and each of those but the table padded to a
-        // multiple of 8, up to the end of the record.
+        // inbound bytes, the outbound ones, then the match rules, the states of the interfaces and
+        // the well-known names, each if the record has them, in that order, and each of those but
+        // the table padded to a multiple of 8, up to the end of the record.
         let table_len = queued
             .checked_add(kept)
             .and_then(|entries| entries.checked_mul(8))
@@ -1651,10 +1818,40 @@ impl Handover {
         if flags & P2P != 0 && !rules.is_empty() {
             return Err(malformed());
         }
-        let (states, end) = match features & STATES {
+        let (states, states_end) = match features & STATES {
             0 => (Vec::new(), rules_end),
             _ => states_at(record, rules_end)?,
         };
+        let (names, end) = match features & NAMES {
+            0 => (Vec::new(), states_end),
+            _ => names_at(record, states_end)?,
+        };
+        for held in &names {
+            // A peer-to-peer connection has its names to itself, so it waits in the queue of none.
+            if flags & P2P != 0 {
+                if !held.owner {
+                    return Err(malformed());
+                }
+
+                continue;
+            }
+            // A connection to a bus watches a name that it waits in the queue of through the rule
+            // of its `NameAcquired` signals, and one that it lets another connection take through
+            // that of its `NameLost` ones, which the hand-over carries over with the name, for the
+            // connection that goes on to watch it through, with no call to the bus.
+            let watched = [
+                (!held.owner).then_some("NameAcquired"),
+                held.flags
+                    .contains(RequestNameFlags::ALLOW_REPLACEMENT)
+                    .then_some("NameLost"),
+            ];
+            for member in watched.into_iter().flatten() {
+                let rule = name_signal_rule(member, &held.name)?;
+                if !rules.iter().any(|carried| carried.rule == rule) {
+                    return Err(malformed());
+                }
+            }
+        }
         if end != record.len() {
             return Err(malformed());
         }
@@ -1712,6 +1909,7 @@ impl Handover {
             unwritten: Unwritten { cut, kept },
             rules,
             states,
+            names,
         })
     }
 
@@ -1721,8 +1919,9 @@ impl Handover {
     ///
     /// It fails with [`io::ErrorKind::InvalidInput`] where one of those, of the lengths and the
     /// counts of the messages in its table, of the count of the match rules and the length of
-    /// each of `rules`, their strings, and the times and the room of each, or of the count of the
-    /// states of the interfaces and their lengths, is more than a record can count.
+    /// each of `rules`, their strings, and the times and the room of each, of the count of the
+    /// states of the interfaces and their lengths, or of the count of the well-known names, is
+    /// more than a record can count.
     fn counts(&self, rules: &[String]) -> io::Result<[usize; 4]> {
         let kept = &self.unwritten.kept;
         let tail_fds = self.tail_fds.len();
@@ -1768,6 +1967,10 @@ impl Handover {
             return Err(invalid_input(
                 "too many states, or too long a state, for a record",
             ));
+        }
+        // So does the count of the well-known names, which are 255 bytes long at most.
+        if u32::try_from(self.names.len()).is_err() {
+            return Err(invalid_input("too many well-known names for a record"));
         }
 
         Ok(counts)
@@ -1821,13 +2024,23 @@ impl Handover {
                 (features | STATES, 8 + 16 * self.states.len() + lens)
             }
         };
+        // And so do the names.
+        let (features, names) = match self.names.is_empty() {
+            true => (features, 0),
+            false => {
+                let lens: usize = self.names.iter().map(|held| held.name.as_str().len()).sum();
+
+                (features | NAMES, 8 + 12 * self.names.len() + lens)
+            }
+        };
         let len = header_len
             + table_len
             + had_len
             + inbound.next_multiple_of(8)
             + outbound.next_multiple_of(8)
             + rules.next_multiple_of(8)
-            + states.next_multiple_of(8);
+            + states.next_multiple_of(8)
+            + names.next_multiple_of(8);
 
         Layout {
             header_len,
@@ -1837,6 +2050,7 @@ impl Handover {
             outbound,
             rules,
             states,
+            names,
             len,
         }
     }
@@ -1861,6 +2075,7 @@ impl fmt::Debug for Handover {
             .field("unwritten_fds", &fd_count_of(kept))
             .field("rules", &self.rules.len())
             .field("states", &self.states.len())
+            .field("names", &self.names.len())
             .finish_non_exhaustive()
     }
 }
@@ -2280,7 +2495,6 @@ impl StopStatus {
 
     /// Whether the reader stopped, or came to the end of the input, and left the connection what
     /// it read: either way, it ended every stream of the connection first.
-    #[cfg(feature = "service")]
     fn ended_streams(&self) -> bool {
         matches!(
             *self
@@ -2425,6 +2639,58 @@ pub(super) fn watched(
         .filter(|(_, sender)| sender.receiver_count() > 0)
         .filter_map(|(rule, _)| rule.clone())
         .collect()
+}
+
+/// The tasks that watch the well-known names of a connection for the `NameAcquired` and `NameLost`
+/// signals that tell how their ownership changes (`Connection::watch_name`), which a hand-over of
+/// the connection waits for to end, once its reader ended their streams, so that it holds the names
+/// as the connection has them once it took in each such signal that it read.
+#[derive(Debug, Default)]
+pub(super) struct NameWatches {
+    /// How many of the tasks there are, the futures of those that are yet to be spawned included.
+    running: AtomicUsize,
+    /// Notified as the last of them ends.
+    none_left: Event,
+}
+
+impl NameWatches {
+    /// Count a task, from before its future is made, until what this gives, which goes in that
+    /// future, is dropped along with it, whether the task ever ran or not.
+    pub(super) fn start(self: &Arc<Self>) -> NameWatch {
+        self.running.fetch_add(1, Ordering::AcqRel);
+
+        NameWatch(self.clone())
+    }
+
+    /// Wait until none of the tasks is left.
+    async fn ended(&self) {
+        loop {
+            // Listened to before the count is looked at, so that the end of the last task right
+            // after that look isn't missed.
+            let none_left = self.none_left.listen();
+            if self.none_left() {
+                return;
+            }
+            none_left.await;
+        }
+    }
+
+    /// Whether none of the tasks is left.
+    fn none_left(&self) -> bool {
+        self.running.load(Ordering::Acquire) == 0
+    }
+}
+
+/// A task that [`NameWatches`] counts, until this is dropped.
+#[derive(Debug)]
+pub(super) struct NameWatch(Arc<NameWatches>);
+
+impl Drop for NameWatch {
+    fn drop(&mut self) {
+        if self.0.running.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.none_left.notify(usize::MAX);
+        }
+    }
 }
 
 impl Connection {
@@ -2618,7 +2884,7 @@ fn fds_of<'m>(msgs: impl IntoIterator<Item = &'m Message>) -> impl Iterator<Item
 //     10  2 bytes  how long the header is, a multiple of 8: a later minor version of the format
 //                  adds fields at its end, which an earlier one skips
 //     12  4 bytes  the features of the format that the record needs, as bits, which a version of
-//                  zbus that doesn't know one of refuses: `HAD`, `RULES` and `STATES`
+//                  zbus that doesn't know one of refuses: `HAD`, `RULES`, `STATES` and `NAMES`
 //     16  8 bytes  how long the record is
 //     24  1 byte   the kind of socket: `UNIX_STREAM` or `TCP_STREAM`
 //     25  1 byte   flags: `FD_PASSING` and `P2P`
@@ -2656,6 +2922,13 @@ fn fds_of<'m>(msgs: impl IntoIterator<Item = &'m Message>) -> impl Iterator<Item
 // states. Then those, as strings, but for the bytes of the state, which are in the D-Bus format,
 // little-endian, from position 0, state after state, and zeros up to a multiple of 8.
 //
+// Then, in a record with the `NAMES` feature only, the well-known names that the connection owns or
+// waits in the queue of (`HeldName`): how many there are, `M`, which is at least 1, in 4 bytes,
+// then 4 bytes of zeros, then a table of the length of the name, the flags that the name was
+// requested with (`RequestNameFlags`), and 1 where the connection owns the name or 0 where it waits
+// in its queue, in 4 bytes each, for each of the `M` names. Then the names, as strings, name after
+// name, and zeros up to a multiple of 8.
+//
 // That ends the record.
 //
 // The file descriptors that go with the record are that of the socket, then those of the `Q`
@@ -2680,6 +2953,9 @@ struct Layout {
     /// How long the states of the interfaces are, with their count and their table: nothing in a
     /// record without the `STATES` feature.
     states: usize,
+    /// How long the well-known names are, with their count and their table: nothing in a record
+    /// without the `NAMES` feature.
+    names: usize,
     /// How long the whole record is.
     len: usize,
 }
@@ -2778,6 +3054,34 @@ fn states_at(record: &[u8], at: usize) -> Result<(Vec<SavedState>, usize)> {
         .collect::<Result<_>>()?;
 
     Ok((states, end))
+}
+
+/// The well-known names that the section of `record` at `at` holds, and where the section ends: a
+/// section of strings ([`strings_at`]), each a name, with the flags that it was requested with and
+/// whether the connection owns it.
+fn names_at(record: &[u8], at: usize) -> Result<(Vec<HeldName>, usize)> {
+    let Strings { rows, end } = strings_at(record, at)?;
+    let mut names: Vec<HeldName> = Vec::with_capacity(rows.len());
+    for (name, [flags, owner]) in rows {
+        let name = WellKnownName::try_from(name).map_err(|_| malformed())?;
+        let flags = RequestNameFlags::from_bits(flags).ok_or_else(malformed)?;
+        let owner = match owner {
+            0 => false,
+            1 => true,
+            _ => return Err(malformed()),
+        };
+        // A name comes once in a record.
+        if names.iter().any(|held| held.name == name) {
+            return Err(malformed());
+        }
+        names.push(HeldName {
+            name: name.to_owned(),
+            flags,
+            owner,
+        });
+    }
+
+    Ok((names, end))
 }
 
 /// The section of `record` at `at` that holds strings, each with two numbers: the count of the
@@ -2961,7 +3265,7 @@ const MAGIC: &[u8; 8] = b"zbus-hov";
 const MAJOR: u16 = 1;
 /// The features of the format of the record that this version of zbus knows, as the bits of those
 /// that a record needs.
-const KNOWN_FEATURES: u32 = HAD | STATES | RULES;
+const KNOWN_FEATURES: u32 = HAD | STATES | RULES | NAMES;
 /// The feature of a record that tells who had each of the messages that it hands over. A record of
 /// messages that nobody had does without it, so that a version of zbus that doesn't know it
 /// restores the record, if it knows the other features that the record needs.
@@ -2975,6 +3279,11 @@ const STATES: u32 = 4;
 /// a version of zbus that doesn't know it restores the record, if it knows the other features that
 /// the record needs.
 const RULES: u32 = 8;
+/// The feature of a record that holds the well-known names that a connection owns or waits in the
+/// queue of (`HeldName`). A record of a connection that has none does without it, so that a version
+/// of zbus that doesn't know it restores the record, if it knows the other features that the record
+/// needs.
+const NAMES: u32 = 16;
 /// Where the unique name starts in a record, after the fields that every header has.
 const NAME: usize = 104;
 /// The kind of socket of a record of a unix-domain stream.
@@ -3040,8 +3349,8 @@ mod tests {
     use zoter::{Restore, Restored, Save, Store, testing::Manager};
 
     use super::{
-        HAD, Had, Handover, HandoverSocket, HeldRule, KNOWN_FEATURES, MAJOR, NAME, P2P, RULES,
-        ReaderEnd, STATES, SavedState, TCP_STREAM, UNIX_STREAM,
+        HAD, Had, Handover, HandoverSocket, HeldName, HeldRule, KNOWN_FEATURES, MAJOR, NAME, NAMES,
+        NameWatches, P2P, RULES, ReaderEnd, STATES, SavedState, TCP_STREAM, UNIX_STREAM,
     };
     #[cfg(feature = "service")]
     use crate::object_server::{ResponseDispatchNotifier, SignalEmitter};
@@ -3054,12 +3363,12 @@ mod tests {
         OwnedMatchRule, Result,
         address::transport::{Transport, Unix, UnixSocket},
         connection::{
-            AuthMechanism, Builder, DEFAULT_MAX_QUEUED, NameStatus,
+            AuthMechanism, Builder, DEFAULT_MAX_QUEUED, NameStatus, RegisteredName,
             socket::{BoxedSplit, Channel, ReadHalf, RecvmsgResult, Split, WriteHalf},
             socket_write::Unwritten,
         },
         fdo::{ReleaseNameReply, RequestNameFlags, RequestNameReply},
-        message::{Flags, Type, header::next_serial},
+        message::{Flags, Sequence, Type, header::next_serial},
         names::WellKnownName,
         runtime::{
             Runtime,
@@ -5610,7 +5919,12 @@ mod tests {
             assert_eq!(requested.unwrap(), RequestNameReply::InQueue);
             let owns = async || {
                 matches!(
-                    conn.inner.registered_names.lock().await.get(&name),
+                    conn.inner
+                        .registered_names
+                        .lock()
+                        .await
+                        .get(&name)
+                        .map(|registered| &registered.status),
                     Some(NameStatus::Owner(_))
                 )
             };
@@ -5679,7 +5993,12 @@ mod tests {
             taken_in(&conn, &mut bus, &lost).await;
             assert!(
                 matches!(
-                    conn.inner.registered_names.lock().await.get(&name),
+                    conn.inner
+                        .registered_names
+                        .lock()
+                        .await
+                        .get(&name)
+                        .map(|registered| &registered.status),
                     Some(NameStatus::Owner(_))
                 ),
                 "the name was let go of"
@@ -5694,6 +6013,495 @@ mod tests {
             while conn.inner.registered_names.lock().await.contains_key(&name) {
                 ping(&conn, &mut bus).await;
             }
+        });
+    }
+
+    /// A connection that takes over a name that the one that was handed over owned owns it with no
+    /// call to the bus, though its builder names it, and goes by the `NameLost` signals of the name
+    /// that come in from then on.
+    #[test]
+    #[timeout(15000)]
+    fn a_name_taken_over_is_owned_with_no_call_to_the_bus() {
+        under_every_runtime(|runtime| async move {
+            let (mut bus, ours) = over_a_socket_pair(&runtime).await;
+            let bus_conn = Connection::from(&bus);
+            let name = WellKnownName::from_static_str_unchecked("org.zbus.Kept");
+            let lost = name_rule("NameLost", &name);
+            let mut handover = handover(HandoverSocket::UnixStream(ours), false);
+            handover.names = vec![HeldName {
+                name: name.clone(),
+                flags: RequestNameFlags::default(),
+                owner: true,
+            }];
+            handover.rules = vec![HeldRule {
+                rule: lost.clone(),
+                times: 1,
+                capacity: DEFAULT_MAX_QUEUED,
+            }];
+
+            let conn = on(Builder::handover(handover), &runtime)
+                .name(name.clone())
+                .build()
+                .await
+                .unwrap();
+
+            // The first call that the bus gets is this one.
+            ping(&conn, &mut bus).await;
+            assert!(
+                matches!(
+                    conn.inner
+                        .registered_names
+                        .lock()
+                        .await
+                        .get(&name)
+                        .map(|registered| &registered.status),
+                    Some(NameStatus::Owner(_))
+                ),
+                "the name was not taken over"
+            );
+            bus_conn
+                .send(&name_signal("NameLost", &name))
+                .await
+                .unwrap();
+            // The task takes this one in, and lets go of the name.
+            while conn.inner.registered_names.lock().await.contains_key(&name) {
+                ping(&conn, &mut bus).await;
+            }
+        });
+    }
+
+    /// A name that the connection that was handed over owned, and that it lost since the
+    /// hand-over, stays lost: the connection that takes over goes by the `NameLost` signal that the
+    /// rule that it took over held, and doesn't request the name again, though its builder names
+    /// it.
+    #[test]
+    #[timeout(15000)]
+    fn a_name_lost_since_the_hand_over_stays_lost() {
+        under_every_runtime(|runtime| async move {
+            let (mut bus, ours) = over_a_socket_pair(&runtime).await;
+            let bus_conn = Connection::from(&bus);
+            let name = WellKnownName::from_static_str_unchecked("org.zbus.Lost");
+            let mut handover = handover(HandoverSocket::UnixStream(ours), false);
+            handover.names = vec![HeldName {
+                name: name.clone(),
+                flags: RequestNameFlags::default(),
+                owner: true,
+            }];
+            handover.rules = vec![HeldRule {
+                rule: name_rule("NameLost", &name),
+                times: 1,
+                capacity: DEFAULT_MAX_QUEUED,
+            }];
+            // Another connection replaced it.
+            bus_conn
+                .send(&name_signal("NameLost", &name))
+                .await
+                .unwrap();
+
+            let conn = on(Builder::handover(handover), &runtime)
+                .name(name.clone())
+                .build()
+                .await
+                .unwrap();
+
+            // No call but these reaches the bus.
+            while conn.inner.registered_names.lock().await.contains_key(&name) {
+                ping(&conn, &mut bus).await;
+            }
+        });
+    }
+
+    /// A name that the connection that was handed over waited in the queue of, and that it
+    /// acquired since the hand-over, is owned by the connection that takes over, which goes by the
+    /// `NameAcquired` signal that the rule that it took over held, and by the `NameLost` signals
+    /// that come in after it.
+    #[test]
+    #[timeout(15000)]
+    fn a_name_acquired_since_the_hand_over_is_owned() {
+        under_every_runtime(|runtime| async move {
+            let (mut bus, ours) = over_a_socket_pair(&runtime).await;
+            let bus_conn = Connection::from(&bus);
+            let name = WellKnownName::from_static_str_unchecked("org.zbus.Queued");
+            let mut handover = handover(HandoverSocket::UnixStream(ours), false);
+            handover.names = vec![HeldName {
+                name: name.clone(),
+                flags: RequestNameFlags::ALLOW_REPLACEMENT,
+                owner: false,
+            }];
+            handover.rules = ["NameAcquired", "NameLost"]
+                .into_iter()
+                .map(|member| HeldRule {
+                    rule: name_rule(member, &name),
+                    times: 1,
+                    capacity: DEFAULT_MAX_QUEUED,
+                })
+                .collect();
+            // The connection got to the head of the queue.
+            bus_conn
+                .send(&name_signal("NameAcquired", &name))
+                .await
+                .unwrap();
+
+            let conn = on(Builder::handover(handover), &runtime)
+                .build()
+                .await
+                .unwrap();
+
+            let owns = async || {
+                matches!(
+                    conn.inner
+                        .registered_names
+                        .lock()
+                        .await
+                        .get(&name)
+                        .map(|registered| &registered.status),
+                    Some(NameStatus::Owner(_))
+                )
+            };
+            while !owns().await {
+                ping(&conn, &mut bus).await;
+            }
+            bus_conn
+                .send(&name_signal("NameLost", &name))
+                .await
+                .unwrap();
+            while conn.inner.registered_names.lock().await.contains_key(&name) {
+                ping(&conn, &mut bus).await;
+            }
+        });
+    }
+
+    /// A build that takes over a name fails where the hand-over doesn't hold the rule of a signal
+    /// that the name is watched through, as no record of one does, rather than add the rule at the
+    /// bus and wait for an answer that no reader takes in yet.
+    #[test]
+    #[timeout(15000)]
+    fn a_name_taken_over_without_its_rule_fails_the_build() {
+        under_every_runtime(|runtime| async move {
+            let (_bus, ours) = over_a_socket_pair(&runtime).await;
+            let mut handover = handover(HandoverSocket::UnixStream(ours), false);
+            handover.names = vec![HeldName {
+                name: WellKnownName::from_static_str_unchecked("org.zbus.Unwatched"),
+                flags: RequestNameFlags::default(),
+                owner: true,
+            }];
+
+            let built = on(Builder::handover(handover), &runtime).build().await;
+
+            let Err(Error::InputOutput(e)) = &built else {
+                panic!("a name was taken over without its rule: {built:?}");
+            };
+            assert_eq!(e.kind(), ErrorKind::InvalidData, "{e}");
+        });
+    }
+
+    /// A hand-over waits for no request for a name that waits for the bus to answer, which its
+    /// program may not poll before the hand-over is over, as one that awaits the hand-over in the
+    /// same task doesn't. The hand-over doesn't hold the name, and the request fails once it is
+    /// polled again, as the stop failed its call to the bus.
+    #[test]
+    #[timeout(15000)]
+    fn a_hand_over_waits_for_no_request_for_a_name_that_is_not_polled() {
+        under_every_runtime(|runtime| async move {
+            let (mut bus, ours) = over_a_socket_pair(&runtime).await;
+            let conn = on(
+                Builder::handover(handover(HandoverSocket::UnixStream(ours), false)),
+                &runtime,
+            )
+            .build()
+            .await
+            .unwrap();
+            let mut requesting = Box::pin(conn.request_name("org.zbus.Requested"));
+            // The bus takes the call that adds the rule of the first signal of the name, and never
+            // answers it.
+            let futures_util::future::Either::Right((added, _)) =
+                futures_util::future::select(requesting.as_mut(), bus.next()).await
+            else {
+                panic!("the name was requested with no answer from the bus");
+            };
+            let added = added.unwrap().unwrap();
+            assert_eq!(added.header().member().unwrap(), "AddMatch");
+
+            let handover = conn.clone().take_handover().await.unwrap();
+
+            assert!(handover.names.is_empty(), "{:?}", handover.names);
+            assert!(
+                requesting.await.is_err(),
+                "a name was requested as the connection was handed over"
+            );
+        });
+    }
+
+    /// A task that starts to watch a name while the hand-over waits for the lock of the names, as
+    /// one of a request that the bus answered before the connection stopped reading does once the
+    /// request goes on, is waited for too: the hand-over holds the name as the task leaves it, here
+    /// lost, through a `NameLost` signal that the connection read before it stopped.
+    #[test]
+    #[timeout(15000)]
+    fn a_hand_over_waits_for_a_name_watch_that_starts_late() {
+        under_every_runtime(|runtime| async move {
+            let (mut bus, ours) = over_a_socket_pair(&runtime).await;
+            let bus_conn = Connection::from(&bus);
+            let conn = on(
+                Builder::handover(handover(HandoverSocket::UnixStream(ours), false)),
+                &runtime,
+            )
+            .build()
+            .await
+            .unwrap();
+            let name = WellKnownName::from_static_str_unchecked("org.zbus.Late");
+            let (lost, _) = futures_util::future::join(
+                conn.add_match(name_rule("NameLost", &name), None),
+                answer(&mut bus, "AddMatch"),
+            )
+            .await;
+            let lost = lost.unwrap();
+            bus_conn
+                .send(&name_signal("NameLost", &name))
+                .await
+                .unwrap();
+            // The connection read the signal before the reply.
+            ping(&conn, &mut bus).await;
+            conn.stop_reading();
+            conn.stopped().await;
+            let mut taking = Box::pin(conn.names_to_hand_over());
+            {
+                let mut names = conn.inner.registered_names.lock().await;
+                assert!(
+                    futures_lite::future::poll_once(taking.as_mut())
+                        .await
+                        .is_none(),
+                    "the names were taken under the lock of another"
+                );
+
+                let status = conn.watch_name(&name, None, Some(lost), Sequence::default());
+                names.insert(
+                    name.clone(),
+                    RegisteredName::new(RequestNameFlags::default(), status),
+                );
+            }
+
+            let held = taking.await;
+            assert!(held.is_empty(), "{held:?}");
+        });
+    }
+
+    /// A release of a name made once the connection stopped reading for a hand-over fails before it
+    /// lets go of the name or sends its call, and leaves the name to the hand-over, as the bus has
+    /// it still.
+    #[test]
+    #[timeout(15000)]
+    fn a_release_once_reading_stopped_leaves_the_name_to_the_hand_over() {
+        under_every_runtime(|runtime| async move {
+            let (_bus, ours) = over_a_socket_pair(&runtime).await;
+            let conn = on(
+                Builder::handover(handover(HandoverSocket::UnixStream(ours), false)),
+                &runtime,
+            )
+            .build()
+            .await
+            .unwrap();
+            let name = WellKnownName::from_static_str_unchecked("org.zbus.Kept");
+            conn.inner.registered_names.lock().await.insert(
+                name.clone(),
+                RegisteredName::new(RequestNameFlags::default(), NameStatus::Owner(None)),
+            );
+            conn.stop_reading();
+            conn.stopped().await;
+
+            assert!(
+                conn.release_name(&name).await.is_err(),
+                "the name was released once the connection stopped reading"
+            );
+
+            let held = conn.names_to_hand_over().await;
+            assert_eq!(
+                held.iter()
+                    .map(|held| (&held.name, held.owner))
+                    .collect::<Vec<_>>(),
+                [(&name, true)],
+            );
+        });
+    }
+
+    /// A release of a name that is under way as the connection is handed over either sends its
+    /// call to the bus and lets go of the name, or sends nothing and leaves the name to the
+    /// hand-over, never both: the connection that takes over would otherwise hold on to a name
+    /// that the bus releases, which nothing tells it of where it doesn't let another connection
+    /// take the name. Here the hand-over goes as far as it can before the release goes on. Which
+    /// of them gets the socket first is up to its lock: the hand-over with zruntime's, which a
+    /// newcomer can take ahead of a task that waits, and the release with Tokio's, which is fair.
+    #[test]
+    #[timeout(15000)]
+    fn a_hand_over_holds_a_name_or_its_release_never_both() {
+        under_every_runtime(|runtime| release_while_handing_over(runtime, false));
+    }
+
+    /// As `a_hand_over_holds_a_name_or_its_release_never_both`, but the release goes as far as it
+    /// can before the hand-over starts: it has the socket, and waits for the names, so it lets go
+    /// of the name, under the lock of the socket, before the hand-over takes the names.
+    #[test]
+    #[timeout(15000)]
+    fn a_release_that_has_the_socket_lets_go_of_the_name_before_a_hand_over() {
+        under_every_runtime(|runtime| release_while_handing_over(runtime, true));
+    }
+
+    /// Has a release of a name and a hand-over of the connection go on together, and checks that
+    /// exactly one of these holds: the hand-over holds the name, or the call of the release reached
+    /// the bus or is among what the hand-over carries over to write. The release makes its call
+    /// while the connection still reads, and waits for the socket, which the test holds as the
+    /// connection stops reading. Then the test holds the names, while the hand-over and then the
+    /// release go as far as they can, or the release alone, if `release_first`, for the hand-over
+    /// to start once the test let go of the names.
+    async fn release_while_handing_over(runtime: Runtime, release_first: bool) {
+        let (mut bus, ours) = UnixStream::pair().unwrap();
+        let conn = on(
+            Builder::handover(handover(HandoverSocket::UnixStream(ours), false)),
+            &runtime,
+        )
+        .build()
+        .await
+        .unwrap();
+        let name = WellKnownName::from_static_str_unchecked("org.zbus.Released");
+        conn.inner.registered_names.lock().await.insert(
+            name.clone(),
+            RegisteredName::new(
+                RequestNameFlags::REPLACE_EXISTING | RequestNameFlags::DO_NOT_QUEUE,
+                NameStatus::Owner(None),
+            ),
+        );
+        let mut releasing = Box::pin(conn.release_name(&name));
+        let mut handing_over = Box::pin(conn.clone().take_handover());
+        {
+            let _names = {
+                let _writing = conn.inner.socket_write.lock().await;
+                assert!(
+                    futures_lite::future::poll_once(releasing.as_mut())
+                        .await
+                        .is_none(),
+                    "the release went by the socket, which the test holds"
+                );
+                conn.stop_reading();
+                conn.stopped().await;
+
+                conn.inner.registered_names.lock().await
+            };
+            if !release_first {
+                assert!(
+                    futures_lite::future::poll_once(handing_over.as_mut())
+                        .await
+                        .is_none(),
+                    "the hand-over was over before the test let go of the names"
+                );
+            }
+            assert!(
+                futures_lite::future::poll_once(releasing.as_mut())
+                    .await
+                    .is_none(),
+                "the release was over before the test let go of the names"
+            );
+        }
+        let (handover, _) = futures_util::future::join(handing_over, releasing).await;
+        let handover = handover.unwrap();
+
+        let held = handover.names.iter().any(|held| held.name == name);
+        let mut written = [0; 1024];
+        bus.set_nonblocking(true).unwrap();
+        let len = match bus.read(&mut written) {
+            Ok(len) => len,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => 0,
+            Err(e) => panic!("failed to read what the connection wrote: {e}"),
+        };
+        let sent = written[..len]
+            .windows(b"ReleaseName".len())
+            .any(|member| member == b"ReleaseName");
+        let kept = handover.unwritten.kept.iter().any(|msg| {
+            msg.header()
+                .member()
+                .is_some_and(|m| m.as_str() == "ReleaseName")
+        });
+        assert_ne!(
+            held,
+            sent || kept,
+            "held: {held}, sent: {sent}, kept: {kept}"
+        );
+    }
+
+    /// A build that takes over every name of its builder needs no reply from the bus, so the
+    /// stream that it builds along with the connection doesn't hold it up, however much comes in
+    /// for the stream first, more than its queue has room for: here, the messages that the
+    /// hand-over holds, and those that wait in the socket. The stream yields all of them, in order.
+    #[test]
+    #[timeout(15000)]
+    fn a_build_that_takes_over_its_names_waits_for_no_room_in_its_stream() {
+        under_every_runtime(|runtime| async move {
+            // More than the queue of the stream has room for.
+            const BACKLOG: u32 = 4 * DEFAULT_MAX_QUEUED.get() as u32 + 8;
+            // Few enough for the socket of the bus to stay writable: the kernel reports one whose
+            // peer left a quarter of its send buffer unread, some 65 small messages, as not
+            // writable, and a runtime that waits for that before it writes would wait for good.
+            const WAITING: u32 = 16;
+            let (mut bus, ours) = over_a_socket_pair(&runtime).await;
+            let bus_conn = Connection::from(&bus);
+            let name = WellKnownName::from_static_str_unchecked("org.zbus.Backlog");
+            let mut handover = handover(HandoverSocket::UnixStream(ours), false);
+            handover.names = vec![HeldName {
+                name: name.clone(),
+                flags: RequestNameFlags::default(),
+                owner: true,
+            }];
+            handover.rules = vec![HeldRule {
+                rule: name_rule("NameLost", &name),
+                times: 1,
+                capacity: DEFAULT_MAX_QUEUED,
+            }];
+            let held: Vec<_> = (0..BACKLOG - WAITING).map(signal).collect();
+            handover.queued = nobody_had(&held);
+            for n in BACKLOG - WAITING..BACKLOG {
+                bus_conn.send(&signal(n)).await.unwrap();
+            }
+
+            let mut stream = on(Builder::handover(handover), &runtime)
+                .name(name.clone())
+                .build_message_stream()
+                .await
+                .unwrap();
+
+            let yielded: Vec<_> = stream
+                .by_ref()
+                .take(BACKLOG as usize)
+                .map(|msg| msg.unwrap().body().deserialize::<u32>().unwrap())
+                .collect()
+                .await;
+            assert_eq!(yielded, (0..BACKLOG).collect::<Vec<_>>());
+            let conn = Connection::from(&stream);
+            assert!(conn.inner.registered_names.lock().await.contains_key(&name));
+            // The first call that the bus gets is this one.
+            ping(&conn, &mut bus).await;
+        });
+    }
+
+    /// The wait of a hand-over for the tasks that watch the names of the connection ends once the
+    /// last of them ends, and at once where there are none.
+    #[test]
+    fn the_wait_for_the_name_watches_ends_with_the_last_of_them() {
+        futures_lite::future::block_on(async {
+            let watches = Arc::new(NameWatches::default());
+            watches.ended().await;
+
+            let mut ended = pin!(watches.ended());
+            {
+                let _first = watches.start();
+                {
+                    let _second = watches.start();
+                    let waited = futures_lite::future::poll_once(ended.as_mut()).await;
+                    assert!(waited.is_none(), "ended with two tasks");
+                }
+                let waited = futures_lite::future::poll_once(ended.as_mut()).await;
+                assert!(waited.is_none(), "ended with one task");
+            }
+            let waited = futures_lite::future::poll_once(ended.as_mut()).await;
+            assert!(waited.is_some(), "didn't end with the last task");
         });
     }
 
@@ -5818,6 +6626,13 @@ mod tests {
                 }
                 assert_eq!(held, kept_on, "{case}");
                 assert_eq!(removed, let_go, "{case}");
+                // So does the name, as the connection has it.
+                let has = (!released && reply != taken).then(|| HeldName {
+                    name: name.clone(),
+                    flags,
+                    owner: reply == owned,
+                });
+                assert_eq!(handover.names, Vec::from_iter(has), "{case}");
             }
         });
     }
@@ -7917,6 +8732,103 @@ mod tests {
         refused("rule, as twice", &twice);
     }
 
+    /// The record of a hand-over holds the well-known names of its connection, after all else, and
+    /// the hand-over that it restores has them as they were, with their flags, and whether the
+    /// connection owns each. The record of a connection that has none is as it was before names:
+    /// here, it needs no feature of the format but that of the rules, and is as long. A record
+    /// whose names are not as `save` copies them is not one, and neither is that of a connection to
+    /// a bus that lacks a rule that one of its names is watched through, nor that of a peer-to-peer
+    /// connection that waits in the queue of a name, which such a connection has to itself.
+    #[test]
+    fn a_record_holds_the_well_known_names() {
+        let (mut handover, _peer) = every_part();
+        handover.p2p = false;
+        handover.rules = rules_of(&held_names());
+        let (plain, _) = saved(&handover);
+        assert_eq!(plain[12..16], RULES.to_le_bytes());
+        handover.names = held_names();
+
+        let (record, fds) = saved(&handover);
+
+        assert_eq!(record[12..16], (RULES | NAMES).to_le_bytes());
+        // The count of the two names, the table of their lengths, flags and ownership, the 14 and
+        // 15 bytes of the names, and zeros up to a multiple of 8.
+        assert_eq!(record.len(), plain.len() + 64);
+        let restored = Handover::restore(&record, fds).unwrap();
+        assert_eq!(restored.names, handover.names);
+        assert_eq!(saved(&restored).0, record);
+        // A peer-to-peer connection owns its names, which it watches through no rule.
+        {
+            let (mut p2p, _peer) = every_part();
+            p2p.names = held_names();
+            p2p.names.retain(|held| held.owner);
+            let (record, fds) = saved(&p2p);
+            assert_eq!(Handover::restore(&record, fds).unwrap().names, p2p.names);
+        }
+
+        // Records of the same hand-over, with a name that comes twice, and with a rule that a name
+        // is watched through left out.
+        let with = |change: fn(&mut Handover)| {
+            let (mut with, _peer) = every_part();
+            with.p2p = false;
+            with.rules = rules_of(&held_names());
+            with.names = held_names();
+            change(&mut with);
+
+            saved(&with).0
+        };
+        let twice = with(|handover| handover.names.push(handover.names[0].clone()));
+        let unwatched = with(|handover| {
+            handover.rules.pop();
+        });
+        let refused = |what: &str, record: &[u8]| {
+            let restored = Handover::restore(record, duplicates(&handover));
+
+            let Err(Error::InputOutput(e)) = &restored else {
+                panic!("a record with a wrong {what} was restored: {restored:?}");
+            };
+            assert_eq!(e.kind(), ErrorKind::InvalidData, "{what}: {e}");
+        };
+        // The names come where the record would end without them, and their strings after their
+        // count and their table.
+        let at = plain.len();
+        let names = at + 8 + 2 * 12;
+        let fields: [(&str, usize, &[u8]); 10] = [
+            ("count, as none", at, &0u32.to_le_bytes()),
+            ("count, as fewer", at, &1u32.to_le_bytes()),
+            ("count, as more", at, &3u32.to_le_bytes()),
+            ("reserved field", at + 4, &1u32.to_le_bytes()),
+            ("length of a name", at + 8, &u32::MAX.to_le_bytes()),
+            ("flags", at + 8 + 4, &8u32.to_le_bytes()),
+            ("ownership", at + 8 + 8, &2u32.to_le_bytes()),
+            ("name", names, b"0"),
+            ("name, as UTF-8", names, &[0xff]),
+            ("padding", record.len() - 1, &[1]),
+        ];
+        for (what, at, value) in fields {
+            let mut record = record.clone();
+            record[at..at + value.len()].copy_from_slice(value);
+            refused(what, &record);
+        }
+        // A record that needs the feature, with no names, and one with names that doesn't.
+        let mut without_names = plain.clone();
+        without_names[12..16].copy_from_slice(&(RULES | NAMES).to_le_bytes());
+        refused("feature, as needed", &without_names);
+        let mut without_feature = record.clone();
+        without_feature[12..16].copy_from_slice(&RULES.to_le_bytes());
+        refused("feature, as not needed", &without_feature);
+        refused("name, as twice", &twice);
+        refused("rules, as without one of a name", &unwatched);
+        // The flags of the record, which a record of a peer-to-peer connection with rules fails on
+        // first, and one without them on the name that it waits in the queue of.
+        let mut p2p = record.clone();
+        p2p[25] |= P2P;
+        refused("kind of connection", &p2p);
+        let (mut queued, _peer) = every_part();
+        queued.names = held_names();
+        refused("ownership, as peer-to-peer", &saved(&queued).0);
+    }
+
     /// A record that a later minor version of the format saved, with more fields at the end of its
     /// header, and with flags and a byte of the header that this version doesn't know set, is
     /// restored as one without them.
@@ -8284,6 +9196,7 @@ mod tests {
             unwritten: Unwritten::default(),
             rules: vec![],
             states: vec![],
+            names: vec![],
         }
     }
 
@@ -8364,6 +9277,45 @@ mod tests {
                 rule: other.into(),
                 times: 1,
                 capacity: DEFAULT_MAX_QUEUED,
+            },
+        ]
+    }
+
+    /// The match rules that a connection to a bus watches `names` through: that of the
+    /// `NameAcquired` signals of each that it waits in the queue of, and that of the `NameLost`
+    /// signals of each that it lets another connection take.
+    fn rules_of(names: &[HeldName]) -> Vec<HeldRule> {
+        names
+            .iter()
+            .flat_map(|held| {
+                let acquired = (!held.owner).then_some("NameAcquired");
+                let lost = held
+                    .flags
+                    .contains(RequestNameFlags::ALLOW_REPLACEMENT)
+                    .then_some("NameLost");
+
+                acquired.into_iter().chain(lost).map(|member| HeldRule {
+                    rule: name_rule(member, &held.name),
+                    times: 1,
+                    capacity: DEFAULT_MAX_QUEUED,
+                })
+            })
+            .collect()
+    }
+
+    /// Two well-known names that a connection to a bus has: one that it owns, and lets another
+    /// connection take, and one that it waits in the queue of.
+    fn held_names() -> Vec<HeldName> {
+        vec![
+            HeldName {
+                name: WellKnownName::from_static_str_unchecked("org.zbus.Owned"),
+                flags: RequestNameFlags::ALLOW_REPLACEMENT | RequestNameFlags::REPLACE_EXISTING,
+                owner: true,
+            },
+            HeldName {
+                name: WellKnownName::from_static_str_unchecked("org.zbus.Queued"),
+                flags: RequestNameFlags::empty(),
+                owner: false,
             },
         ]
     }
@@ -9505,6 +10457,7 @@ mod tests_without_p2p {
             unwritten: Unwritten::default(),
             rules: vec![],
             states: vec![],
+            names: vec![],
         }
     }
 
