@@ -913,14 +913,12 @@ impl Connection {
             return Ok(RequestNameReply::PrimaryOwner);
         }
 
-        let acquired_match_rule = MatchRule::fdo_signal_builder("NameAcquired")
-            .arg(0, well_known_name.as_ref())
-            .build()?;
-        let mut acquired_stream = self.add_match(acquired_match_rule.into(), None).await?;
-        let lost_match_rule = MatchRule::fdo_signal_builder("NameLost")
-            .arg(0, well_known_name.as_ref())
-            .build()?;
-        let mut lost_stream = self.add_match(lost_match_rule.into(), None).await?;
+        let acquired_stream = self
+            .add_match(name_signal_rule("NameAcquired", &well_known_name)?, None)
+            .await?;
+        let lost_stream = self
+            .add_match(name_signal_rule("NameLost", &well_known_name)?, None)
+            .await?;
         let reply = self
             .call_method(
                 Some("org.freedesktop.DBus"),
@@ -935,122 +933,136 @@ impl Connection {
         // name since the hand-over, which the streams yield first.
         let replied_at = reply.recv_position();
         let reply = reply.body().deserialize::<RequestNameReply>()?;
-        let lost_task_name = format!("monitor_name_lost{{name={well_known_name}}}");
-        let lost_task_name_span = info_span!("monitor_name_lost", name = %well_known_name);
-        let name_lost_fut = if flags.contains(RequestNameFlags::ALLOW_REPLACEMENT) {
-            let weak_conn = WeakConnection::from(self);
-            let well_known_name = well_known_name.to_owned();
-            Some(
-                async move {
-                    loop {
-                        let signal = next(&mut lost_stream).await;
-                        if let Some(Ok(signal)) = &signal
-                            && signal.recv_position() < replied_at
-                        {
-                            continue;
-                        }
-                        let inner = match weak_conn.upgrade() {
-                            Some(conn) => conn.inner,
-                            None => break,
-                        };
-
-                        match signal {
-                            Some(signal) => match signal {
-                                Ok(_) => {
-                                    info!(
-                                        "Connection `{}` lost name `{}`",
-                                        // SAFETY: This is bus connection so unique name can't be
-                                        // None.
-                                        inner.unique_name.get().unwrap(),
-                                        well_known_name
-                                    );
-                                    inner.registered_names.lock().await.remove(&well_known_name);
-
-                                    break;
-                                }
-                                Err(e) => warn!("Failed to parse `NameLost` signal: {}", e),
-                            },
-                            None => {
-                                trace!("`NameLost` signal stream closed");
-                                // This is a very strange state we end up in. Now the name is
-                                // question remains in the queue
-                                // forever. Maybe we can do better here but I
-                                // think it's a very unlikely scenario anyway.
-                                //
-                                // Can happen if the connection is lost/dropped but then the whole
-                                // `Connection` instance will go away soon anyway and hence this
-                                // strange state along with it.
-                                break;
-                            }
-                        }
-                    }
-                }
-                .instrument(lost_task_name_span),
-            )
-        } else {
-            None
-        };
-        let status = match reply {
-            RequestNameReply::InQueue => {
-                let weak_conn = WeakConnection::from(self);
-                let well_known_name = well_known_name.to_owned();
-                let task_name = format!("monitor_name_acquired{{name={well_known_name}}}");
-                let task_name_span = info_span!("monitor_name_acquired", name = %well_known_name);
-                let task = self.runtime().spawn(
-                    task_name,
-                    async move {
-                        loop {
-                            let signal = next(&mut acquired_stream).await;
-                            if let Some(Ok(signal)) = &signal
-                                && signal.recv_position() < replied_at
-                            {
-                                continue;
-                            }
-                            let inner = match weak_conn.upgrade() {
-                                Some(conn) => conn.inner,
-                                None => break,
-                            };
-                            match signal {
-                                Some(signal) => match signal {
-                                    Ok(_) => {
-                                        let mut names = inner.registered_names.lock().await;
-                                        if let Some(status) = names.get_mut(&well_known_name) {
-                                            let task = name_lost_fut.map(|fut| {
-                                                inner.runtime.spawn(lost_task_name, fut)
-                                            });
-                                            *status = NameStatus::Owner(task);
-
-                                            break;
-                                        }
-                                        // else the name was released in the meantime. :shrug:
-                                    }
-                                    Err(e) => warn!("Failed to parse `NameAcquired` signal: {}", e),
-                                },
-                                None => {
-                                    trace!("`NameAcquired` signal stream closed");
-                                    // See comment above for similar state in case of `NameLost`
-                                    // stream.
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    .instrument(task_name_span),
-                );
-
-                NameStatus::Queued(task)
-            }
-            RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner => {
-                let task = name_lost_fut.map(|fut| self.runtime().spawn(lost_task_name, fut));
-
-                NameStatus::Owner(task)
-            }
+        let acquired_stream = match reply {
+            RequestNameReply::InQueue => Some(acquired_stream),
+            RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner => None,
             RequestNameReply::Exists => return Err(Error::NameTaken),
         };
-
+        let lost_stream = flags
+            .contains(RequestNameFlags::ALLOW_REPLACEMENT)
+            .then_some(lost_stream);
+        let status = self.watch_name(&well_known_name, acquired_stream, lost_stream, replied_at);
         names.insert(well_known_name.to_owned(), status);
 
         Ok(reply)
+    }
+
+    /// Watch `name`, a well-known name of the connection, for the signals that tell how its
+    /// ownership changes, and give its status. Where `acquired` is given, the connection waits in
+    /// the queue of the name, and owns it once `acquired` yields a `NameAcquired` signal of it.
+    /// Otherwise, it owns the name. Where `lost` is given, as for a name that the connection lets
+    /// another connection take, the connection no longer has the name once `lost` yields a
+    /// `NameLost` signal of it. Those that came in before `from` are left out.
+    fn watch_name(
+        &self,
+        name: &WellKnownName<'_>,
+        acquired: Option<Receiver<Result<Message>>>,
+        lost: Option<Receiver<Result<Message>>>,
+        from: message::Sequence,
+    ) -> NameStatus {
+        let lost_task_name = format!("monitor_name_lost{{name={name}}}");
+        let lost_task_name_span = info_span!("monitor_name_lost", name = %name);
+        let name_lost_fut = lost.map(|mut lost_stream| {
+            let weak_conn = WeakConnection::from(self);
+            let well_known_name = name.to_owned();
+
+            async move {
+                loop {
+                    let signal = next(&mut lost_stream).await;
+                    if let Some(Ok(signal)) = &signal
+                        && signal.recv_position() < from
+                    {
+                        continue;
+                    }
+                    let inner = match weak_conn.upgrade() {
+                        Some(conn) => conn.inner,
+                        None => break,
+                    };
+
+                    match signal {
+                        Some(signal) => match signal {
+                            Ok(_) => {
+                                info!(
+                                    "Connection `{}` lost name `{}`",
+                                    // SAFETY: This is bus connection so unique name can't be
+                                    // None.
+                                    inner.unique_name.get().unwrap(),
+                                    well_known_name
+                                );
+                                inner.registered_names.lock().await.remove(&well_known_name);
+
+                                break;
+                            }
+                            Err(e) => warn!("Failed to parse `NameLost` signal: {}", e),
+                        },
+                        None => {
+                            trace!("`NameLost` signal stream closed");
+                            // This is a very strange state we end up in. Now the name is
+                            // question remains in the queue
+                            // forever. Maybe we can do better here but I
+                            // think it's a very unlikely scenario anyway.
+                            //
+                            // Can happen if the connection is lost/dropped but then the whole
+                            // `Connection` instance will go away soon anyway and hence this
+                            // strange state along with it.
+                            break;
+                        }
+                    }
+                }
+            }
+            .instrument(lost_task_name_span)
+        });
+        let Some(mut acquired_stream) = acquired else {
+            let task = name_lost_fut.map(|fut| self.runtime().spawn(lost_task_name, fut));
+
+            return NameStatus::Owner(task);
+        };
+        let weak_conn = WeakConnection::from(self);
+        let well_known_name = name.to_owned();
+        let task_name = format!("monitor_name_acquired{{name={well_known_name}}}");
+        let task_name_span = info_span!("monitor_name_acquired", name = %well_known_name);
+        let task = self.runtime().spawn(
+            task_name,
+            async move {
+                loop {
+                    let signal = next(&mut acquired_stream).await;
+                    if let Some(Ok(signal)) = &signal
+                        && signal.recv_position() < from
+                    {
+                        continue;
+                    }
+                    let inner = match weak_conn.upgrade() {
+                        Some(conn) => conn.inner,
+                        None => break,
+                    };
+                    match signal {
+                        Some(signal) => match signal {
+                            Ok(_) => {
+                                let mut names = inner.registered_names.lock().await;
+                                if let Some(status) = names.get_mut(&well_known_name) {
+                                    let task = name_lost_fut
+                                        .map(|fut| inner.runtime.spawn(lost_task_name, fut));
+                                    *status = NameStatus::Owner(task);
+
+                                    break;
+                                }
+                                // else the name was released in the meantime. :shrug:
+                            }
+                            Err(e) => warn!("Failed to parse `NameAcquired` signal: {}", e),
+                        },
+                        None => {
+                            trace!("`NameAcquired` signal stream closed");
+                            // See comment above for similar state in case of `NameLost`
+                            // stream.
+                            break;
+                        }
+                    }
+                }
+            }
+            .instrument(task_name_span),
+        );
+
+        NameStatus::Queued(task)
     }
 
     /// Deregister a previously registered well-known name for this service on the bus.
@@ -1938,6 +1950,17 @@ enum NameStatus {
     Owner(#[allow(unused)] Option<Task<()>>),
     // The task waits for name acquisition signal.
     Queued(#[allow(unused)] Task<()>),
+}
+
+/// The match rule of the `member` signals of the bus, `NameAcquired` or `NameLost`, of the
+/// well-known name `name`.
+#[cfg(feature = "comms")]
+fn name_signal_rule(member: &'static str, name: &WellKnownName<'_>) -> Result<OwnedMatchRule> {
+    let rule = MatchRule::fdo_signal_builder(member)
+        .arg(0, name.as_ref())
+        .build()?;
+
+    Ok(rule.into())
 }
 
 #[cfg(feature = "comms")]
