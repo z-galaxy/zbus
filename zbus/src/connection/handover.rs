@@ -2573,7 +2573,6 @@ mod tests {
     use std::{
         collections::VecDeque,
         fmt::Debug,
-        future::Future,
         io::{self, ErrorKind, IoSlice, Read, Write},
         net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
         num::{NonZeroU32, NonZeroUsize},
@@ -2581,11 +2580,13 @@ mod tests {
             fd::{AsFd, BorrowedFd, OwnedFd},
             unix::net::{UnixListener, UnixStream},
         },
-        pin::{Pin, pin},
+        pin::pin,
         sync::Arc,
         thread,
         time::Duration,
     };
+    #[cfg(feature = "service")]
+    use std::{future::Future, pin::Pin};
 
     use futures_util::StreamExt;
     use ntest::timeout;
