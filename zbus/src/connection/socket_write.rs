@@ -999,6 +999,8 @@ fn closed() -> io::Error {
 mod tests {
     #[cfg(feature = "unixexec")]
     use std::path::Path;
+    #[cfg(any(feature = "unixexec", all(target_os = "linux", feature = "handover")))]
+    use std::time::Duration;
     use std::{
         io::{self, ErrorKind, IoSlice, Read, Write},
         os::{
@@ -1019,7 +1021,6 @@ mod tests {
         future::Future,
         sync::{Mutex, atomic::AtomicBool},
         task::{Context, Poll, Wake, Waker},
-        time::Duration,
     };
 
     use futures_lite::future::poll_once;
