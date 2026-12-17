@@ -2703,41 +2703,16 @@ impl Record<'_> {
     }
 }
 
-/// The match rules that the section of `record` at `at` holds, and where the section ends: their
-/// count, 4 bytes of zeros, then the table of the length of each, how many times the bus may have
-/// it and the room in the queue of its streams, then the rules, as strings, and zeros up to a
-/// multiple of 8.
+/// The match rules that the section of `record` at `at` holds, and where the section ends: a
+/// section of strings ([`strings_at`]), each a rule, with how many times the bus may have it and
+/// the room in the queue of its streams.
 fn rules_at(record: &[u8], at: usize) -> Result<(Vec<HeldRule>, usize)> {
-    let count = u32::from_le_bytes(field(record, at)?) as usize;
-    // A record holds rules only where there are some.
-    if count == 0 || u32::from_le_bytes(field(record, at + 4)?) != 0 {
-        return Err(malformed());
-    }
-    let table_len = count.checked_mul(12).ok_or_else(malformed)?;
-    let table: Vec<[usize; 3]> = bytes(record, at + 8, table_len)?
-        .as_chunks::<12>()
-        .0
-        .iter()
-        .map(|entry| {
-            let (fields, _) = entry.as_chunks::<4>();
-
-            std::array::from_fn(|i| u32::from_le_bytes(fields[i]) as usize)
-        })
-        .collect();
-    let len = table
-        .iter()
-        .try_fold(8 + table_len, |len, [rule, ..]| len.checked_add(*rule))
-        .ok_or_else(malformed)?;
-    // Padded as a whole, as the table is a multiple of 4 bytes long only.
-    let (section, end) = section(record, at, len)?;
-    let mut all = &section[8 + table_len..];
-    let mut rules: Vec<HeldRule> = Vec::with_capacity(count);
-    for [len, times, capacity] in table {
-        let (rule, rest) = all.split_at(len);
-        all = rest;
-        let rule = str::from_utf8(rule).map_err(|_| malformed())?;
+    let Strings { rows, end } = strings_at(record, at)?;
+    let mut rules: Vec<HeldRule> = Vec::with_capacity(rows.len());
+    for (rule, [times, capacity]) in rows {
         let rule = MatchRule::try_from(rule).map_err(|_| malformed())?;
-        let capacity = NonZeroUsize::new(capacity).ok_or_else(malformed)?;
+        let times = times as usize;
+        let capacity = NonZeroUsize::new(capacity as usize).ok_or_else(malformed)?;
         // The bus has each rule at least once, and a rule comes once in a record.
         if times == 0 || rules.iter().any(|held| held.rule == rule) {
             return Err(malformed());
@@ -2803,6 +2778,57 @@ fn states_at(record: &[u8], at: usize) -> Result<(Vec<SavedState>, usize)> {
         .collect::<Result<_>>()?;
 
     Ok((states, end))
+}
+
+/// The section of `record` at `at` that holds strings, each with two numbers: the count of the
+/// strings, 4 bytes of zeros, then the table of the length of each and its two numbers, then the
+/// strings, and zeros up to a multiple of 8. A record holds such a section only where it has a
+/// string for it.
+fn strings_at(record: &[u8], at: usize) -> Result<Strings<'_>> {
+    let count = u32::from_le_bytes(field(record, at)?) as usize;
+    if count == 0 || u32::from_le_bytes(field(record, at + 4)?) != 0 {
+        return Err(malformed());
+    }
+    let table_len = count.checked_mul(12).ok_or_else(malformed)?;
+    let table: Vec<[u32; 3]> = bytes(record, at + 8, table_len)?
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .map(|entry| {
+            let (fields, _) = entry.as_chunks::<4>();
+
+            std::array::from_fn(|i| u32::from_le_bytes(fields[i]))
+        })
+        .collect();
+    let len = table
+        .iter()
+        .try_fold(8 + table_len, |len, [string, ..]| {
+            len.checked_add(*string as usize)
+        })
+        .ok_or_else(malformed)?;
+    // Padded as a whole, as the table is a multiple of 4 bytes long only.
+    let (section, end) = section(record, at, len)?;
+    let mut all = &section[8 + table_len..];
+    let rows = table
+        .into_iter()
+        .map(|[len, first, second]| {
+            let (string, rest) = all.split_at(len as usize);
+            all = rest;
+            let string = str::from_utf8(string).map_err(|_| malformed())?;
+
+            Ok((string, [first, second]))
+        })
+        .collect::<Result<_>>()?;
+
+    Ok(Strings { rows, end })
+}
+
+/// A section of strings of a record ([`strings_at`]).
+struct Strings<'r> {
+    /// Each string, with its two numbers.
+    rows: Vec<(&'r str, [u32; 2])>,
+    /// Where the section ends.
+    end: usize,
 }
 
 /// The `N` bytes of `record` at `at`.
