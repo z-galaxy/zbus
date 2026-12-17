@@ -192,7 +192,9 @@ pub trait Runtime: Send + Sync + 'static {
     /// * reading the file a `nonce-tcp:` address names,
     /// * on Windows, the lookups of a peer's credentials, which walk the operating system's table
     ///   of TCP connections or open the token of the peer's process,
-    /// * reading the `autolaunch:` address on Windows, which takes a named mutex.
+    /// * reading the `autolaunch:` address on Windows, which takes a named mutex,
+    /// * on Linux, with the `handover` feature, storing the hand-over of a connection in the file
+    ///   descriptor store of systemd (`Connection::hand_over`), which waits for systemd to take it.
     ///
     /// The default runs every call on a thread of zruntime's pool for blocking work, which starts
     /// a thread where none is free and whose failure to start one panics, so a runtime that keeps

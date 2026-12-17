@@ -69,6 +69,27 @@ impl Node {
         node
     }
 
+    /// The interfaces registered at this node and at those below it that have a state, for a
+    /// hand-over to save ([`Interface::has_state`]), each with the path of its node and its name.
+    #[cfg(all(target_os = "linux", feature = "handover"))]
+    pub(crate) fn interfaces_with_state(
+        &self,
+    ) -> Vec<(OwnedObjectPath, InterfaceName<'static>, ArcInterface)> {
+        let mut interfaces = Vec::new();
+        // With a stack of its own rather than the call stack, which a deep tree could overflow.
+        let mut nodes = vec![self];
+        while let Some(node) = nodes.pop() {
+            for (name, iface) in &node.interfaces {
+                if iface.has_state {
+                    interfaces.push((node.path.clone(), name.clone(), iface.clone()));
+                }
+            }
+            nodes.extend(node.children.values());
+        }
+
+        interfaces
+    }
+
     // Get the child Node at path.
     pub(crate) fn get_child(&self, path: &ObjectPath<'_>) -> Option<&Node> {
         self.walk(path, |_| ())

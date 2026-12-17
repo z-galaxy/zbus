@@ -203,8 +203,10 @@ pub fn proxy(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Attribute macro for implementing a D-Bus interface.
 ///
 /// The macro must be applied on an `impl T`. All methods will be exported, either as methods,
-/// properties or signal depending on the item attributes. It will implement the [`Interface`] trait
-/// `for T` on your behalf, to handle the message dispatching and introspection support.
+/// properties or signal depending on the item attributes, but for those marked `save` or `resume`
+/// (see below), which zbus calls itself, around a hand-over of the connection. It will implement
+/// the [`Interface`] trait `for T` on your behalf, to handle the message dispatching and
+/// introspection support.
 ///
 /// The trait accepts the `interface` attributes:
 ///
@@ -274,6 +276,28 @@ pub fn proxy(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///
 ///   In such case, your method must return a tuple containing
 ///   your out arguments, in the same order as passed to `out_args`.
+///
+/// * `save` and `resume` - the methods that carry the state of the interface over a hand-over of
+///   its connection, such as to the next instance of a service that restarts ([the hand-over] needs
+///   the `handover` feature of `zbus`, on Linux). `save` marks a method that takes `&self` alone
+///   and returns the state, and `resume` one that takes `&mut self`, or `&self`, and the state, and
+///   returns nothing. Either can be `async`, and each goes with the other. Neither is a method of
+///   the interface on the bus. A later hand-over of the connection calls `save` again where one
+///   fails, or is given up on, after it returned, and zbus can't undo what `save` does: have it
+///   return a copy of the state and leave the interface as it is.
+///
+///   The interface that goes on from the state is the one that the builder of the connection that
+///   takes over serves at the same path, under the same name (`Builder::serve_at`). The build lets
+///   go of the states that no such interface takes, so an interface added once the connection is
+///   built (`ObjectServer::at`) starts afresh.
+///
+///   The type of the state implements `serde::Serialize`, `serde::de::DeserializeOwned`, [`Type`]
+///   and `Send`, and is `'static`, and its value carries no file descriptors. The state goes over
+///   in the D-Bus format, with its D-Bus signature: to resume the interface, zbus checks that the
+///   signature is that of the type that `resume` takes, and deserializes the state as a value of
+///   that type. A state that fails either, as one that another version of the program saved can,
+///   has `Builder::take_over` connect afresh: [the hand-over] tells more, and how to make a state
+///   that goes from one version of the program to the next.
 ///
 /// The `struct_return` attribute (from zbus 1.x) is no longer supported. If you want to return a
 /// single structure from a method, declare it to return a tuple containing either a named structure
@@ -372,6 +396,8 @@ pub fn proxy(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// [`Connection::emit_signal()`]: https://docs.rs/zbus/latest/zbus/connection/struct.Connection.html#method.emit_signal
 /// [`SignalEmitter`]: https://docs.rs/zbus/latest/zbus/object_server/struct.SignalEmitter.html
 /// [`Interface`]: https://docs.rs/zbus/latest/zbus/object_server/trait.Interface.html
+/// [`Type`]: https://docs.rs/zbus/latest/zbus/trait.Type.html
+/// [the hand-over]: https://docs.rs/zbus/latest/zbus/connection/handover/index.html#the-state-of-the-interfaces
 /// [dbus_emits_changed_signal]: https://dbus.freedesktop.org/doc/dbus-specification.html#introspection-format
 #[cfg(feature = "service")]
 #[proc_macro_attribute]

@@ -122,3 +122,11 @@ zoter = { version = "0.2.0", default-features = false }
 # The reads and writes of unix sockets, with the file descriptors and credentials that go along
 # with the bytes, and the credentials of the peer of a socket.
 zocket = "0.2.1"
+
+# The example of a D-Bus service in the docs of the hand-over needs `zoter::Store::from_env` without
+# a `Passed`, which https://github.com/z-galaxy/zoter/pull/18 adds, so the revision of that pull
+# request is used until zoter 0.3.0 is released. It is still versioned 0.2.1, which the requirement
+# above takes: the requirement moves to 0.3.0 as the patch goes.
+[patch.crates-io.zoter]
+git = "https://github.com/z-galaxy/zoter"
+rev = "0073ff28405cd7a518dbb8acade5a5b7d069d86b"

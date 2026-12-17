@@ -4,6 +4,8 @@ mod interface_ref;
 pub use interface_ref::*;
 mod interface_deref;
 pub use interface_deref::*;
+mod state;
+pub use state::InterfaceState;
 
 use std::{
     any::Any,
@@ -159,6 +161,42 @@ pub trait Interface: Any + Send + Sync {
 
     /// Write introspection XML to the writer, with the given indentation level.
     fn introspect_to_writer(&self, writer: &mut dyn Write, level: usize);
+
+    /// Whether the interface has a state, which a hand-over of its connection carries to the
+    /// connection that takes over ([`Interface::save_state`]), so that a hand-over takes the lock
+    /// of no other interface. The `#[interface]` macro implements this for an interface that marks
+    /// the methods that save and resume its state.
+    #[doc(hidden)]
+    fn has_state(&self) -> bool {
+        false
+    }
+
+    /// The state of the interface, which a hand-over of its connection carries to the connection
+    /// that takes over, if the interface has one: what its method that `#[zbus(save)]` marks
+    /// returns. The `#[interface]` macro implements this for an interface that marks one.
+    #[doc(hidden)]
+    async fn save_state(&self) -> Option<crate::Result<InterfaceState>> {
+        None
+    }
+
+    /// The value that `state` holds, as [`Interface::resume_state`] takes it, if the interface goes
+    /// on from a state: as its method that `#[zbus(resume)]` marks takes it. The `#[interface]`
+    /// macro implements this for an interface that marks one.
+    ///
+    /// It fails for a state that the interface can't read, as one of another type than it takes
+    /// is.
+    #[doc(hidden)]
+    fn read_state(&self, state: &InterfaceState) -> Option<crate::Result<Box<dyn Any + Send>>> {
+        let _ = state;
+
+        None
+    }
+
+    /// Go on from `state`, which [`Interface::read_state`] gave.
+    #[doc(hidden)]
+    async fn resume_state(&mut self, state: Box<dyn Any + Send>) {
+        let _ = state;
+    }
 }
 
 /// Conversion of a property handler's failure into the boxed error [`Interface`] carries.
@@ -206,6 +244,10 @@ impl IntoDBusError for Error {
 pub(crate) struct ArcInterface {
     pub instance: Arc<RwLock<dyn Interface>>,
     pub spawn_tasks_for_methods: bool,
+    /// Whether the interface has a state for a hand-over to save ([`Interface::has_state`]), kept
+    /// here so that a hand-over doesn't wait for the lock of an interface that has none.
+    #[cfg(all(target_os = "linux", feature = "handover"))]
+    pub has_state: bool,
     /// Whether the interface also serves the paths below the one it is registered at.
     pub fallback: bool,
 }
@@ -216,9 +258,13 @@ impl ArcInterface {
         I: Interface,
     {
         let spawn_tasks_for_methods = iface.spawn_tasks_for_methods();
+        #[cfg(all(target_os = "linux", feature = "handover"))]
+        let has_state = iface.has_state();
         Self {
             instance: Arc::new(RwLock::new(iface)),
             spawn_tasks_for_methods,
+            #[cfg(all(target_os = "linux", feature = "handover"))]
+            has_state,
             fallback: false,
         }
     }

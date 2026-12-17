@@ -16,11 +16,11 @@ use crate::{Variant, fdo::ObjectManager};
 
 mod interface;
 pub(crate) use interface::ArcInterface;
-#[doc(hidden)]
-pub use interface::introspect_doc_comment;
 pub use interface::{
     DispatchResult, Interface, InterfaceDeref, InterfaceDerefMut, InterfaceRef, IntoDBusError,
 };
+#[doc(hidden)]
+pub use interface::{InterfaceState, introspect_doc_comment};
 
 /// Deprecated alias of [`DispatchResult`].
 #[deprecated(since = "6.0.0", note = "renamed to `DispatchResult`")]

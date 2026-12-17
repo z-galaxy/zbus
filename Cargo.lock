@@ -2286,8 +2286,7 @@ dependencies = [
 [[package]]
 name = "zoter"
 version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53631f00e5a6a392ba5c0a6b5963f2e000421dcc4b9a89774a2a2355344ec7c9"
+source = "git+https://github.com/z-galaxy/zoter?rev=0073ff28405cd7a518dbb8acade5a5b7d069d86b#0073ff28405cd7a518dbb8acade5a5b7d069d86b"
 dependencies = [
  "libc",
  "zocket",

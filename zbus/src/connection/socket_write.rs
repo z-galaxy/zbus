@@ -139,7 +139,7 @@ impl SocketWrite {
                 return Ok(());
             }
             #[cfg(all(target_os = "linux", feature = "handover", feature = "p2p"))]
-            Some(Writes::Whole { .. }) => {
+            Some(Writes::Whole) => {
                 let half = self.half.as_deref_mut().ok_or_else(handed_over)?;
 
                 return queue(half, msgs, &mut self.rest).await;
@@ -151,7 +151,7 @@ impl SocketWrite {
         let torn = match self.writes {
             // The channel queues the message whole or not at all.
             #[cfg(feature = "p2p")]
-            Some(Writes::Whole { .. }) => self.torn,
+            Some(Writes::Whole) => self.torn,
             // Until the message is through, the socket may hold a part of it.
             _ => mem::replace(&mut self.torn, true),
         };
@@ -192,7 +192,7 @@ impl SocketWrite {
                 return Ok(());
             }
             #[cfg(all(target_os = "linux", feature = "handover", feature = "p2p"))]
-            Some(Writes::Whole { .. }) => {
+            Some(Writes::Whole) => {
                 let half = self.half.as_deref_mut().ok_or_else(handed_over)?;
 
                 return queue(half, msgs, &mut self.rest).await;
@@ -204,7 +204,7 @@ impl SocketWrite {
         let torn = match self.writes {
             // The channel queues each message whole or not at all.
             #[cfg(feature = "p2p")]
-            Some(Writes::Whole { .. }) => self.torn,
+            Some(Writes::Whole) => self.torn,
             // Until the messages are through, the socket may hold a part of one.
             _ => mem::replace(&mut self.torn, true),
         };
@@ -213,6 +213,21 @@ impl SocketWrite {
         self.through(torn, &sent);
 
         sent
+    }
+
+    /// Write what the connection has left to write, if anything, as a send of no messages of its
+    /// own does: waiting on the socket until a hand-over of the connection is prepared, and from
+    /// then on as far as the socket takes it at once, leaving the rest for the next send, flush or
+    /// hand-over.
+    #[cfg(all(target_os = "linux", feature = "handover"))]
+    pub(super) async fn write_left(&mut self) -> Result<()> {
+        // Sends of whole messages through a half of your own leave nothing, and this would hand
+        // the half a send of nothing.
+        if !self.can_prepare_hand_over() {
+            return Ok(());
+        }
+
+        self.send_messages(&[]).await
     }
 
     /// Write what the connection has left to write, if anything, waiting on the socket for as
@@ -309,7 +324,7 @@ impl SocketWrite {
                 write_unwritten_through(half, &mut writing).await?;
             }
             #[cfg(all(target_os = "linux", feature = "handover", feature = "p2p"))]
-            Some(Writes::Whole { .. }) => {
+            Some(Writes::Whole) => {
                 let half = self.half.as_deref_mut().ok_or_else(handed_over)?;
                 queue_kept(half, &mut writing).await?;
             }
@@ -999,8 +1014,6 @@ fn closed() -> io::Error {
 mod tests {
     #[cfg(feature = "unixexec")]
     use std::path::Path;
-    #[cfg(any(feature = "unixexec", all(target_os = "linux", feature = "handover")))]
-    use std::time::Duration;
     use std::{
         io::{self, ErrorKind, IoSlice, Read, Write},
         os::{
@@ -1010,16 +1023,17 @@ mod tests {
         pin::pin,
         sync::{
             Arc,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         thread::{self, JoinHandle},
+        time::Duration,
     };
 
     #[cfg(all(target_os = "linux", feature = "handover"))]
     use std::{
         collections::VecDeque,
         future::Future,
-        sync::{Mutex, atomic::AtomicBool},
+        sync::Mutex,
         task::{Context, Poll, Wake, Waker},
     };
 
@@ -1042,9 +1056,11 @@ mod tests {
     use crate::{
         Connection, Error, Fd, Guid, Message, Result,
         connection::{
-            Builder,
-            socket::{Channel, ReadHalf, Socket, Split, WriteHalf},
+            Builder, NameStatus, RegisteredName,
+            socket::{BoxedSplit, Channel, ReadHalf, Socket, Split, WriteHalf},
         },
+        fdo::RequestNameFlags,
+        names::WellKnownName,
         runtime::{
             IoSource, Runtime,
             io::{
@@ -1279,7 +1295,7 @@ mod tests {
             assert_eq!(received, sent);
             #[cfg(all(target_os = "linux", feature = "handover"))]
             {
-                let handed_over = MessageStream::from(&conn).hand_over().await;
+                let handed_over = MessageStream::from(&conn).take_handover().await;
                 assert!(handed_over.is_ok(), "{handed_over:?}");
             }
         });
@@ -1361,6 +1377,58 @@ mod tests {
         });
     }
 
+    /// A release of a name whose future is dropped as it waits for the flush of a write half of
+    /// your own that can resume writes, which took the whole call, has let go of the name: a
+    /// request of the name goes to the bus, rather than find the name the connection's.
+    #[test]
+    #[timeout(15000)]
+    fn a_release_dropped_as_it_flushes_its_call_lets_go_of_the_name() {
+        under_every_runtime(|runtime| async move {
+            let (conn, bus, counts) =
+                to_a_bus_over_a_half_of_your_own(&runtime, Some(BIG_CAP), None).await;
+            let name = owned(&conn).await;
+            counts.flushes_wait.store(true, Ordering::Relaxed);
+            let flushed = counts.flushes.load(Ordering::Relaxed);
+            {
+                let mut releasing = pin!(conn.release_name(&name));
+                while counts.flushes.load(Ordering::Relaxed) == flushed {
+                    let released = poll_once(releasing.as_mut()).await;
+                    assert!(
+                        released.is_none(),
+                        "the release didn't wait for the flush: {released:?}"
+                    );
+                    // For the runtime to see the socket writable, if it waits for that first.
+                    runtime.sleep(Duration::from_millis(1)).await;
+                }
+            }
+            counts.flushes_wait.store(false, Ordering::Relaxed);
+
+            assert_released(&runtime, &conn, bus, &name).await;
+        });
+    }
+
+    /// A release of a name whose send fails midway, through a write half of your own that can
+    /// resume writes, lets go of the name, as the next send or flush writes the rest of its call.
+    #[test]
+    #[timeout(15000)]
+    fn a_release_that_fails_midway_lets_go_of_the_name() {
+        under_every_runtime(|runtime| async move {
+            // The second call to `sendmsg` fails, once the first took `CAP` bytes.
+            let (conn, bus, _) =
+                to_a_bus_over_a_half_of_your_own(&runtime, Some(CAP), Some(2)).await;
+            let name = owned(&conn).await;
+
+            let released = conn.release_name(&name).await;
+            assert!(
+                released.is_err(),
+                "the release didn't fail on the write: {released:?}"
+            );
+            conn.flush().await.unwrap();
+
+            assert_released(&runtime, &conn, bus, &name).await;
+        });
+    }
+
     /// A connection over a write half of your own that can't resume writes hands it each send as a
     /// whole, so a send dropped midway leaves nothing for the connection to write, and a flush
     /// only flushes the half.
@@ -1427,12 +1495,12 @@ mod tests {
             stuck(&runtime, pin!(conn.send(&big)), &peer).await;
             let unwritten = conn.unwritten_len();
 
-            let handover = MessageStream::from(&conn).hand_over().await.unwrap();
+            let handover = MessageStream::from(&conn).take_handover().await.unwrap();
 
             assert_eq!(handover.unwritten_len(), unwritten);
             assert_eq!(handover.saved_len(), None);
             assert_eq!(conn.unwritten_len(), 0);
-            let conn = on(Builder::take_over(handover), &runtime)
+            let conn = on(Builder::handover(handover), &runtime)
                 .build()
                 .await
                 .unwrap();
@@ -1893,11 +1961,11 @@ mod tests {
             without_waiting(&runtime, conn.send(&next)).await;
             let unwritten = conn.unwritten_len();
 
-            let handover = MessageStream::from(&conn).hand_over().await.unwrap();
+            let handover = MessageStream::from(&conn).take_handover().await.unwrap();
 
             assert_eq!(handover.unwritten_len(), unwritten);
             assert_eq!(conn.unwritten_len(), 0);
-            let conn = on(Builder::take_over(handover), &runtime)
+            let conn = on(Builder::handover(handover), &runtime)
                 .build()
                 .await
                 .unwrap();
@@ -1939,15 +2007,15 @@ mod tests {
                 }
                 queued += 1;
             };
-            let mut stream = MessageStream::from(&conn);
+            let stream = MessageStream::from(&conn);
 
-            let (handed_over, sent) = futures_util::join!(stream.hand_over(), sending);
+            let (handed_over, sent) = futures_util::join!(stream.take_handover(), sending);
 
             sent.unwrap();
             let handover = handed_over.unwrap();
             assert_eq!(handover.unwritten_len(), msgs[queued].data().len());
             assert_eq!(handover.saved_len(), None);
-            let conn = on(Builder::take_over(handover), &runtime)
+            let conn = on(Builder::handover(handover), &runtime)
                 .build()
                 .await
                 .unwrap();
@@ -2080,6 +2148,46 @@ mod tests {
         cap: Option<usize>,
         fail_at: Option<usize>,
     ) -> (Connection, UnixStream, Arc<Counts>) {
+        let (split, theirs, counts) = halves_of_your_own(runtime, cap, fail_at);
+        let conn = on(
+            Builder::authenticated_socket(split, Guid::generate()),
+            runtime,
+        )
+        .p2p()
+        .build()
+        .await
+        .unwrap();
+
+        (conn, theirs, counts)
+    }
+
+    /// As `over_a_half_of_your_own`, but a connection to a bus, which the test plays through the
+    /// other end of the pair, with no handshake and no call to the bus.
+    async fn to_a_bus_over_a_half_of_your_own(
+        runtime: &Runtime,
+        cap: Option<usize>,
+        fail_at: Option<usize>,
+    ) -> (Connection, UnixStream, Arc<Counts>) {
+        let (split, theirs, counts) = halves_of_your_own(runtime, cap, fail_at);
+        let conn = on(
+            Builder::authenticated_socket(split, Guid::generate()),
+            runtime,
+        )
+        .build()
+        .await
+        .unwrap();
+        assert!(conn.is_bus());
+
+        (conn, theirs, counts)
+    }
+
+    /// The halves of one end of a unix socket pair, on `runtime`, whose write half is of your own,
+    /// as `over_a_half_of_your_own` takes them, and the other end of the pair.
+    fn halves_of_your_own(
+        runtime: &Runtime,
+        cap: Option<usize>,
+        fail_at: Option<usize>,
+    ) -> (BoxedSplit, UnixStream, Arc<Counts>) {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let socket = Arc::new(registered(runtime, ours, UnixOps).unwrap());
         let counts = Arc::new(Counts::default());
@@ -2094,16 +2202,40 @@ mod tests {
             Box::new(Reader::new(socket)) as Box<dyn ReadHalf>,
             Box::new(half) as Box<dyn WriteHalf>,
         );
-        let conn = on(
-            Builder::authenticated_socket(split, Guid::generate()),
-            runtime,
-        )
-        .p2p()
-        .build()
-        .await
-        .unwrap();
 
-        (conn, theirs, counts)
+        (split, theirs, counts)
+    }
+
+    /// The well-known name that the connection to a bus `conn` owns, as the test notes it, with no
+    /// call to the bus.
+    async fn owned(conn: &Connection) -> WellKnownName<'static> {
+        let name = WellKnownName::from_static_str_unchecked("org.zbus.Released");
+        conn.inner.registered_names.lock().await.insert(
+            name.clone(),
+            RegisteredName::new(RequestNameFlags::DO_NOT_QUEUE, NameStatus::Owner(None)),
+        );
+
+        name
+    }
+
+    /// Asserts that `conn` let go of `name`, so that a request of it goes to the bus, and that the
+    /// bus, which the test plays through `bus`, got the call that released it, whole.
+    async fn assert_released(
+        runtime: &Runtime,
+        conn: &Connection,
+        bus: UnixStream,
+        name: &WellKnownName<'static>,
+    ) {
+        let requested = poll_once(pin!(conn.request_name(name))).await;
+        assert!(
+            requested.is_none(),
+            "the name was found the connection's: {requested:?}"
+        );
+        let mut bus = Reader::new(Arc::new(registered(runtime, bus, UnixOps).unwrap()));
+        let call = bus.receive_message(0, &mut vec![], &mut vec![]).await;
+        let call = call.unwrap();
+        assert_eq!(call.header().member().unwrap(), "ReleaseName");
+        assert_eq!(call.body().deserialize::<&str>().unwrap(), name.as_str());
     }
 
     /// A write half of your own, over a unix socket that zbus drives.
@@ -2120,13 +2252,16 @@ mod tests {
         counts: Arc<Counts>,
     }
 
-    /// What was asked of an [`OfYourOwn`].
+    /// What was asked of an [`OfYourOwn`], and whether its flushes wait.
     #[derive(Debug, Default)]
     struct Counts {
         /// How many sends it was handed whole.
         whole: AtomicUsize,
         /// How many times it was flushed.
         flushes: AtomicUsize,
+        /// Whether a flush waits for good, as that of a half that holds on to what it took while
+        /// its peer doesn't read, while the test has it so.
+        flushes_wait: AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -2163,6 +2298,9 @@ mod tests {
 
         async fn flush(&mut self) -> io::Result<()> {
             self.counts.flushes.fetch_add(1, Ordering::Relaxed);
+            if self.counts.flushes_wait.load(Ordering::Relaxed) {
+                std::future::pending::<()>().await;
+            }
 
             Ok(())
         }
