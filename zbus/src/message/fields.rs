@@ -1,6 +1,6 @@
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
-    de::{Error, SeqAccess, Visitor},
+    de::{Error, IgnoredAny, SeqAccess, Unexpected, Visitor},
     ser::{SerializeSeq, SerializeStruct},
 };
 use std::{borrow::Cow, num::NonZeroU32};
@@ -132,6 +132,7 @@ impl<'de> Visitor<'de> for FieldsVisitor {
                 Field::Sender(sender) => fields.sender = Some(sender),
                 Field::Signature(signature) => fields.signature = Cow::Owned(signature),
                 Field::UnixFds(unix_fds) => fields.unix_fds = Some(unix_fds),
+                Field::Unknown => (),
             }
         }
 
@@ -147,6 +148,11 @@ impl<'de> Visitor<'de> for FieldsVisitor {
 /// take far more memory than its bytes, such as 64 bytes for each byte of an `ay` on 64-bit
 /// targets. In the D-Bus format, a variant of another type is so refused from its signature, before
 /// its value is read.
+///
+/// A field whose code zbus doesn't know is ignored, as the specification asks, and its value is
+/// only skipped: unlike the parser of the header, serde doesn't check that it's a valid one of its
+/// type, such as that an object path is one, nor that each string in it ends with a 0, and it looks
+/// up the file descriptors of its handles.
 enum Field<'f> {
     Path(ObjectPath<'f>),
     Interface(InterfaceName<'f>),
@@ -157,6 +163,7 @@ enum Field<'f> {
     Sender(UniqueName<'f>),
     Signature(Signature),
     UnixFds(u32),
+    Unknown,
 }
 
 impl<'de: 'f, 'f> Deserialize<'de> for Field<'f> {
@@ -185,6 +192,12 @@ impl<'de> Visitor<'de> for FieldVisitor {
             .next_element::<FieldCode>()?
             .ok_or_else(|| V::Error::invalid_length(0, &self))?;
         let field = match code {
+            FieldCode::Invalid => {
+                return Err(V::Error::invalid_value(
+                    Unexpected::Unsigned(0),
+                    &"a header field code other than 0",
+                ));
+            }
             FieldCode::Path => value(&mut visitor)?.map(Field::Path),
             FieldCode::Interface => value(&mut visitor)?.map(Field::Interface),
             FieldCode::Member => value(&mut visitor)?.map(Field::Member),
@@ -196,6 +209,9 @@ impl<'de> Visitor<'de> for FieldVisitor {
                 value(&mut visitor)?.map(|BodySignature(signature)| Field::Signature(signature))
             }
             FieldCode::UnixFDs => value(&mut visitor)?.map(Field::UnixFds),
+            FieldCode::Unknown => visitor
+                .next_element::<IgnoredAny>()?
+                .map(|IgnoredAny| Field::Unknown),
         };
 
         field.ok_or_else(|| V::Error::invalid_length(1, &self))

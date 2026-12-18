@@ -56,6 +56,18 @@ pub(crate) fn validate(
     .map_err(|invalid| invalid.into_error(body, endian_sig))
 }
 
+/// The variant of a header field whose code the parser doesn't know, in byte order `O`: any
+/// variant, which is only checked. As the field is ignored, its handles aren't looked up among the
+/// file descriptors of the message: any index will do, but for `u32::MAX`, which no message can
+/// bring enough of them for.
+pub(super) fn field_variant<O: ByteOrder>(input: &mut Input<'_>) -> Check<()> {
+    // The variant is in the array of the fields and in the structure of its field.
+    let depth = deeper(2)?;
+    let signature = signature_value(input)?;
+
+    variant::<O>(input, signature, depth, u32::MAX)
+}
+
 /// Values of the types of `signature` in turn, in byte order `O`, which fill `body`.
 fn values<O: ByteOrder>(body: &[u8], mut signature: &[u8], fds: u32) -> Check<()> {
     let input = &mut Input::new(body);
@@ -538,11 +550,11 @@ fn fixed_size(code: u8) -> Option<u32> {
 }
 
 /// What a step of the parser returns.
-type Check<T> = std::result::Result<T, Invalid>;
+pub(super) type Check<T> = std::result::Result<T, Invalid>;
 
 /// Why a body is invalid, as the parser finds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Invalid {
+pub(super) enum Invalid {
     /// The values run past the end of the body, or of the array that they're in.
     OutOfBounds,
     /// Bytes are left after the values.
