@@ -312,10 +312,11 @@
 //! the `NameAcquired` signals of a name that it waits in the queue for, or that the bus may put it
 //! back in the queue of, and that of the `NameLost` signals of one that it lets another connection
 //! take, as it does unless told otherwise (`Builder::allow_name_replacements`). Those are the
-//! streams that the connection has as it stops reading, which then end
-//! ([Who gets each message](#who-gets-each-message)), so the rule of one
-//! that your program drops once it ended goes over all the same, with the hand-over that stopped
-//! the connection or, where that one fails, with a later one. The connection that goes on holds the
+//! streams that the connection has as it stops reading for a hand-over, or comes to the end of the
+//! input, as it does where the bus closed its end. The connection notes the rules of those streams
+//! first, and only then ends them ([Who gets each message](#who-gets-each-message)), so your
+//! program may drop a stream once it ended: its rule goes over all the same, with the first
+//! hand-over that commits from then on, after any that fail. The connection that goes on holds the
 //! signals that come in for each of those rules, the latest of them, up to as many as the queue of
 //! the streams for the rule had room for, until it makes a stream for the same rule, as the stream
 //! of a proxy for the same signals is, and as the build makes for each name. The first such stream
@@ -1124,9 +1125,8 @@ impl Connection {
         for name in names {
             rules.extend(self.request_name_in_place(name, flags).await?);
         }
-        // Only once the connection has all of its names, as a call that removes a rule holds the
-        // connection until the bus answers: where a name fails, the build drops the connection, and
-        // the bus removes the rules along with it.
+        // Only once the connection has all of its names: where a name fails, the build closes the
+        // connection, and the bus removes the rules along with it.
         for rule in rules {
             self.queue_remove_match(rule);
         }
@@ -1195,13 +1195,12 @@ impl Connection {
     /// have, which is harmless.
     ///
     /// A rule that the connection counts streams for, but that nothing watched, is one of the
-    /// others, such as a rule of the signals of a name that the connection doesn't watch, which
-    /// [`Connection::request_name_with_flags`] adds and never removes, or that of the owner of the
-    /// name of a proxy with no stream. A stream that goes once the connection was asked to stop
-    /// reading still counts ([`Connection::remove_match`]), as one that the stop ends and that its
-    /// program then drops, so a hand-over that goes on from one that failed once the connection
-    /// stopped carries over the rules that were watched as it stopped, whether their streams are
-    /// gone since or not.
+    /// others, such as a rule of the signals of a name that the connection let go of, whose removal
+    /// the stop came before, or that of the owner of the name of a proxy with no stream. A stream
+    /// that goes once the connection was asked to stop reading, or once its reader came to the end
+    /// of the input, still counts ([`Connection::remove_match`]): the reader noted the rules that
+    /// were `watched` before it ended the streams, and the first hand-over that commits from then
+    /// on, after any that fail, carries those over, whether their streams are gone since or not.
     ///
     /// A rule that is carried over is not removed even the times that the bus may have it to
     /// spare, as the bus removes a rule by what it matches, and a removal of a spare that the bus
@@ -1337,8 +1336,8 @@ impl Connection {
             // A peer-to-peer connection has its names to itself, and no signal changes the status
             // of a name that the connection owns and lets no other connection take.
             let watch = if self.is_bus() && status.can_change(flags) {
-                let signals =
-                    NameSignals::new(&name, flags, |rule| self.take_over_signals(rule)).await?;
+                let take_over = |rule| self.take_over_signals(rule);
+                let signals = NameSignals::new(self, &name, flags, take_over).await?;
 
                 self.watch_name(&name, flags, status, signals, from)
             } else {
@@ -1392,8 +1391,8 @@ pub(super) struct AtBus {
     /// connection took over: a hand-over carries such a rule over to the connection that goes on,
     /// where the queue still had a subscriber as the connection stopped reading, whether a signal
     /// came in for it or not, with as much room as the queue has then, and removes the others. A
-    /// stream that goes once the connection was asked to stop reading leaves it to the hand-over
-    /// ([`Connection::remove_match`]).
+    /// stream that goes once the connection was asked to stop reading, or its reader came to the
+    /// end of the input, leaves it to the hand-over ([`Connection::remove_match`]).
     held: Option<InactiveReceiver<Result<Message>>>,
     /// The queue of a rule that the connection took over and has no stream for yet, which holds
     /// the signals that came in for it since, for the first stream for it to yield.
@@ -2510,7 +2509,7 @@ impl StopStatus {
 
     /// Whether the reader stopped, or came to the end of the input, and left the connection what
     /// it read: either way, it ended every stream of the connection first.
-    fn ended_streams(&self) -> bool {
+    pub(super) fn ended_streams(&self) -> bool {
         matches!(
             *self
                 .reader_end
@@ -3550,6 +3549,58 @@ mod tests {
                     assert!(stream.next().await.is_none(), "{case}");
                 }
             }
+        });
+    }
+
+    /// A connection whose bus closed its end, once it sent a last message, is handed over with its
+    /// names and the rules of their signals, though the streams of those signals ended along with
+    /// the input, and the removals of their rules that they queue as they go may run before the
+    /// hand-over: a removal of a rule once the input ended leaves the rule to the hand-over, as one
+    /// once the connection was asked to stop reading does. A connection that takes over through
+    /// the record of the hand-over, which holds no name without those rules, yields the message,
+    /// then comes to the same end.
+    #[test]
+    #[timeout(15000)]
+    fn a_connection_whose_bus_closed_its_end_is_handed_over_with_its_names() {
+        under_every_runtime(|runtime| async move {
+            let (bus, ours) = over_a_socket_pair(&runtime).await;
+            let bus_conn = Connection::from(&bus);
+            let held = HeldName {
+                name: WellKnownName::from_static_str_unchecked("org.zbus.Kept"),
+                flags: RequestNameFlags::default(),
+                status: NameStatus::Owner,
+            };
+            let mut handover = handover(HandoverSocket::UnixStream(ours), false);
+            handover.names = vec![held.clone()];
+            handover.rules = rules_of(&handover.names);
+            let stream = Builder::handover(handover)
+                .on_runtime(&runtime)
+                .build_message_stream()
+                .await
+                .unwrap();
+            let conn = Connection::from(&stream);
+            let last = signal(1);
+
+            bus_conn.send(&last).await.unwrap();
+            bus_conn.close().await.unwrap();
+            conn.closed().await;
+            // As the removal that the stream of the `NameLost` signals of the name queues as it
+            // goes, before the hand-over.
+            let _ = conn.remove_match(name_rule("NameLost", &held.name)).await;
+            let handover = stream.take_handover().await.unwrap();
+
+            assert_eq!(handover.names, [held]);
+            assert_eq!(handover.rules, rules_of(&handover.names));
+            let handover = through_a_record(handover, 5);
+            let mut stream = Builder::handover(handover)
+                .on_runtime(&runtime)
+                .build_message_stream()
+                .await
+                .unwrap();
+            let received = stream.next().await.unwrap().unwrap();
+            assert_eq!(&received.data()[..], &last.data()[..]);
+            assert_end_of_input(stream.next().await.unwrap());
+            assert!(stream.next().await.is_none(), "the stream outlived its end");
         });
     }
 
@@ -6434,14 +6485,7 @@ mod tests {
                         .await
                         .unwrap()
                 },
-                async {
-                    // The hand-over removes the rule that nothing watches the name through any
-                    // more, that of its `NameAcquired` signals, as the request asks not to queue.
-                    let removal = answer(&mut bus, "RemoveMatch").await;
-                    let removed = removal.body().deserialize::<String>().unwrap();
-                    assert_eq!(removed, name_rule("NameAcquired", &name).to_string());
-                    answer_request(&mut bus, RequestNameReply::PrimaryOwner).await;
-                },
+                answer_request(&mut bus, RequestNameReply::PrimaryOwner),
             )
             .await;
             assert_eq!(next.name_status(&name).await, Some(NameStatus::Owner));
@@ -6550,7 +6594,7 @@ mod tests {
             // signals alone.
             let flags = RequestNameFlags::default();
             let (signals, _) = futures_util::future::join(
-                NameSignals::new(&name, flags, |rule| conn.add_match(rule, None)),
+                NameSignals::new(&conn, &name, flags, |rule| conn.add_match(rule, None)),
                 answer(&mut bus, "AddMatch"),
             )
             .await;
@@ -6809,11 +6853,11 @@ mod tests {
     /// The hand-over carries the match rules of the signals of a name over while the connection
     /// watches them, as it stops reading: that of the `NameAcquired` signals while it waits in the
     /// queue for the name, or may be put back there, and that of the `NameLost` signals while it
-    /// lets another connection take the name from it. It removes the others that the request of the
-    /// name added, such as those of a name that the connection didn't get, or let go of, or that
-    /// nothing can take from it. A request adds the rule of the `NameAcquired` signals unless it
-    /// asks not to queue, and that of the `NameLost` ones where it lets another connection take the
-    /// name.
+    /// lets another connection take the name from it. A request adds the rule of the `NameAcquired`
+    /// signals unless it asks not to queue, and that of the `NameLost` ones where it lets another
+    /// connection take the name, and the connection removes those of them that it doesn't watch
+    /// the name through, such as those of a name that it didn't get, or let go of, or that nothing
+    /// can take from it, so the hand-over has none of them to remove.
     #[test]
     #[timeout(15000)]
     fn the_rules_of_a_name_go_on_while_the_connection_watches_it() {
@@ -6889,14 +6933,29 @@ mod tests {
                         })
                         .await;
                     assert!(released.unwrap(), "{case}");
-                    // The task that watched the name goes with it, as its runtime drops it, with
-                    // what it watched the name through, which may be later.
-                    for (rule, _) in &added {
-                        while conn.inner.subscriptions.lock().await[*rule]
-                            .1
-                            .receiver_count()
-                            > 0
-                        {
+                }
+                let (mut kept_on, mut let_go) = (Vec::new(), Vec::new());
+                for (member, rule) in members.iter().zip(&rules) {
+                    if carried.contains(member) {
+                        kept_on.push(rule.to_string());
+                    } else if added.iter().any(|(added, _)| *added == rule) {
+                        let_go.push(rule.to_string());
+                    }
+                }
+                // The connection removes the others as the task that watched the name goes, which
+                // may be later, or as the name turns out to be one that it doesn't watch.
+                let mut removed = Vec::new();
+                while removed.len() < let_go.len() {
+                    let removal = bus.next().await.unwrap().unwrap();
+                    assert_eq!(removal.header().member().unwrap(), "RemoveMatch", "{case}");
+                    bus_conn.reply(&removal.header(), &()).await.unwrap();
+                    removed.push(removal.body().deserialize::<String>().unwrap());
+                }
+                removed.sort();
+                assert_eq!(removed, let_go, "{case}");
+                for rule in &rules {
+                    if !carried.contains(&rule.member().unwrap().as_str()) {
+                        while conn.inner.subscriptions.lock().await.contains_key(rule) {
                             ping(&conn, &mut bus, answer).await;
                         }
                     }
@@ -6904,6 +6963,8 @@ mod tests {
 
                 let handover = conn.take_handover().await.unwrap();
 
+                let kept = &handover.unwritten.kept;
+                assert!(kept.is_empty(), "{case}: {} rules removed", kept.len());
                 let mut held: Vec<String> = handover
                     .rules
                     .iter()
@@ -6913,26 +6974,7 @@ mod tests {
                     })
                     .collect();
                 held.sort();
-                let mut removed: Vec<String> = handover
-                    .unwritten
-                    .kept
-                    .iter()
-                    .map(|removal| {
-                        assert_eq!(removal.header().member().unwrap(), "RemoveMatch", "{case}");
-                        removal.body().deserialize::<String>().unwrap()
-                    })
-                    .collect();
-                removed.sort();
-                let (mut kept_on, mut let_go) = (Vec::new(), Vec::new());
-                for (member, rule) in members.iter().zip(&rules) {
-                    if carried.contains(member) {
-                        kept_on.push(rule.to_string());
-                    } else if added.iter().any(|(added, _)| *added == rule) {
-                        let_go.push(rule.to_string());
-                    }
-                }
                 assert_eq!(held, kept_on, "{case}");
-                assert_eq!(removed, let_go, "{case}");
                 // So does the name, as the connection has it.
                 let has = (!released && reply != taken).then(|| HeldName {
                     name: name.clone(),
@@ -8079,8 +8121,10 @@ mod tests {
     /// and then fails with `Error::NameTaken`: where the name keeps another owner, and where the
     /// bus never answers the request for the name, or, for a name that has another owner, the call
     /// that adds the rule of the signals that the build waits for. It leaves that rule for the bus
-    /// to remove along with the connection, as a call that removes it would hold the connection
-    /// until the bus answers, so the bus finds the connection closed as the build fails.
+    /// to remove along with the connection, and closes the connection as it fails, which the call
+    /// that removes the rule of the `NameLost` signals of a name whose request it gave up on would
+    /// hold until the bus answers otherwise: the bus, which answers no such call once it withheld
+    /// one, finds the connection closed as the build fails.
     #[cfg(feature = "tokio")]
     #[tokio::test(start_paused = true)]
     #[timeout(15000)]
@@ -8104,11 +8148,15 @@ mod tests {
             // The bus answers that the name has another owner, which keeps it, and every other
             // call, but those of the `withheld` method, of which it answers no request for the
             // name, and no call that adds the rule of the `NameOwnerChanged` signals of the name,
-            // until it finds the connection closed.
+            // until it finds the connection closed, and those that remove a rule once it withheld
+            // a call.
             let answering = async {
                 let mut unanswered = Vec::new();
                 while let Some(Ok(msg)) = bus.next().await {
                     let member = msg.header().member().unwrap().to_string();
+                    if member == "RemoveMatch" && !unanswered.is_empty() {
+                        continue;
+                    }
                     let withholds = match member.as_str() {
                         "AddMatch" => msg
                             .body()
@@ -8124,7 +8172,9 @@ mod tests {
                     }
                     let reply = Message::method_return(&msg.header());
                     let reply = match member.as_str() {
-                        "AddMatch" => reply.build(&()),
+                        // Removals are of the rules of the `NameLost` signals of the name, which a
+                        // request that the bus refused, or that was given up on, lets go of.
+                        "AddMatch" | "RemoveMatch" => reply.build(&()),
                         "RequestName" => reply.build(&crate::fdo::RequestNameReply::Exists),
                         _ => panic!("unexpected call to {member}"),
                     };
@@ -8149,10 +8199,10 @@ mod tests {
     }
 
     /// A build that connects afresh in place of a connection that was handed over removes the rules
-    /// of the signals that it waited for only once it has all of its names, as a call that removes
-    /// one holds the connection until the bus answers: where the bus gives the build its first name
-    /// once its owner changed, and answers nothing after, the build fails, and the bus finds the
-    /// connection closed.
+    /// of the signals that it waited for only once it has all of its names: where the bus gives the
+    /// build its first name once its owner changed, and answers nothing after, the build fails, and
+    /// the bus finds the connection closed, and gets no call that removes the rule that the build
+    /// waited for the first name with.
     #[cfg(feature = "tokio")]
     #[tokio::test(start_paused = true)]
     #[timeout(15000)]
@@ -8185,7 +8235,9 @@ mod tests {
                 }
                 let reply = Message::method_return(&msg.header());
                 let reply = match member.as_str() {
-                    "AddMatch" => reply.build(&()),
+                    // Removals are of the rule of the `NameLost` signals of the first name, which
+                    // the request that the bus refused lets go of.
+                    "AddMatch" | "RemoveMatch" => reply.build(&()),
                     "RequestName" => {
                         requests += 1;
                         named = requests > 1;
@@ -8228,7 +8280,8 @@ mod tests {
                 .name("org.zbus.Test.Name")
                 .build();
             // The bus answers every call, and gives the name as it is asked for it again, as its
-            // owner changed in between, until a call removes a rule.
+            // owner changed in between, until a call removes the rule of the `NameOwnerChanged`
+            // signals of the name.
             let answering = async {
                 let (mut added, mut requests) = (Vec::new(), 0);
                 loop {
@@ -8251,7 +8304,12 @@ mod tests {
                             reply.build(&answer)
                         }
                         "RemoveMatch" => {
-                            return (added, msg.body().deserialize::<String>().unwrap());
+                            let removed = msg.body().deserialize::<String>().unwrap();
+                            if removed.contains("member='NameOwnerChanged'") {
+                                return (added, removed);
+                            }
+
+                            reply.build(&())
                         }
                         member => panic!("unexpected call to {member}"),
                     };
@@ -8261,7 +8319,6 @@ mod tests {
             let (built, (added, removed)) = futures_util::future::join(building, answering).await;
 
             let _conn = built.unwrap();
-            assert!(removed.contains("member='NameOwnerChanged'"), "{removed}");
             assert!(added.contains(&removed), "{added:?}");
         });
     }
@@ -10407,10 +10464,10 @@ mod tests {
         }
     }
 
-    /// Takes the next message that the bus that `bus` plays gets, a request of a name, and answers
-    /// it with `reply`.
+    /// Takes the next call that the bus that `bus` plays gets, a request of a name, and answers it
+    /// with `reply`, as [`next_call`] has it.
     async fn answer_request(bus: &mut MessageStream, reply: RequestNameReply) {
-        let request = bus.next().await.unwrap().unwrap();
+        let request = next_call(bus).await;
         assert_eq!(request.header().member().unwrap(), "RequestName");
         Connection::from(&*bus)
             .reply(&request.header(), &(reply as u32))
@@ -10418,10 +10475,10 @@ mod tests {
             .unwrap();
     }
 
-    /// Takes the next message that the bus that `bus` plays gets, a call to its method `member`,
-    /// and answers it. Gives the call.
+    /// Takes the next call that the bus that `bus` plays gets, a call to its method `member`, and
+    /// answers it, as [`next_call`] has it. Gives the call.
     async fn answer(bus: &mut MessageStream, member: &str) -> Message {
-        let call = bus.next().await.unwrap().unwrap();
+        let call = next_call(bus).await;
         assert_eq!(call.header().member().unwrap(), member);
         Connection::from(&*bus)
             .reply(&call.header(), &())
@@ -10429,6 +10486,33 @@ mod tests {
             .unwrap();
 
         call
+    }
+
+    /// The next call that the bus that `bus` plays gets, but for those that remove the rule of the
+    /// `NameAcquired` or `NameLost` signals of a name, which it answers on the way: a connection
+    /// removes those as a name goes, or as nothing can change it any more, once the task that
+    /// watched the name goes, which may be later.
+    async fn next_call(bus: &mut MessageStream) -> Message {
+        loop {
+            let call = bus.next().await.unwrap().unwrap();
+            if !removes_a_name_rule(&call) {
+                return call;
+            }
+            Connection::from(&*bus)
+                .reply(&call.header(), &())
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Whether `call` removes the rule of the `NameAcquired` or `NameLost` signals of a name.
+    fn removes_a_name_rule(call: &Message) -> bool {
+        call.header().member().is_some_and(|m| m == "RemoveMatch")
+            && call.body().deserialize::<&str>().is_ok_and(|rule| {
+                ["NameAcquired", "NameLost"]
+                    .iter()
+                    .any(|member| rule.contains(&format!("member='{member}'")))
+            })
     }
 
     /// The match rule of the signal `member` of the bus about `name`.

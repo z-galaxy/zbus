@@ -1211,16 +1211,16 @@ impl Connection {
 
     pub(crate) async fn remove_match(&self, rule: OwnedMatchRule) -> Result<bool> {
         use std::collections::hash_map::Entry;
-        // The rules of a connection that a hand-over asked to stop reading, or that was handed
-        // over, as one whose peer closed its end is without being asked, are the hand-over's to
-        // carry over or remove, by the streams that the connection had as it stopped: a stream
-        // that the stop ends, and that its program then drops, is one of those. Nor does this
-        // wait for the lock, which a call that adds a rule and that was given up on may hold for
-        // good.
+        // The rules of a connection that a hand-over asked to stop reading, or whose reader came
+        // to the end of the input, as where its peer closed its end, or that was handed over, are
+        // the hand-over's to carry over or remove, by the streams that the connection had as its
+        // reader ended: a stream that the stop or the end of the input ends, and that its program
+        // or the task that watched a name then drops, is one of those. Nor does this wait for the
+        // lock, which a call that adds a rule and that was given up on may hold for good.
         #[cfg(all(target_os = "linux", feature = "handover"))]
         {
             let stop = &self.inner.socket_status.stop;
-            if stop.asked() || stop.handed_over() {
+            if stop.asked() || stop.ended_streams() || stop.handed_over() {
                 return Ok(false);
             }
         }

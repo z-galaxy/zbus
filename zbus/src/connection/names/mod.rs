@@ -203,8 +203,10 @@ impl Connection {
 
         // Taken from before the call on, so that the task that watches the name misses none of
         // the signals that come in after the reply.
-        let signals =
-            NameSignals::new(&well_known_name, flags, |rule| self.add_match(rule, None)).await?;
+        let signals = NameSignals::new(self, &well_known_name, flags, |rule| {
+            self.add_match(rule, None)
+        })
+        .await?;
         let request = self.bus_call("RequestName", &(well_known_name.clone(), flags))?;
         let requesting = self.register_for_reply(&request)?;
         if had == Some(NameStatus::Requeued) && flags.contains(RequestNameFlags::DO_NOT_QUEUE) {
@@ -461,7 +463,8 @@ pub(super) struct RegisteredName {
     /// or has on a peer-to-peer connection, has the default one.
     replied_at: message::Sequence,
     /// The task that watches the name for the signals that change its status, if any can
-    /// ([`Connection::watch_name`]), held for the name to end it as it goes.
+    /// ([`Connection::watch_name`]), held for the name to end it as it goes, which removes the
+    /// rules of those signals.
     _watch: Option<Task<()>>,
 }
 
@@ -512,21 +515,23 @@ impl NameStatus {
 }
 
 /// The streams of the signals of the bus that can change the status of a well-known name of the
-/// connection ([`Connection::watch_name`]), through the match rules of those signals.
+/// connection ([`Connection::watch_name`]), through the match rules of those signals, which go
+/// with the streams.
 pub(super) struct NameSignals {
     /// The `NameAcquired` signals of the name.
-    acquired: Option<Receiver<Result<Message>>>,
+    acquired: Option<RuleStream>,
     /// The `NameLost` signals of the name.
-    lost: Option<Receiver<Result<Message>>>,
+    lost: Option<RuleStream>,
 }
 
 impl NameSignals {
-    /// The streams for `name`, which the connection requests with `flags`, out of those that
-    /// `stream` gives for the rules of the signals: that of the `NameAcquired` signals of the name,
-    /// unless the connection never waits in the queue of the name
-    /// ([`RequestNameFlags::DO_NOT_QUEUE`]), and that of its `NameLost` signals, where the
-    /// connection lets another connection take the name ([`RequestNameFlags::ALLOW_REPLACEMENT`]).
+    /// The streams for `name`, which `conn` requests with `flags`, out of those that `stream` gives
+    /// for the rules of the signals: that of the `NameAcquired` signals of the name, unless the
+    /// connection never waits in the queue of the name ([`RequestNameFlags::DO_NOT_QUEUE`]), and
+    /// that of its `NameLost` signals, where the connection lets another connection take the name
+    /// ([`RequestNameFlags::ALLOW_REPLACEMENT`]).
     pub(super) async fn new<S, F>(
+        conn: &Connection,
         name: &WellKnownName<'_>,
         flags: RequestNameFlags,
         stream: S,
@@ -538,10 +543,16 @@ impl NameSignals {
         let acquired = if flags.contains(RequestNameFlags::DO_NOT_QUEUE) {
             None
         } else {
-            Some(stream(name_signal_rule("NameAcquired", name)?).await?)
+            let rule = name_signal_rule("NameAcquired", name)?;
+            let receiver = stream(rule.clone()).await?;
+
+            Some(RuleStream::new(conn, rule, receiver))
         };
         let lost = if flags.contains(RequestNameFlags::ALLOW_REPLACEMENT) {
-            Some(stream(name_signal_rule("NameLost", name)?).await?)
+            let rule = name_signal_rule("NameLost", name)?;
+            let receiver = stream(rule.clone()).await?;
+
+            Some(RuleStream::new(conn, rule, receiver))
         } else {
             None
         };
@@ -563,10 +574,10 @@ impl Stream for NameSignals {
         let this = self.get_mut();
         let mut pending = false;
         for signals in [&mut this.acquired, &mut this.lost] {
-            let Some(receiver) = signals else {
+            let Some(stream) = signals else {
                 continue;
             };
-            match Pin::new(receiver).poll_next(cx) {
+            match Pin::new(&mut stream.receiver).poll_next(cx) {
                 // Not to be polled again.
                 Poll::Ready(None) => *signals = None,
                 Poll::Ready(signal) => return Poll::Ready(signal),
@@ -578,6 +589,35 @@ impl Stream for NameSignals {
             Poll::Pending
         } else {
             Poll::Ready(None)
+        }
+    }
+}
+
+/// A stream of the signals of a match rule of a connection that removes the rule as it goes, as a
+/// `MessageStream` does. Unlike one, it holds the connection weakly, as the tasks that watch the
+/// names of the connection read such streams, and the connection holds those tasks.
+struct RuleStream {
+    receiver: Receiver<Result<Message>>,
+    rule: OwnedMatchRule,
+    conn: WeakConnection,
+}
+
+impl RuleStream {
+    /// The stream of `receiver`, which `conn` gave for `rule`.
+    fn new(conn: &Connection, rule: OwnedMatchRule, receiver: Receiver<Result<Message>>) -> Self {
+        Self {
+            receiver,
+            rule,
+            conn: WeakConnection::from(conn),
+        }
+    }
+}
+
+impl Drop for RuleStream {
+    fn drop(&mut self) {
+        // A connection that is gone took its rules with it.
+        if let Some(conn) = self.conn.upgrade() {
+            conn.queue_remove_match(self.rule.clone());
         }
     }
 }

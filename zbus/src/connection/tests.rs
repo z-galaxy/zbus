@@ -364,6 +364,11 @@ fn a_replaced_owner_of_a_name_queues_for_it_unless_told_not_to() {
             // The bus answers that it released the name, from its queue or not.
             assert_eq!(conn.release_name(&name).await.unwrap(), queues);
             assert_eq!(status().await, None);
+            // Nor does the connection keep the rules that it watched the name through, which the
+            // task that watched the name removes as it goes, which may be later.
+            while has_name_rules(&conn, &name).await {
+                round_trip(&conn).await;
+            }
         }
     });
 }
@@ -421,6 +426,9 @@ fn a_replaced_owner_of_a_name_requests_it_from_the_bus() {
         let requested = conn.request_name(&name).await;
         assert!(matches!(requested, Err(crate::Error::NameTaken)));
         assert_eq!(status().await, None);
+        while has_name_rules(&conn, &name).await {
+            round_trip(&conn).await;
+        }
         // Nor does it get the name once the other lets go of it, as the bus took it out of the
         // queue, as dbus-daemon and dbus-broker do. busd 0.8 keeps it there, and gives it the name,
         // of which the connection takes no notice (https://github.com/z-galaxy/busd/issues/525).
@@ -428,6 +436,17 @@ fn a_replaced_owner_of_a_name_requests_it_from_the_bus() {
         round_trip(&conn).await;
         assert_eq!(status().await, None);
     });
+}
+
+/// Whether `conn` has the match rule of the `NameAcquired` or `NameLost` signals of `name`.
+#[cfg(any(feature = "default-rt", feature = "tokio"))]
+async fn has_name_rules(conn: &super::Connection, name: &crate::names::WellKnownName<'_>) -> bool {
+    let subscriptions = conn.inner.subscriptions.lock().await;
+
+    ["NameAcquired", "NameLost"].into_iter().any(|member| {
+        let rule = super::names::name_signal_rule(member, name).unwrap();
+        subscriptions.contains_key(&rule)
+    })
 }
 
 /// Has `conn` call the bus and waits for the reply, which comes in after whatever the bus sent

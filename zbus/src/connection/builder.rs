@@ -1025,17 +1025,32 @@ impl<'a> Builder<'a> {
         if settled == Some(Settled::TakesOver) {
             conn.write_left();
         }
-        #[cfg(all(target_os = "linux", feature = "handover"))]
-        if settled == Some(Settled::Afresh) {
-            conn.request_names_in_place(self.names, self.request_name_flags)
-                .await?;
+        let (names, flags) = (self.names, self.request_name_flags);
+        let requesting = async {
+            #[cfg(all(target_os = "linux", feature = "handover"))]
+            if settled == Some(Settled::Afresh) {
+                return conn.request_names_in_place(names, flags).await;
+            }
+            for name in names {
+                conn.request_name_with_flags(name, flags).await?;
+            }
 
-            return Ok((conn, msg_receiver));
+            Ok(())
+        };
+        // Closed rather than let go of where the build fails as it requests the names, or its
+        // future is dropped then, as the call that removes the rule of the signals of a name that
+        // the build gave up on holds the connection until the bus answers, which a bus that
+        // stopped answering never does. A drop can only leave the close to a task, which runs
+        // only while something runs the runtime of the connection, so a build that fails awaits
+        // the close itself, with the guard armed until it's done.
+        let closing = CloseOnDrop(Some(conn.clone()));
+        if let Err(e) = requesting.await {
+            let _ = conn.close().await;
+            closing.disarm();
+
+            return Err(e);
         }
-        for name in self.names {
-            conn.request_name_with_flags(name, self.request_name_flags)
-                .await?;
-        }
+        closing.disarm();
 
         Ok((conn, msg_receiver))
     }
@@ -1406,6 +1421,30 @@ impl<'a> Builder<'a> {
         };
 
         Ok((split, guid, authenticated))
+    }
+}
+
+/// Closes its connection as it goes, unless disarmed ([`CloseOnDrop::disarm`]).
+struct CloseOnDrop(Option<Connection>);
+
+impl CloseOnDrop {
+    /// Lets go of the connection without closing it.
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        let Some(conn) = self.0.take() else {
+            return;
+        };
+        let runtime = conn.runtime().clone();
+        // In a task of its own, as the close waits for the write under way, if any.
+        let close = async move {
+            let _ = conn.close().await;
+        };
+        runtime.spawn("Close connection", close).detach();
     }
 }
 

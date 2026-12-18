@@ -8,19 +8,22 @@ use std::{
 };
 
 use futures_lite::future::poll_once;
-use futures_util::{StreamExt, future::join};
+use futures_util::{
+    StreamExt,
+    future::{Either, join, select},
+};
 use ntest::timeout;
 use test_log::test;
 
 use super::{NameSignals, NameStatus, RegisteredName};
 use crate::{
-    Connection, Guid, Message, MessageStream, OwnedMatchRule,
+    Connection, Error, Guid, Message, MessageStream, OwnedMatchRule,
     connection::{
         Builder,
         socket::{Channel, ReadHalf},
         test_utils::{BIG_CAP, CAP, ping, taken_in, to_a_bus_over_a_half_of_your_own},
     },
-    fdo::{RequestNameFlags, RequestNameReply},
+    fdo::{ReleaseNameReply, RequestNameFlags, RequestNameReply},
     message::Sequence,
     names::WellKnownName,
     runtime::{
@@ -246,7 +249,9 @@ fn a_task_that_watched_a_name_changes_no_registration_that_took_its_place() {
             // The task that watched the name as the connection owned it, under a registration that
             // the registry no longer holds.
             let (signals, _) = join(
-                NameSignals::new(&name, earlier_flags, |rule| conn.add_match(rule, None)),
+                NameSignals::new(&conn, &name, earlier_flags, |rule| {
+                    conn.add_match(rule, None)
+                }),
                 async {
                     let num_rules = if earlier_flags.contains(RequestNameFlags::DO_NOT_QUEUE) {
                         1
@@ -329,6 +334,170 @@ fn a_stream_for_the_signals_of_a_name_with_room_for_one_holds_no_close_up() {
         bus_conn.close().await.unwrap();
 
         conn.closed().await;
+    });
+}
+
+/// A connection removes the match rules of the signals of a name that it watched the name through
+/// once nothing can change the name any more: as it releases the name, as the bus refuses it the
+/// name, as it loses a name that it asked not to queue for, and as it owns a name that it lets no
+/// other connection take, whether the bus gave it the name at once or once it waited in the queue.
+#[test]
+#[timeout(15000)]
+fn the_rules_of_a_name_go_once_nothing_can_change_it() {
+    under_every_runtime(|runtime| async move {
+        let queueing = RequestNameFlags::ALLOW_REPLACEMENT;
+        let replaceable = RequestNameFlags::default();
+        let unreplaceable = RequestNameFlags::empty();
+        let (acquired, lost) = ("NameAcquired", "NameLost");
+        let owned = || RequestNameReply::PrimaryOwner;
+        for (flags, reply, signal, released, removed) in [
+            (queueing, owned(), None, true, &[acquired, lost][..]),
+            (
+                replaceable,
+                RequestNameReply::Exists,
+                None,
+                false,
+                &[lost][..],
+            ),
+            (replaceable, owned(), Some(lost), false, &[lost][..]),
+            (
+                unreplaceable,
+                RequestNameReply::InQueue,
+                Some(acquired),
+                false,
+                &[acquired][..],
+            ),
+            (unreplaceable, owned(), None, false, &[acquired][..]),
+        ] {
+            let case = format!("{flags:?}, {reply:?}, {signal:?}, released: {released}");
+            let (conn, mut bus) = a_bus(&runtime).await;
+            let name = WellKnownName::from_static_str_unchecked("org.zbus.Watched");
+            let taken = reply == RequestNameReply::Exists;
+            let (requested, _) = join(
+                conn.request_name_with_flags(name.clone(), flags),
+                answer_request(&mut bus, reply),
+            )
+            .await;
+            assert_eq!(requested.is_err(), taken, "{case}: {requested:?}");
+            if let Some(member) = signal {
+                let signal = name_signal(member, &name);
+                Connection::from(&bus).send(&signal).await.unwrap();
+            }
+            if released {
+                let (released, _) = join(conn.release_name(name.clone()), async {
+                    let release = bus.next().await.unwrap().unwrap();
+                    assert_eq!(release.header().member().unwrap(), "ReleaseName");
+                    let reply = ReleaseNameReply::Released as u32;
+                    let bus_conn = Connection::from(&bus);
+                    bus_conn.reply(&release.header(), &reply).await.unwrap();
+                })
+                .await;
+                assert!(released.unwrap(), "{case}");
+            }
+
+            // The task that watched the name removes them as it goes, which may be later.
+            let mut gone = Vec::new();
+            for _ in removed {
+                let removal = answer(&mut bus, "RemoveMatch").await;
+                gone.push(removal.body().deserialize::<String>().unwrap());
+            }
+            gone.sort();
+            let removed: Vec<_> = removed
+                .iter()
+                .map(|member| name_rule(member, &name).to_string())
+                .collect();
+            assert_eq!(gone, removed, "{case}");
+        }
+    });
+}
+
+/// A build that fails on a name, which the bus answers has another owner, closes its connection,
+/// though the bus answers no call after, such as the one that removes the rule of the `NameLost`
+/// signals of the name, which the build lets go of: the bus finds the connection closed.
+#[test]
+#[timeout(15000)]
+fn a_build_that_fails_on_a_name_closes_its_connection() {
+    under_every_runtime(|runtime| async move {
+        let (ours, theirs) = Channel::pair();
+        let guid = Guid::generate();
+        let mut bus = Builder::authenticated_socket(theirs, guid.clone())
+            .on_runtime(&runtime)
+            .p2p()
+            .build_message_stream()
+            .await
+            .unwrap();
+
+        let building = Builder::authenticated_socket(ours, guid)
+            .on_runtime(&runtime)
+            .name("org.zbus.Taken")
+            .build();
+        let answering = async {
+            let mut calls = Vec::new();
+            while let Some(Ok(call)) = bus.next().await {
+                let member = call.header().member().unwrap().to_string();
+                let bus_conn = Connection::from(&bus);
+                match member.as_str() {
+                    "AddMatch" => bus_conn.reply(&call.header(), &()).await.unwrap(),
+                    "RequestName" => {
+                        let reply = RequestNameReply::Exists as u32;
+                        bus_conn.reply(&call.header(), &reply).await.unwrap();
+                    }
+                    _ => (),
+                }
+                calls.push(member);
+            }
+
+            calls
+        };
+        let (built, calls) = join(building, answering).await;
+
+        assert!(matches!(built, Err(Error::NameTaken)), "{built:?}");
+        assert_eq!(calls[..2], ["AddMatch", "RequestName"]);
+    });
+}
+
+/// A build whose future is dropped as it requests a name closes its connection, as one that fails
+/// then does, though the bus answers no call from the request on, such as the one that removes the
+/// rule of the `NameLost` signals of the name, which the build lets go of: the bus finds the
+/// connection closed, rather than have it keep the name that the build got before.
+#[test]
+#[timeout(15000)]
+fn a_build_dropped_as_it_requests_a_name_closes_its_connection() {
+    under_every_runtime(|runtime| async move {
+        let (ours, theirs) = Channel::pair();
+        let guid = Guid::generate();
+        let mut bus = Builder::authenticated_socket(theirs, guid.clone())
+            .on_runtime(&runtime)
+            .p2p()
+            .build_message_stream()
+            .await
+            .unwrap();
+
+        {
+            let building = pin!(
+                Builder::authenticated_socket(ours, guid)
+                    .on_runtime(&runtime)
+                    .name("org.zbus.Granted")
+                    .name("org.zbus.Withheld")
+                    .build()
+            );
+            let answering = pin!(async {
+                answer_request(&mut bus, RequestNameReply::PrimaryOwner).await;
+                answer(&mut bus, "AddMatch").await;
+                let request = bus.next().await.unwrap().unwrap();
+                assert_eq!(request.header().member().unwrap(), "RequestName");
+            });
+            // The future of the build is dropped as the bus holds the reply to the request back.
+            if let Either::Left((built, _)) = select(building, answering).await {
+                panic!("The build ended before the request of the second name: {built:?}");
+            }
+        }
+
+        let mut calls = Vec::new();
+        while let Some(Ok(call)) = bus.next().await {
+            calls.push(call.header().member().unwrap().to_string());
+        }
+        assert!(calls.iter().all(|call| call == "RemoveMatch"), "{calls:?}");
     });
 }
 
