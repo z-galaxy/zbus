@@ -63,7 +63,7 @@ pub mod handover;
 #[cfg(all(target_os = "linux", feature = "handover"))]
 pub(crate) use handover::Handover;
 #[cfg(all(target_os = "linux", feature = "handover"))]
-use handover::{Had, SocketKind, StopStatus};
+use handover::{SocketKind, StopStatus};
 
 #[cfg(feature = "comms")]
 mod socket_reader;
@@ -1580,7 +1580,6 @@ impl Connection {
         already_read: Vec<u8>,
         #[cfg(unix)] already_received_fds: Vec<std::os::fd::OwnedFd>,
         #[cfg(feature = "bus-impl")] validate_bodies: bool,
-        #[cfg(all(target_os = "linux", feature = "handover"))] taken_over: Vec<(Message, Had)>,
     ) {
         let inner = &self.inner;
         #[cfg(all(target_os = "linux", feature = "handover"))]
@@ -1600,16 +1599,6 @@ impl Connection {
             #[cfg(feature = "bus-impl")]
             validate_bodies,
         );
-        #[cfg(all(target_os = "linux", feature = "handover"))]
-        let reader = {
-            // With no message taken over, nobody had any before.
-            if !taken_over.is_empty() {
-                let stop = &inner.socket_status.stop;
-                stop.take_over(taken_over.iter().map(|(_, had)| *had));
-            }
-
-            reader.yielding_first(taken_over)
-        };
         inner
             .socket_reader_task
             .set(reader.spawn(&inner.runtime))

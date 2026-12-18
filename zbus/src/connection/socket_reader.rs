@@ -1,5 +1,3 @@
-#[cfg(all(target_os = "linux", feature = "handover"))]
-use std::collections::VecDeque;
 use std::{
     collections::HashMap,
     io,
@@ -29,7 +27,7 @@ use crate::{
 };
 
 #[cfg(all(target_os = "linux", feature = "handover"))]
-use super::handover::{Had, ReadParts, ReaderEnd, StopStatus, ends_input, stopped_error, watched};
+use super::handover::{ReadParts, ReaderEnd, StopStatus, ends_input, stopped_error, watched};
 use super::socket::ReadHalf;
 #[cfg(all(target_os = "linux", feature = "handover"))]
 use super::socket_write::Prepared;
@@ -48,11 +46,6 @@ pub(crate) struct SocketReader {
     /// Whether the body of each message is checked against its signature as it's received.
     #[cfg(feature = "bus-impl")]
     validate_bodies: bool,
-    /// The messages that a connection that this one took over left unread, oldest first, which
-    /// the reader yields ahead of what it reads off the socket, each to those that are yet to get
-    /// it, which who had it tells.
-    #[cfg(all(target_os = "linux", feature = "handover"))]
-    taken_over: VecDeque<(Message, Had)>,
 }
 
 impl SocketReader {
@@ -76,18 +69,7 @@ impl SocketReader {
             socket_status,
             #[cfg(feature = "bus-impl")]
             validate_bodies,
-            #[cfg(all(target_os = "linux", feature = "handover"))]
-            taken_over: VecDeque::new(),
         }
-    }
-
-    /// The reader, to yield `msgs`, which a connection that this one took over left unread, ahead
-    /// of what it reads off the socket, each to those that are yet to get it.
-    #[cfg(all(target_os = "linux", feature = "handover"))]
-    pub fn yielding_first(mut self, msgs: Vec<(Message, Had)>) -> Self {
-        self.taken_over = msgs.into();
-
-        self
     }
 
     pub fn spawn(self, runtime: &Runtime) -> Task<()> {
@@ -107,10 +89,6 @@ impl SocketReader {
         let mut stop = self.socket_status.stop.listener();
         loop {
             trace!("Waiting for message on the socket..");
-            // The next message is one that the connection took over, if any is left, and who had
-            // it then tells whom it is for. What comes off the socket is for everyone.
-            #[cfg(all(target_os = "linux", feature = "handover"))]
-            let had = self.taken_over.front().map(|(_, had)| *had);
             #[cfg(all(target_os = "linux", feature = "handover"))]
             let Some(msg) = self.read_unless_stopped(&mut stop).await else {
                 return self.stop().await;
@@ -120,14 +98,7 @@ impl SocketReader {
             match &msg {
                 Ok(msg) => {
                     trace!("Message received on the socket: {:?}", msg);
-                    // A reply that the connection took over answers a call of the connection that
-                    // was handed over, which it went to there.
-                    #[cfg(all(target_os = "linux", feature = "handover"))]
-                    let taken_over = had.is_some();
-                    #[cfg(not(all(target_os = "linux", feature = "handover")))]
-                    let taken_over = false;
-                    if !taken_over && matches!(msg.message_type(), Type::MethodReturn | Type::Error)
-                    {
+                    if matches!(msg.message_type(), Type::MethodReturn | Type::Error) {
                         self.dispatch_pending_reply(msg);
                     }
                 }
@@ -139,12 +110,6 @@ impl SocketReader {
 
             let mut senders = self.senders.lock().await;
             for (rule, sender) in &*senders {
-                #[cfg(all(target_os = "linux", feature = "handover"))]
-                if let (Ok(_), Some(had)) = (&msg, had)
-                    && !had.leaves(rule.as_deref())
-                {
-                    continue;
-                }
                 if let Ok(msg) = &msg
                     && let Some(rule) = rule.as_ref()
                 {
@@ -189,7 +154,6 @@ impl SocketReader {
                         Err(e) if stop.is_some() && ends_input(e) => {
                             ReaderEnd::Ended(ReadParts::new(
                                 self.socket.take().expect("the reader ends only once"),
-                                mem::take(&mut self.taken_over),
                                 mem::take(&mut self.already_received_bytes),
                                 mem::take(&mut self.already_received_fds),
                                 watched(&senders),
@@ -258,7 +222,6 @@ impl SocketReader {
         };
         let parts = ReadParts::new(
             self.socket.take().expect("the reader stops only once"),
-            mem::take(&mut self.taken_over),
             mem::take(&mut self.already_received_bytes),
             mem::take(&mut self.already_received_fds),
             watched,
@@ -299,35 +262,20 @@ impl SocketReader {
     async fn read_socket(&mut self) -> crate::Result<Message> {
         self.socket_status.activity_event.notify(usize::MAX);
         let seq = self.prev_seq + 1;
-        // The messages that a connection that this one took over left unread come first, each at
-        // its position among those of this connection.
-        #[cfg(all(target_os = "linux", feature = "handover"))]
-        let taken_over = self
-            .taken_over
-            .pop_front()
-            .map(|(msg, _)| msg.at_position(seq));
-        #[cfg(not(all(target_os = "linux", feature = "handover")))]
-        let taken_over = None;
-        let msg = match taken_over {
-            Some(msg) => msg,
-            None => {
-                // Through the socket itself rather than through the `Box`, whose own
-                // implementation would box the future of the call a second time.
-                let socket = self
-                    .socket
-                    .as_deref_mut()
-                    .expect("the reader reads only until it stops");
-
-                socket
-                    .receive_message(
-                        seq,
-                        &mut self.already_received_bytes,
-                        #[cfg(unix)]
-                        &mut self.already_received_fds,
-                    )
-                    .await?
-            }
-        };
+        // Through the socket itself rather than through the `Box`, whose own implementation would
+        // box the future of the call a second time.
+        let socket = self
+            .socket
+            .as_deref_mut()
+            .expect("the reader reads only until it stops");
+        let msg = socket
+            .receive_message(
+                seq,
+                &mut self.already_received_bytes,
+                #[cfg(unix)]
+                &mut self.already_received_fds,
+            )
+            .await?;
         self.prev_seq = seq;
         #[cfg(feature = "bus-impl")]
         if self.validate_bodies {

@@ -144,75 +144,61 @@
 //!
 //! # How it goes
 //!
-//! 1. Use the connection as any other, for as long as it is yours: serve interfaces on it, make
-//!    calls through it, or take its messages off the stream that [`Builder::build_message_stream`]
-//!    builds along with it, which has had every one of them, from the first.
-//! 2. Once it is time to hand the connection over, stop taking messages off that stream, if you
-//!    take them yourself, and finish what you do with those that you took. The replies and the
+//! 1. Use the connection as any other, for as long as it is yours: serve interfaces on it, and make
+//!    calls through it.
+//! 2. Once it is time to hand the connection over, finish what you do with it. The replies and the
 //!    other messages that you send go out until the hand-over commits. If the methods of your
 //!    interfaces leave work to be done once they returned, such as a signal that is to follow a
 //!    reply, have it follow the response (`ResponseDispatchNotifier::followed_by`): the hand-over
 //!    then waits for it, as for the methods.
-//! 3. Call [`Connection::hand_over`], or [`MessageStream::hand_over`] on that stream, which hands
-//!    the connection over with what the stream didn't yield. It prepares the hand-over, so that no
-//!    send waits for the peer from then on, as [`Connection::prepare_hand_over`] does, which you
-//!    can call yourself as early as you like for the sends meanwhile not to wait either. It has the
-//!    object server take no more method calls, and waits for those that it has under way to be
-//!    answered. Then it stops the connection reading, wherever the peer is in sending a message,
-//!    saves the states of the interfaces that have one, and takes the connection apart, without
-//!    waiting for the peer to take what was sent to it. What it stores is the socket, the messages
-//!    that the connection read and that are yet to be dealt with ([Who gets each
-//!    message](#who-gets-each-message) tells which), what the connection read off the socket after
-//!    them and made no message of yet, what the connection took to send and didn't write, the file
-//!    descriptors that came with all of those, the match rules that its streams hold at a bus, the
-//!    well-known names that it owns or queues for, the states of the interfaces, and what a
-//!    connection that goes on needs to know of this one.
+//! 3. Call [`Connection::hand_over`]. It prepares the hand-over, so that no send waits for the peer
+//!    from then on, as [`Connection::prepare_hand_over`] does, which you can call yourself as early
+//!    as you like for the sends meanwhile not to wait either. It has the object server take no more
+//!    method calls, and waits for those that it has under way to be answered. Then it stops the
+//!    connection reading, wherever the peer is in sending a message, saves the states of the
+//!    interfaces that have one, and takes the connection apart, without waiting for the peer to
+//!    take what was sent to it. What it stores is the socket, the method calls that the object
+//!    server didn't take ([Who gets each message](#who-gets-each-message) tells which), what the
+//!    connection read off the socket after them and made no message of yet, what the connection
+//!    took to send and didn't write, the file descriptors that came with all of those, the match
+//!    rules that its streams hold at a bus, the well-known names that it owns or queues for, the
+//!    states of the interfaces, and what a connection that goes on needs to know of this one.
 //! 4. The next instance takes the hand-over out of the store (zoter's `Store::take_over`), and
 //!    builds the connection that goes on with [`Builder::take_over`], with the interfaces
-//!    (`Builder::serve_at`) and the stream (`build_message_stream`) that the one that was handed
-//!    over had. Its interfaces go on from the states of those. It has the well-known names of the
-//!    other one, and requests only those of the builder (`Builder::name`) that it doesn't have. It
-//!    hands each message of the hand-over to those that are yet to get it before it reads the
-//!    socket on from where the other one stopped, and meanwhile writes what the other one left
-//!    unwritten, ahead of anything that it sends itself. The first stream that it makes for a match
-//!    rule of the hand-over, as that of a proxy is, yields the signals that came in for the rule
-//!    since the hand-over before any later ones ([What a bus keeps](#what-a-bus-keeps)). It can be
-//!    handed over in turn.
+//!    (`Builder::serve_at`) that the one that was handed over had. Its interfaces go on from the
+//!    states of those. It has the well-known names of the other one, and requests only those of the
+//!    builder (`Builder::name`) that it doesn't have. Its object server takes the method calls of
+//!    the hand-over before any that the connection reads off the socket, from where the other one
+//!    stopped, and the connection writes what the other one left unwritten ahead of anything that
+//!    it sends itself. The first stream that it makes for a match rule of the hand-over, as that of
+//!    a proxy is, yields the signals that came in for the rule since the hand-over before any later
+//!    ones ([What a bus keeps](#what-a-bus-keeps)). It can be handed over in turn.
 //!
 //! Nothing that the peer sent is lost on the way, nor anything that was sent to it, and nothing is
 //! written to the socket from the commit of the hand-over until the connection that goes on writes,
 //! so the peer sees nothing but a pause. A peer that doesn't read holds no hand-over up, unless a
 //! [`Connection::flush`] to it is under way ([`Connection::hand_over`] tells more): what it doesn't
 //! take goes on with the hand-over. A peer that closed its end of the connection, such as one that
-//! sent a last message and went, is no exception, even once a send to it failed: what it sent is
-//! handed over, and the connection that goes on comes to its end. For that, the connection keeps
-//! what it read of such a peer and made no message of, the file descriptors that came with it
-//! included, until it is handed over or dropped.
+//! sent a last message and went, is no exception, even once a send to it failed: what it sent goes
+//! where any message goes, and the connection that goes on comes to its end. For that, the
+//! connection keeps what it read of such a peer and made no message of, the file descriptors that
+//! came with it included, until it is handed over or dropped.
 //!
 //! A hand-over does wait for the method calls that the object server has under way, though, for as
 //! long as their methods take, so bound it by a timeout. A hand-over that fails once it has stopped
 //! the connection reading, or that is given up on then, such as by that timeout, leaves the
-//! connection stopped reading, for good, and its object server takes no more method calls. Until it
-//! commits, one through no stream can go again, through a clone of the connection. Once it has
-//! committed, the connection is closed in this process, its clones too, and the next instance takes
-//! over whatever the store kept. One through a stream takes along the messages that the stream was
-//! yet to yield, so no later hand-over of the connection goes through: close the connection then,
-//! which leaves the method calls that the object server didn't take unanswered. A hand-over that
-//! fails before it stops the connection reading, as one through a stream does while the connection
-//! has another stream without a match rule, leaves the connection reading on, for a later one to go
-//! through, but a hand-over through a stream takes the stream along all the same.
-//! [`Connection::hand_over`] and [`MessageStream::hand_over`] tell more.
+//! connection stopped reading, for good, and its object server takes no more method calls. Where
+//! it fails before it commits, the connection can be handed over again, through a clone of it, or
+//! closed, which leaves the method calls that the object server didn't take unanswered. Once a
+//! hand-over has committed, the connection is closed in this process, its clones too, and the next
+//! instance takes over whatever the store kept. A hand-over that fails before it stops the
+//! connection reading leaves the connection reading on. [`Connection::hand_over`] tells more.
 //!
 //! # Who gets each message
 //!
 //! Each message that the connection read is dealt with in this process, or handed over for the
-//! connection that goes on to deal with it, and never both. Which it is depends on who takes the
-//! message:
+//! connection that goes on to deal with it. Which it is depends on who takes the message:
 //!
-//! * The stream that the connection is handed over through, if it is handed over through one, has
-//!   had every message of the connection. Those that it yielded are yours, and those that it is yet
-//!   to yield are handed over, for the stream that `build_message_stream` builds along with the
-//!   connection that goes on.
 //! * The object server answers the method calls that it took, and the others are handed over, for
 //!   the object server that the connection that goes on is built with, which answers them through
 //!   the interfaces that `Builder::serve_at` adds. It takes the method calls one after the other,
@@ -220,20 +206,16 @@
 //!   (`spawn = false`), and takes none from when the hand-over starts, so there can be calls that
 //!   it didn't take.
 //! * Everything else gets each message that the connection read until it stopped, and none of those
-//!   is handed over for it. The streams for match rules, as the streams of proxies are, yield what
-//!   was queued for them, and then end, and so do the streams without one of a connection that is
-//!   handed over through none ([`Connection::hand_over`]). The signals for those match rules that
-//!   come in after go to the streams for the same rules of the connection that goes on ([What a bus
-//!   keeps](#what-a-bus-keeps)). A hand-over through a stream fails where the connection has
-//!   another stream without a match rule, a clone of that stream included, which has the same
-//!   messages ([`MessageStream::hand_over`] tells more). A method call that waits for its reply
-//!   gets it if it came in by then, and fails otherwise, so wait for the calls that matter before
-//!   you hand the connection over.
+//!   is handed over for it. The streams of the connection, those of its proxies included, yield
+//!   what was queued for them, and then end. The signals for their match rules that come in after
+//!   go to the streams for the same rules of the connection that goes on ([What a bus
+//!   keeps](#what-a-bus-keeps)). A method call that waits for its reply gets it if it came in by
+//!   then, and fails otherwise, so wait for the calls that matter before you hand the connection
+//!   over.
 //!
-//! A message that the stream and the object server both take, as each method call is, is handed
-//! over for the one that is yet to get it only, or for both. So a method call that the object
-//! server answered, and that the stream didn't yield, is one that the stream of the connection
-//! that goes on yields, and that its object server doesn't answer again.
+//! A stream of every message of the connection, as one made from it (`MessageStream::from`), yields
+//! the method calls too, those that the hand-over holds included: leave those to the object
+//! server, as the connection that goes on hands them to its object server alone.
 //!
 //! # The state of the interfaces
 //!
@@ -352,12 +334,10 @@
 //! but the connection stopped reading before the answer came, and the hand-over removes the rule
 //! once more.
 //!
-//! [`Builder::build_message_stream`]: super::Builder::build_message_stream
 //! [`Builder::take_over`]: super::Builder::take_over
 //! [`Connection::hand_over`]: crate::Connection::hand_over
 //! [`Connection::flush`]: crate::Connection::flush
 //! [`Connection::prepare_hand_over`]: crate::Connection::prepare_hand_over
-//! [`MessageStream::hand_over`]: crate::MessageStream::hand_over
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -366,7 +346,6 @@ use std::{
     io, iter, mem,
     net::TcpStream,
     num::{NonZeroU32, NonZeroUsize},
-    ops::BitOr,
     os::{
         fd::{AsFd, BorrowedFd, OwnedFd},
         unix::net::UnixStream,
@@ -374,7 +353,7 @@ use std::{
     pin::{Pin, pin},
     str,
     sync::{
-        Arc, Mutex, OnceLock, PoisonError,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::Poll,
@@ -385,11 +364,11 @@ use futures_core::Stream;
 use zoter::{Store, Stored};
 use zruntime::{
     Event, EventListener,
-    broadcast::{InactiveReceiver, Receiver, TryRecvError, channel},
+    broadcast::{InactiveReceiver, Receiver, channel},
 };
 
 use super::{
-    ConnectionInner, MsgBroadcaster,
+    MsgBroadcaster,
     names::{NameSignals, NameStatus, RegisteredName, name_signal_rule},
     socket_write::Unwritten,
 };
@@ -420,12 +399,10 @@ impl Connection {
     /// [`Builder::take_over`], while the clients of a service wait in the bus, which has the
     /// connection as the owner of its names meanwhile. [The module of the
     /// hand-over](crate::connection::handover) shows a D-Bus service that restarts through these
-    /// two, and tells who gets each message that the connection read. This is for a connection
-    /// whose messages its object server, its proxies and its method calls take, as those of a
-    /// service. A connection whose messages you take off the stream that
-    /// [`Builder::build_message_stream`] built along with it is handed over through that stream
-    /// instead, with what the stream is yet to yield ([`MessageStream::hand_over`]). What is said
-    /// here goes for both.
+    /// two, and tells who gets each message that the connection read. This is for the connection
+    /// of a service, whose messages its object server, its proxies and its method calls take: of
+    /// those, the hand-over holds the method calls that the object server didn't take, for the
+    /// object server of the connection that goes on.
     ///
     /// This consumes the connection, as [`Connection::close`] does, and the connection is closed
     /// once it is handed over, whichever clone of it you look at. Where the hand-over fails before
@@ -530,8 +507,8 @@ impl Connection {
     /// A stream of the connection that is full, and that nobody polls, holds all of this up, as
     /// the connection waits for room in it to queue a message there, and reads nothing
     /// meanwhile: the replies that the methods of the calls under way wait for don't come in,
-    /// and the connection doesn't get to stop either. Take the messages off the other streams of
-    /// the connection until they end, or let go of them.
+    /// and the connection doesn't get to stop either. Take the messages off the streams of the
+    /// connection until they end, or let go of them.
     ///
     /// # A peer that closes its end
     ///
@@ -539,10 +516,11 @@ impl Connection {
     /// it sent a last message, fails no hand-over that nothing else fails, whether the connection
     /// comes to it before the hand-over starts or while the hand-over stops the connection reading,
     /// and whether or not a send to the peer failed since, as sends do once the peer receives
-    /// nothing more. The hand-over then hands over what the connection read, part of a message
-    /// included, with the socket. The connection that takes over deals with the messages of what
-    /// was read, then comes to the same end of the socket, and ends as this one would have. A
-    /// connection that ended on anything else isn't handed over: see the errors below.
+    /// nothing more. The hand-over then hands over the method calls that the object server didn't
+    /// take, and the part of a message that the connection read, with the socket. The connection
+    /// that takes over deals with those, then comes to the same end of the socket, and ends as this
+    /// one would have. A connection that ended on anything else isn't handed over: see the errors
+    /// below.
     ///
     /// For that, a connection that comes to that end keeps the part of a message that it read, if
     /// any, and the file descriptors that came in that no message took, until it is handed over or
@@ -583,8 +561,6 @@ impl Connection {
     ///     peer sent: reading the socket failed, a message was invalid, or the runtime dropped the
     ///     task that reads it;
     ///   * it was closed with [`Connection::close`], or it was handed over already;
-    ///   * a hand-over through a stream of the connection stopped it reading before
-    ///     ([`MessageStream::hand_over`] tells why);
     ///   * the kernel dropped file descriptors that came in over the socket, as Linux does where
     ///     the process has as many open as it may: the connection that takes over couldn't tell
     ///     which messages those that come in after them are for. If they were dropped before the
@@ -610,31 +586,17 @@ impl Connection {
     ///   has all of it, and removes what there is of it otherwise, in which case the clients of a
     ///   service see it restart, as without a hand-over.
     ///
-    /// [`Builder::build_message_stream`]: super::Builder::build_message_stream
     /// [`Builder::take_over`]: super::Builder::take_over
     /// [`MessageStream::for_match_rule`]: crate::MessageStream::for_match_rule
-    /// [`MessageStream::hand_over`]: crate::MessageStream::hand_over
     /// [`Store::hand_over`]: zoter::Store::hand_over
     /// [`Store::take_over`]: zoter::Store::take_over
     pub async fn hand_over(self, store: Store) -> Result<Stored> {
-        self.store_hand_over(None, store).await
-    }
-
-    /// Hand this connection over through the queue of a stream, if any, and store the hand-over in
-    /// `store`, as [`Connection::hand_over`] and [`MessageStream::hand_over`] do.
-    ///
-    /// [`MessageStream::hand_over`]: crate::MessageStream::hand_over
-    pub(crate) async fn store_hand_over(
-        &self,
-        queue: Option<&mut Receiver<Result<Message>>>,
-        store: Store,
-    ) -> Result<Stored> {
         // Once the connection is handed over, a hand-over that the store can't take would cost it
         // for nothing.
         if !self.inner.savable {
             return Err(Error::Unsupported);
         }
-        let handover = self.hand_over_through(queue).await?;
+        let handover = self.handover().await?;
         let stored = self
             .inner
             .runtime
@@ -644,32 +606,28 @@ impl Connection {
         Ok(stored)
     }
 
-    /// Hand this connection over through no stream, as [`Connection::hand_over`] does, but for the
-    /// store, for a connection in this process to go on from where it stopped
-    /// ([`Builder::handover`]).
+    /// Hand this connection over, as [`Connection::hand_over`] does, but for the store, for a
+    /// connection in this process to go on from where it stopped ([`Builder::handover`]).
     ///
     /// [`Builder::handover`]: super::Builder::handover
     #[cfg(all(test, feature = "p2p"))]
     pub(crate) async fn take_handover(self) -> Result<Handover> {
-        self.hand_over_through(None).await
+        self.handover().await
     }
 
-    /// Hand this connection over, through the queue of a stream, if any, which goes with the
-    /// stream, whatever comes of the hand-over. These are the steps that [`Connection::hand_over`]
-    /// documents, up to the store.
-    pub(crate) async fn hand_over_through(
-        &self,
-        queue: Option<&mut Receiver<Result<Message>>>,
-    ) -> Result<Handover> {
+    /// Hand this connection over, up to the store: these are the steps that
+    /// [`Connection::hand_over`] documents, but for the last, which stores what this gives.
+    async fn handover(&self) -> Result<Handover> {
         self.ensure_whole().await?;
-        self.claim(queue.is_some())?;
-        // What the hand-over takes off the queue of the stream, oldest first: messages, and the
-        // error that the reader ended on, if it came to the end of the input.
-        let mut taken = VecDeque::new();
-        let mut through = queue.map(|queue| Through {
-            queue,
-            taken: &mut taken,
-        });
+        if !self
+            .inner
+            .socket_status
+            .stop
+            .can_stop
+            .load(Ordering::Acquire)
+        {
+            return Err(Error::Unsupported);
+        }
         // From here on, for good, no send waits for the peer, a send under way included, which
         // lets go of the socket once it is polled again, so that the hand-over doesn't wait for the
         // peer either.
@@ -680,16 +638,9 @@ impl Connection {
             // The connection stops reading once the object server is done with the calls that it
             // has under way, or as soon as the hand-over is given up on, whichever comes first.
             let _stop = StopReading(self);
-            self.finish_calls(&mut through).await;
+            self.finish_calls().await;
         }
-        taking(&mut through, self.stopped()).await;
-        // Nothing more is queued once the reader ended.
-        if let Some(through) = &mut through {
-            through.take_rest();
-            // A stream without a match rule that was made meanwhile may have had what the
-            // hand-over holds.
-            self.inner.socket_status.stop.alone()?;
-        }
+        self.stopped().await;
         // A reader that stopped, or came to the end of the input, ended the streams of the
         // connection, so the task of the object server ends, once it got the calls that were
         // queued for it, all of which it leaves.
@@ -707,8 +658,7 @@ impl Connection {
         self.ensure_not_gone().await?;
         let states = self.save_states().await?;
 
-        self.take_apart(through.map(|through| through.taken), states)
-            .await
+        self.take_apart(states).await
     }
 
     /// Fail as `take_apart` does where the connection was handed over already, was closed
@@ -761,16 +711,15 @@ impl Connection {
     /// Have the object server take no more method calls, for good, and wait for it to be done with
     /// those that it has under way, while the connection reads on, for the replies to the calls
     /// that their methods wait for to come in. The object server leaves the method calls that come
-    /// in meanwhile, and the hand-over takes what is queued on its stream, if it goes through one,
-    /// so that the connection never waits for room to queue a message.
-    async fn finish_calls(&self, through: &mut Option<Through<'_>>) {
+    /// in meanwhile.
+    async fn finish_calls(&self) {
         // A connection with no object server has no calls to wait for, and one that it gets from
         // now on takes none.
         let Some(calls) = self.inner.calls.existing() else {
             return;
         };
         calls.hold();
-        taking(through, calls.idle()).await;
+        calls.idle().await;
     }
 
     /// Fail if a send that was cut off midway left part of a message in the socket, or if the
@@ -791,18 +740,6 @@ impl Connection {
         }
 
         Ok(())
-    }
-
-    /// Claim the connection for a hand-over through a stream, if `through_stream`, unless its
-    /// reader can't stop, or a hand-over through a stream claimed it before, which this hand-over
-    /// then fails on.
-    fn claim(&self, through_stream: bool) -> Result<()> {
-        let stop = &self.inner.socket_status.stop;
-        if !stop.can_stop.load(Ordering::Acquire) {
-            return Err(Error::Unsupported);
-        }
-
-        stop.claim(through_stream)
     }
 
     /// Ask the reader to stop reading the socket, wherever it is in a message.
@@ -844,19 +781,11 @@ impl Connection {
     }
 
     /// Take the connection apart, once its reader stopped or came to the end of the input, with
-    /// `states`, the states that its interfaces saved, with the messages of `taken`, which the
-    /// hand-over took off the stream that it goes through, if any, and those that the object
-    /// server left, ahead of what the reader read, and with the well-known names of the
-    /// connection.
+    /// `states`, the states that its interfaces saved, with the method calls that the object server
+    /// left, ahead of what the reader read, and with the well-known names of the connection.
     ///
-    /// The messages stay in `taken`, and with the object server, unless the connection is handed
-    /// over. An error in `taken` is that which the reader ended on, as it came to the end of the
-    /// input, and goes with them then.
-    async fn take_apart(
-        &self,
-        taken: Option<&mut VecDeque<Result<Message>>>,
-        states: Vec<SavedState>,
-    ) -> Result<Handover> {
+    /// The calls stay with the object server, unless the connection is handed over.
+    async fn take_apart(&self, states: Vec<SavedState>) -> Result<Handover> {
         let inner = &*self.inner;
         let stop = &inner.socket_status.stop;
         // Under the lock that every send, flush, shutdown and hand-over takes. A send over a write
@@ -933,44 +862,16 @@ impl Connection {
 
         let ReadParts {
             half: read_half,
-            queued: taken_over,
             unread_bytes: tail,
             unread_fds: tail_fds,
             watched: _,
         } = parts;
-        // The error that the reader ended on, if any, is no message to hand over. An object server
-        // that ever took calls had every method call that it doesn't leave.
-        let mut left = inner
+        // The object server had every method call that it didn't leave, if it ever took calls.
+        let queued = inner
             .calls
             .existing()
-            .filter(|calls| calls.started())
-            .map(|calls| calls.take_left());
-        // The object server was handed its calls, of those that the connection took over, ahead
-        // of the reader, so it may have left some that the reader is yet to yield.
-        let taken_over = {
-            let mut taken_over = taken_over;
-            if let Some(left) = &mut left
-                && !taken_over.is_empty()
-            {
-                let first = stop.taken_over_len() - taken_over.len() + 1;
-                left_unyielded(&mut taken_over, left, first as u64);
-            }
-
-            taken_over
-        };
-        // Most connections have nothing of either here, and so nothing to sort out.
-        let mut queued = if taken.as_ref().is_none_or(|taken| taken.is_empty())
-            && left.as_ref().is_none_or(VecDeque::is_empty)
-        {
-            Vec::new()
-        } else {
-            let unyielded = taken.map(|taken| taken.drain(..).flatten());
-
-            unread(unyielded, left, |msg| stop.had_before(msg))
-        };
-        // The messages that the reader was yet to yield, of those that the connection took over,
-        // come after those that it yielded, and those had them who had them before.
-        queued.extend(taken_over);
+            .map(|calls| calls.take_left().into())
+            .unwrap_or_default();
         let socket = match duplicate {
             Some((socket, kind)) => {
                 // The runtime stops watching the socket as the halves, and the handle that the
@@ -1118,9 +1019,7 @@ impl Connection {
     ///
     /// It asks for the name first as a build that connects as usual does, with no rule of its own,
     /// as most of the time the name is free by then, or the bus lets this connection take it over
-    /// from the one that was handed over. The stream that the build builds along with the
-    /// connection, if any, so needs no more room than usual for what comes in before the build is
-    /// over, which nothing takes off it meanwhile.
+    /// from the one that was handed over.
     async fn request_name_in_place(
         &self,
         name: WellKnownName<'_>,
@@ -1184,6 +1083,8 @@ impl Connection {
     /// spare, as the bus removes a rule by what it matches, and a removal of a spare that the bus
     /// doesn't have removes the one that it has. Its count goes with it, for a later hand-over to
     /// remove them all once no stream holds the rule.
+    ///
+    /// [`ConnectionInner::rules_at_bus`]: super::ConnectionInner::rules_at_bus
     fn rules_to_hand_over(
         &self,
         watched: &HashSet<OwnedMatchRule>,
@@ -1360,6 +1261,8 @@ impl Connection {
 
 /// What a connection knows of a match rule that the bus may have for it
 /// ([`ConnectionInner::rules_at_bus`]).
+///
+/// [`ConnectionInner::rules_at_bus`]: super::ConnectionInner::rules_at_bus
 #[derive(Debug, Default)]
 pub(super) struct AtBus {
     /// How many times the bus may have the rule.
@@ -1404,21 +1307,19 @@ pub(crate) struct HeldName {
     pub(super) status: NameStatus,
 }
 
-/// A connection taken apart by a hand-over ([`Connection::hand_over`], or
-/// [`MessageStream::hand_over`]), or put back together out of the record that the store kept of it
-/// ([`Restore::restore`]), for the connection that takes over ([`Builder::take_over`]) to go on
-/// from where it stopped. It is the item of the hand-over that zbus stores ([`Save`]). Nothing in
-/// a hand-over changes once it exists.
+/// A connection taken apart by a hand-over ([`Connection::hand_over`]), or put back together out
+/// of the record that the store kept of it ([`Restore::restore`]), for the connection that takes
+/// over ([`Builder::take_over`]) to go on from where it stopped. It is the item of the hand-over
+/// that zbus stores ([`Save`]). Nothing in a hand-over changes once it exists.
 ///
 /// The hand-over of a connection over a socket that zbus doesn't drive, such as a `Channel`, has no
 /// record: its halves can only go on in this process ([`Save::saved_len`]), which zbus's own tests
 /// do through `Builder::handover`.
 ///
-/// What the hand-over holds of what the peer sent is the messages that the stream that the
-/// connection was handed over through didn't yield, and the method calls that its object server
-/// didn't take, each with whether the other of the two had it, then what was read after them and
-/// made no message of yet: whole messages, and the start of one that the peer was in the middle of
-/// sending, which can be as long as the longest message that D-Bus allows (128 MiB).
+/// What the hand-over holds of what the peer sent is the method calls that the object server of the
+/// connection didn't take, then what was read after them and made no message of yet: whole
+/// messages, and the start of one that the peer was in the middle of sending, which can be as long
+/// as the longest message that D-Bus allows (128 MiB).
 ///
 /// What the hand-over holds of what was sent to the peer is the rest of a message that a send was
 /// cut off in the middle of, and the messages that sends kept once the hand-over was prepared
@@ -1439,7 +1340,6 @@ pub(crate) struct HeldName {
 /// [`Builder::take_over`]: super::Builder::take_over
 /// [`Connection::hand_over`]: crate::Connection::hand_over
 /// [`Connection::prepare_hand_over`]: crate::Connection::prepare_hand_over
-/// [`MessageStream::hand_over`]: crate::MessageStream::hand_over
 /// [`Save`]: zoter::Save
 /// [`Save::saved_len`]: zoter::Save::saved_len
 /// [`Restore::restore`]: zoter::Restore::restore
@@ -1463,10 +1363,9 @@ pub(crate) struct Handover {
     /// connection that goes on gives its messages from on, so that a reply to a method call made
     /// before the hand-over isn't taken for the reply to one made after it.
     pub(super) next_serial: NonZeroU32,
-    /// The messages that the connection read and that its stream, its object server or both are
-    /// yet to get, oldest first, with their file descriptors, each with those of the two that had
-    /// it.
-    pub(super) queued: Vec<(Message, Had)>,
+    /// The method calls that the connection read and that its object server didn't take, oldest
+    /// first, with their file descriptors.
+    pub(super) queued: Vec<Message>,
     /// What was read off the socket after them and made no message of yet, from the start of a
     /// message: the tail of what was read.
     pub(super) tail: Vec<u8>,
@@ -1484,11 +1383,10 @@ pub(crate) struct Handover {
 }
 
 impl Handover {
-    /// How many bytes were read off the socket and are handed over: those of the messages that the
-    /// stream of the connection didn't yield, or that its object server didn't take, then whatever
-    /// was read after them.
+    /// How many bytes were read off the socket and are handed over: those of the method calls that
+    /// the object server of the connection didn't take, then whatever was read after them.
     pub(crate) fn unread_len(&self) -> usize {
-        len_of(self.queued()) + self.tail.len()
+        len_of(&self.queued) + self.tail.len()
     }
 
     /// How many bytes the connection took to send and didn't write: the rest of a message that a
@@ -1599,17 +1497,11 @@ impl zoter::Save for Handover {
         record.put(&guid);
         record.put(name.as_bytes());
         record.zeros(layout.header_len - NAME - name.len());
-        for msg in self.queued().chain(kept) {
+        for msg in self.queued.iter().chain(kept) {
             record.put(&(msg.data().len() as u32).to_le_bytes());
             record.put(&(msg.data().fds().len() as u32).to_le_bytes());
         }
-        if layout.features & HAD != 0 {
-            for (_, had) in &self.queued {
-                record.put(&[had.0]);
-            }
-            record.zeros(layout.had_len - self.queued.len());
-        }
-        for msg in self.queued() {
+        for msg in &self.queued {
             record.put(msg.data());
         }
         record.put(&self.tail);
@@ -1691,7 +1583,7 @@ impl zoter::Save for Handover {
         let kept = &self.unwritten.kept;
 
         iter::once(socket)
-            .chain(fds_of(self.queued()))
+            .chain(fds_of(&self.queued))
             .chain(self.tail_fds.iter().map(AsFd::as_fd))
             .chain(fds_of(kept))
             .collect()
@@ -1710,9 +1602,9 @@ impl zoter::Restore for Handover {
     ///
     /// # Errors
     ///
-    /// * [`Error::Unsupported`] for a record that this version of zbus can't read, as one that a
-    ///   later version saved may be, and for the record of a peer-to-peer connection in a build
-    ///   without the `p2p` feature.
+    /// * [`Error::Unsupported`] for a record that this version of zbus can't read, as one that an
+    ///   earlier or a later version saved may be, and for the record of a peer-to-peer connection
+    ///   in a build without the `p2p` feature.
     /// * An I/O error ([`Error::InputOutput`]) of kind `InvalidData` for anything else that is not
     ///   a record that `save` copied, and for a number of file descriptors other than the one that
     ///   it counts.
@@ -1734,8 +1626,9 @@ impl Handover {
         }
         match u16::from_le_bytes(field(record, 8)?) {
             MAJOR => (),
-            major if major > MAJOR => return Err(Error::Unsupported),
-            _ => return Err(malformed()),
+            // No version of the format has the major version 0.
+            0 => return Err(malformed()),
+            _ => return Err(Error::Unsupported),
         }
         let features = u32::from_le_bytes(field(record, 12)?);
         if features & !KNOWN_FEATURES != 0 {
@@ -1779,25 +1672,15 @@ impl Handover {
             }
         };
 
-        // The table, who had each of the messages that were queued, if the record tells, the
-        // inbound bytes, the outbound ones, then the match rules, the states of the interfaces and
-        // the well-known names, each if the record has them, in that order, and each of those but
-        // the table padded to a multiple of 8, up to the end of the record.
+        // The table, the inbound bytes, the outbound ones, then the match rules, the states of the
+        // interfaces and the well-known names, each if the record has them, in that order, and each
+        // of those padded to a multiple of 8, up to the end of the record.
         let table_len = queued
             .checked_add(kept)
             .and_then(|entries| entries.checked_mul(8))
             .ok_or_else(malformed)?;
         let table = bytes(record, header_len, table_len)?;
-        let table_end = header_len + table_len;
-        let (had, had_end) = match features & HAD {
-            0 => (None, table_end),
-            _ => {
-                let (had, end) = section(record, table_end, queued)?;
-
-                (Some(had), end)
-            }
-        };
-        let (mut inbound, inbound_end) = section(record, had_end, inbound)?;
+        let (mut inbound, inbound_end) = section(record, header_len + table_len, inbound)?;
         let (outbound, outbound_end) = section(record, inbound_end, outbound)?;
         let (rules, rules_end) = match features & RULES {
             0 => (Vec::new(), outbound_end),
@@ -1856,17 +1739,11 @@ impl Handover {
             TCP_STREAM => HandoverSocket::TcpStream(TcpStream::from(socket())),
             _ => return Err(malformed()),
         };
-        // A record that doesn't tell who had its messages is one whose messages nobody had.
-        let mut had = had.unwrap_or_default().iter().copied();
         let queued = queued_table
             .as_chunks::<8>()
             .0
             .iter()
-            .map(|entry| {
-                let had = Had::from_record(had.next().unwrap_or(0))?;
-
-                Ok((framed(entry, &mut inbound, &mut fds)?, had))
-            })
+            .map(|entry| framed(entry, &mut inbound, &mut fds))
             .collect::<Result<Vec<_>>>()?;
         let tail = inbound.to_vec();
         let tail_fds: Vec<_> = fds.by_ref().take(tail_fds).collect();
@@ -1917,14 +1794,15 @@ impl Handover {
         let kept = &self.unwritten.kept;
         let tail_fds = self.tail_fds.len();
         let counts = [
-            fd_count_of(self.queued()) + tail_fds + fd_count_of(kept),
+            fd_count_of(&self.queued) + tail_fds + fd_count_of(kept),
             self.queued.len(),
             tail_fds,
             kept.len(),
         ];
         // Each count of the record takes 4 bytes, and so does each of those in its table.
         let mut table = self
-            .queued()
+            .queued
+            .iter()
             .chain(kept)
             .flat_map(|msg| [msg.data().len(), msg.data().fds().len()]);
         if counts
@@ -1967,11 +1845,6 @@ impl Handover {
         Ok(counts)
     }
 
-    /// The messages that the connection read and hands over, oldest first.
-    fn queued(&self) -> impl Iterator<Item = &Message> {
-        self.queued.iter().map(|(msg, _)| msg)
-    }
-
     /// The match rules of the hand-over, as strings, in their order, which the record holds, for
     /// what lays the record out, checks it and writes it to share.
     fn rule_strings(&self) -> Vec<String> {
@@ -1990,20 +1863,15 @@ impl Handover {
         let header_len = (NAME + name).next_multiple_of(8);
         let kept = &self.unwritten.kept;
         let table_len = 8 * (self.queued.len() + kept.len());
-        // Who had each message only takes room in a record if someone had one of them.
-        let (features, had_len) = match self.queued.iter().any(|(_, had)| *had != Had::NONE) {
-            true => (HAD, self.queued.len().next_multiple_of(8)),
-            false => (0, 0),
-        };
-        let inbound = len_of(self.queued()) + self.tail.len();
+        let inbound = len_of(&self.queued) + self.tail.len();
         let outbound = self.unwritten.rest().len() + len_of(kept);
         // The match rules only take room in a record that has some.
         let (features, rules) = match self.rules.is_empty() {
-            true => (features, 0),
+            true => (0, 0),
             false => {
                 let lens: usize = rules.iter().map(String::len).sum();
 
-                (features | RULES, 8 + 12 * self.rules.len() + lens)
+                (RULES, 8 + 12 * self.rules.len() + lens)
             }
         };
         // So do the states.
@@ -2026,7 +1894,6 @@ impl Handover {
         };
         let len = header_len
             + table_len
-            + had_len
             + inbound.next_multiple_of(8)
             + outbound.next_multiple_of(8)
             + rules.next_multiple_of(8)
@@ -2036,7 +1903,6 @@ impl Handover {
         Layout {
             header_len,
             features,
-            had_len,
             inbound,
             outbound,
             rules,
@@ -2060,7 +1926,7 @@ impl fmt::Debug for Handover {
             .field("unread_len", &self.unread_len())
             .field(
                 "unread_fds",
-                &(fd_count_of(self.queued()) + self.tail_fds.len()),
+                &(fd_count_of(&self.queued) + self.tail_fds.len()),
             )
             .field("unwritten_len", &self.unwritten_len())
             .field("unwritten_fds", &fd_count_of(kept))
@@ -2100,159 +1966,12 @@ impl fmt::Debug for HandoverSocket {
 /// connection that was handed over as their owner until it finds its socket closed.
 const NAME_WAIT: Duration = Duration::from_secs(5);
 
-/// The stream that a connection is handed over through: its queue, and what the hand-over took off
-/// it.
-struct Through<'s> {
-    queue: &'s mut Receiver<Result<Message>>,
-    taken: &'s mut VecDeque<Result<Message>>,
-}
-
-impl Through<'_> {
-    /// Wait for `done`, while taking what is queued on the stream off it, oldest first.
-    ///
-    /// Each message taken off makes room for one that the reader waits to queue, so a reader that
-    /// waits for room in the stream gets it, and goes on, or stops: nobody else takes messages off
-    /// the stream now.
-    async fn take_while<F>(&mut self, done: F) -> F::Output
-    where
-        F: Future,
-    {
-        let mut done = pin!(done);
-
-        poll_fn(|cx| {
-            while let Poll::Ready(Some(msg)) = Pin::new(&mut *self.queue).poll_next(cx) {
-                self.taken.push_back(msg);
-            }
-
-            done.as_mut().poll(cx)
-        })
-        .await
-    }
-
-    /// Take what is left on the queue of the stream off it.
-    fn take_rest(&mut self) {
-        loop {
-            match self.queue.try_recv() {
-                Ok(msg) => self.taken.push_back(msg),
-                // As the stream itself would, this goes on from the oldest message still queued.
-                Err(TryRecvError::Overflowed(_)) => continue,
-                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
-            }
-        }
-    }
-}
-
-/// Wait for `done`, while taking what is queued on the stream of `through` off it, if the
-/// hand-over goes through one.
-async fn taking<F>(through: &mut Option<Through<'_>>, done: F) -> F::Output
-where
-    F: Future,
-{
-    match through {
-        Some(through) => through.take_while(done).await,
-        None => done.await,
-    }
-}
-
 /// Asks its connection to stop reading, as it is dropped.
 struct StopReading<'c>(&'c Connection);
 
 impl Drop for StopReading<'_> {
     fn drop(&mut self) {
         self.0.stop_reading();
-    }
-}
-
-/// Take the calls that the reader is yet to yield out of `left`, the calls that the object server
-/// left. They are among `taken_over`, what the reader is yet to yield of the messages that the
-/// connection took over, from the position `first` on: the object server was handed them ahead
-/// of the reader, as calls that it had from then on. They go on from `taken_over`, as calls that
-/// no object server had.
-fn left_unyielded(
-    taken_over: &mut VecDeque<(Message, Had)>,
-    left: &mut VecDeque<Message>,
-    first: u64,
-) {
-    left.retain(|call| {
-        let unyielded = call
-            .recv_position()
-            .get()
-            .checked_sub(first)
-            .and_then(|at| taken_over.get_mut(usize::try_from(at).ok()?));
-        let Some((_, had)) = unyielded else {
-            return true;
-        };
-        *had = had.without(Had::SERVER);
-
-        false
-    });
-}
-
-/// The messages that a connection read and hands over, oldest first, each with who had it:
-/// `unyielded`, which the stream that it is handed over through didn't yield, if it is handed over
-/// through one, and `left`, the method calls that its object server left, if it ever took calls,
-/// each in the order that the connection read them. `had_before` tells who had a message that the
-/// connection took over, its own object server among them if it was handed the message, and
-/// nothing of a message that the connection read itself.
-///
-/// The stream had every message that the connection read, so it yielded those of `left` that are
-/// not in `unyielded`. The object server had none of the calls that it left. Of the others, it
-/// had those that it was handed, and every method call that the connection read itself.
-fn unread(
-    unyielded: Option<impl Iterator<Item = Message>>,
-    left: Option<VecDeque<Message>>,
-    had_before: impl Fn(&Message) -> Option<Had>,
-) -> Vec<(Message, Had)> {
-    let (streamed, served) = (unyielded.is_some(), left.is_some());
-    let mut unyielded = unyielded.into_iter().flatten().peekable();
-    let mut left = left.into_iter().flatten().peekable();
-    let position = |msg: &Message| msg.recv_position();
-    let mut unread = Vec::new();
-    loop {
-        // Whether the stream yielded the message, and whether the object server left it.
-        let (msg, yielded, left_it) =
-            match (unyielded.peek().map(position), left.peek().map(position)) {
-                (None, None) => break,
-                (Some(stream), Some(server)) if stream == server => {
-                    left.next();
-
-                    (unyielded.next(), false, true)
-                }
-                (Some(stream), server) if server.is_none_or(|server| stream < server) => {
-                    (unyielded.next(), false, false)
-                }
-                _ => (left.next(), streamed, true),
-            };
-        let msg = msg.expect("a message that was peeked at");
-        let had = match had_before(&msg) {
-            // One that the connection took over: `before` counts the object server in if it
-            // was handed the message.
-            Some(before) if left_it => before.without(Had::SERVER),
-            Some(before) => before,
-            // One that the connection read itself.
-            None if served && !left_it && msg.message_type() == message::Type::MethodCall => {
-                Had::SERVER
-            }
-            None => Had::NONE,
-        };
-        let had = if yielded { had | Had::STREAM } else { had };
-        unread.push((msg, had));
-    }
-
-    unread
-}
-
-impl ConnectionInner {
-    /// Note that a stream without a match rule was made for the connection, before it gets any
-    /// message: a hand-over through another stream of the connection fails while it is there, or
-    /// if it was made while the hand-over stopped the connection.
-    pub(crate) fn unfiltered_stream_made(&self) {
-        self.socket_status.stop.unfiltered_made();
-    }
-
-    /// Note that a stream without a match rule of the connection was dropped.
-    pub(crate) fn unfiltered_stream_dropped(&self) {
-        self.socket_status.stop.unfiltered_dropped();
     }
 }
 
@@ -2283,10 +2002,6 @@ pub(super) struct StopStatus {
     asked: AtomicBool,
     /// Notified when the connection is asked to stop reading.
     asked_event: Event,
-    /// Whether a hand-over through a stream claimed the connection, and so may have taken messages
-    /// off that stream, which went with it: any later hand-over would miss them, and fails. And
-    /// the streams without a match rule that the connection has.
-    stream: Mutex<Claim>,
     /// Whether the reader still reads, and how it ended if not.
     reader_end: Mutex<ReaderEnd>,
     /// Notified when the reader ends.
@@ -2295,11 +2010,6 @@ pub(super) struct StopStatus {
     /// the connection apart, or failed to, so that hand-overs of the connection at once take those
     /// steps one at a time, and none saves a state once another handed the connection over.
     committing: locks::Mutex<()>,
-    /// Who had each of the messages that the connection took over, which are the first that its
-    /// reader yields, in their order: the connection hands those that it is handed over with on
-    /// as had by them still. The object server that the connection is built with is among them,
-    /// for the method calls that it was handed. It is set before the reader starts.
-    had_before: OnceLock<Box<[Had]>>,
 }
 
 impl StopStatus {
@@ -2308,18 +2018,10 @@ impl StopStatus {
             can_stop: AtomicBool::new(false),
             asked: AtomicBool::new(false),
             asked_event: Event::new(),
-            stream: Mutex::default(),
             reader_end: Mutex::new(ReaderEnd::Reading),
             reader_end_event: Event::new(),
             committing: locks::Mutex::new(()),
-            had_before: OnceLock::new(),
         }
-    }
-
-    /// Note who had each of the messages that the connection takes over, `had`, in the order
-    /// that its reader is to yield them, before it yields anything else.
-    pub(super) fn take_over(&self, had: impl Iterator<Item = Had>) {
-        let _ = self.had_before.set(had.collect());
     }
 
     /// A listener for the connection to be asked to stop reading, if the reader can stop.
@@ -2376,107 +2078,9 @@ impl StopStatus {
             // How it ended first stands. `end` is dropped once the lock is let go of.
             return;
         }
-        // The reader yielded its last message before this, so a stream counted after it gets
-        // none of what it read.
-        {
-            let mut claim = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
-            claim.made_at_stop = Some(claim.made);
-        }
         *slot = end;
         drop(slot);
         self.reader_end_event.notify(usize::MAX);
-    }
-
-    /// Claim the connection for a hand-over through a stream, if `through_stream`, unless a
-    /// hand-over through a stream claimed it before: that one may have taken messages off its
-    /// stream, which went with it, so every later hand-over fails, rather than hand the connection
-    /// over without them. A hand-over through no stream claims nothing.
-    ///
-    /// A hand-over through a stream also fails where the connection has another stream without a
-    /// match rule, which has the messages that the hand-over would hold too: with
-    /// [`Error::Unsupported`] while nothing was done to the connection, and as `alone` does
-    /// otherwise.
-    fn claim(&self, through_stream: bool) -> Result<()> {
-        let mut claim = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
-        if claim.by_stream {
-            return Err(not_connected(
-                "a hand-over through a stream of the connection may have taken messages off that \
-                 stream",
-            )
-            .into());
-        }
-        if !through_stream {
-            return Ok(());
-        }
-        if claim.shared {
-            return Err(shared());
-        }
-        // The other streams are counted under this lock, which their making takes too, so that
-        // none is made unseen between this look and the claim. Those made after the claim are
-        // for `alone` to find, once the connection stopped reading.
-        if claim.unfiltered > 1 {
-            if !self.asked() {
-                return Err(Error::Unsupported);
-            }
-            claim.shared = true;
-
-            return Err(shared());
-        }
-        claim.by_stream = true;
-        // A stream made once the reader ended got nothing from it, so it counts for nothing.
-        claim.made_at_claim = claim.made_at_stop.unwrap_or(claim.made);
-
-        Ok(())
-    }
-
-    /// Fail, once the connection stopped reading, if a stream without a match rule was made from
-    /// when a hand-over through a stream claimed the connection until it stopped reading: it may
-    /// have had messages that the hand-over holds too. Every later hand-over fails, as the claim
-    /// stays.
-    ///
-    /// The count of the streams made tells, where the count of those there are would miss one
-    /// that was made and dropped meanwhile. A stream made once the reader ended gets no message
-    /// from it, so it counts for nothing.
-    fn alone(&self) -> Result<()> {
-        let mut claim = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
-        let made = claim.made_at_stop.unwrap_or(claim.made);
-        if claim.shared || made != claim.made_at_claim {
-            claim.shared = true;
-
-            return Err(shared());
-        }
-
-        Ok(())
-    }
-
-    /// Note that a stream without a match rule was made, before it gets a message.
-    fn unfiltered_made(&self) {
-        let mut claim = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
-        claim.unfiltered += 1;
-        claim.made += 1;
-    }
-
-    /// Note that a stream without a match rule was dropped.
-    fn unfiltered_dropped(&self) {
-        let mut claim = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
-        claim.unfiltered -= 1;
-    }
-
-    /// How many messages the connection took over.
-    fn taken_over_len(&self) -> usize {
-        self.had_before.get().map_or(0, |had| had.len())
-    }
-
-    /// Who had `msg`, which the reader yielded, before the connection read anything itself, if
-    /// it is one of the messages that the connection took over.
-    fn had_before(&self, msg: &Message) -> Option<Had> {
-        // The reader gives the first message that it yields the position 1.
-        let position = usize::try_from(msg.recv_position().get()).ok()?;
-
-        self.had_before
-            .get()?
-            .get(position.checked_sub(1)?)
-            .copied()
     }
 
     /// Whether the reader stopped, or came to the end of the input, and left the connection what
@@ -2501,26 +2105,6 @@ impl StopStatus {
             ReaderEnd::Reading
         )
     }
-}
-
-/// Whether a hand-over through a stream claimed a connection, and the streams without a match rule
-/// that the connection has.
-#[derive(Debug, Default)]
-struct Claim {
-    /// Whether a hand-over through a stream claimed the connection.
-    by_stream: bool,
-    /// How many streams without a match rule the connection has.
-    unfiltered: usize,
-    /// How many streams without a match rule the connection ever made.
-    made: u64,
-    /// What `made` was as a stream claimed the connection, or as the reader ended, if it ended
-    /// before that.
-    made_at_claim: u64,
-    /// What `made` was as the reader ended, once it did.
-    made_at_stop: Option<u64>,
-    /// Whether a stream without a match rule other than that of the hand-over may have had
-    /// messages that a hand-over through a stream would hold, which then fails.
-    shared: bool,
 }
 
 /// Whether the reader of a connection still reads its socket, and how it ended if not.
@@ -2559,7 +2143,6 @@ impl fmt::Debug for ReaderEnd {
         };
         let mut left = f.debug_struct(name);
         left.field("half", &parts.half)
-            .field("queued", &parts.queued.len())
             .field("unread_bytes", &parts.unread_bytes.len());
         left.field("unread_fds", &parts.unread_fds.len());
 
@@ -2572,9 +2155,6 @@ impl fmt::Debug for ReaderEnd {
 pub(super) struct ReadParts {
     /// The read half of the socket.
     pub half: Box<dyn ReadHalf>,
-    /// The messages that a connection that this one took over left unread, which the reader was
-    /// yet to yield, ahead of what it read off the socket, oldest first, each with who had it.
-    pub queued: VecDeque<(Message, Had)>,
     /// What was read off the socket and is yet to make a message, from the start of a message.
     pub unread_bytes: Vec<u8>,
     /// The file descriptors that came in with what was read, and that no message took, in the
@@ -2585,8 +2165,7 @@ pub(super) struct ReadParts {
 }
 
 impl ReadParts {
-    /// What the reader leaves: `queued`, the messages that it was yet to yield of those that the
-    /// connection took over, and `half`, with what it read and is yet to return in a message taken
+    /// What the reader leaves: `half`, with what it read and is yet to return in a message taken
     /// out of it, after `unread_bytes` and `unread_fds`, which the reader kept for its next read,
     /// and the match rules that were `watched` as it stopped.
     ///
@@ -2594,7 +2173,6 @@ impl ReadParts {
     /// has all that it read in hand.
     pub(super) fn new(
         mut half: Box<dyn ReadHalf>,
-        queued: VecDeque<(Message, Had)>,
         mut unread_bytes: Vec<u8>,
         mut unread_fds: Vec<OwnedFd>,
         watched: HashSet<OwnedMatchRule>,
@@ -2603,7 +2181,6 @@ impl ReadParts {
 
         Self {
             half,
-            queued,
             unread_bytes,
             unread_fds,
             watched,
@@ -2680,39 +2257,19 @@ impl Drop for NameWatch {
 }
 
 impl Connection {
-    /// Hand the object server that the connection is built with its method calls of `taken_over`,
-    /// the messages that the connection takes over: those that no object server had. It takes
-    /// them before any call that the connection reads. `taken_over` tells that it had them from
-    /// here on, which a hand-over of the connection puts right for those that it left. Each is
-    /// at the position that the reader gives it, as it gives the first message that it yields
-    /// the position 1.
-    pub(super) fn hand_calls(&self, taken_over: &mut [(Message, Had)]) {
+    /// Hand the object server that the connection is built with `calls`, the method calls that
+    /// the object server of the connection that was handed over left, which it takes before any
+    /// call that the connection reads.
+    pub(super) fn hand_calls(&self, calls: Vec<Message>) {
         // Most connections take nothing over.
-        if taken_over.is_empty() {
-            return;
-        }
-        // The rule that the object server takes its calls with, which leaves out the calls for
-        // another unique name, as a monitor gets.
-        let mut rule = MatchRule::builder().msg_type(message::Type::MethodCall);
-        if let Some(unique_name) = self.unique_name() {
-            rule = rule.destination(&**unique_name);
-        }
-        let rule = rule.build().expect("a unique name is a valid destination");
-        let mut calls = VecDeque::new();
-        for ((msg, had), position) in taken_over.iter_mut().zip(1..) {
-            if had.leaves_to_server(msg) && rule.matches(msg).unwrap_or(false) {
-                calls.push_back(msg.clone().at_position(position));
-                *had = *had | Had::SERVER;
-            }
-        }
         if !calls.is_empty() {
-            self.inner.calls.get_or_create().hand(calls);
+            self.inner.calls.get_or_create().hand(calls.into());
         }
     }
 }
 
-/// The method calls for an object server: `handed`, those that its connection took over and that no
-/// object server had, oldest first, then those of `stream`, the stream of its method calls.
+/// The method calls for an object server: `handed`, those that its connection took over, oldest
+/// first, then those of `stream`, the stream of its method calls.
 pub(crate) struct HandedFirst<'a, S> {
     handed: &'a mut VecDeque<Message>,
     stream: &'a mut S,
@@ -2740,69 +2297,6 @@ where
         }
 
         Pin::new(&mut *this.stream).poll_next(cx)
-    }
-}
-
-/// Which consumers of a connection that was handed over had a message that it hands over: the
-/// stream that it was handed over through, its object server, both or neither.
-///
-/// The connection that takes over hands the message to those of its own consumers that are yet to
-/// get it: its streams of every message, unless a stream had it, and the object server that it is
-/// built with, if it is a method call, unless an object server had it, ahead of the calls that the
-/// connection reads.
-/// Nothing else gets it, such as a call that waits for its reply, or a stream for a match rule,
-/// whatever its rule, as that of a proxy: those of the connection that was handed over got every
-/// message that it read.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Had(u8);
-
-impl Had {
-    /// Neither had the message.
-    pub(crate) const NONE: Self = Self(0);
-    /// The stream that the connection was handed over through yielded the message.
-    pub(crate) const STREAM: Self = Self(1);
-    /// The object server took the message, to answer it.
-    pub(crate) const SERVER: Self = Self(2);
-
-    /// Whether a connection that takes a message over, which these had, queues it for the streams
-    /// of `rule`, where no rule stands for the streams of every message. It queues none for a
-    /// stream for a match rule, not even one with the rule of the object server, whose queue an
-    /// equal rule shares: the object server gets its calls from the connection directly.
-    pub(crate) fn leaves(self, rule: Option<&MatchRule<'_>>) -> bool {
-        rule.is_none() && !self.has(Self::STREAM)
-    }
-
-    /// Whether a connection that takes `msg` over, which these had, hands it to its object server:
-    /// whether it is a method call that no object server had.
-    fn leaves_to_server(self, msg: &Message) -> bool {
-        msg.message_type() == message::Type::MethodCall && !self.has(Self::SERVER)
-    }
-
-    /// Whether `other` are among these.
-    fn has(self, other: Self) -> bool {
-        self.0 & other.0 == other.0
-    }
-
-    /// These, but for `other`.
-    fn without(self, other: Self) -> Self {
-        Self(self.0 & !other.0)
-    }
-
-    /// Those that a byte of a record tells of.
-    fn from_record(byte: u8) -> Result<Self> {
-        if byte & !(Self::STREAM.0 | Self::SERVER.0) != 0 {
-            return Err(malformed());
-        }
-
-        Ok(Self(byte))
-    }
-}
-
-impl BitOr for Had {
-    type Output = Self;
-
-    fn bitor(self, other: Self) -> Self {
-        Self(self.0 | other.0)
     }
 }
 
@@ -2865,7 +2359,7 @@ fn fds_of<'m>(msgs: impl IntoIterator<Item = &'m Message>) -> impl Iterator<Item
 //     10  2 bytes  how long the header is, a multiple of 8: a later minor version of the format
 //                  adds fields at its end, which an earlier one skips
 //     12  4 bytes  the features of the format that the record needs, as bits, which a version of
-//                  zbus that doesn't know one of refuses: `HAD`, `RULES`, `STATES` and `NAMES`
+//                  zbus that doesn't know one of refuses: `RULES`, `STATES` and `NAMES`
 //     16  8 bytes  how long the record is
 //     24  1 byte   the kind of socket: `UNIX_STREAM` or `TCP_STREAM`
 //     25  1 byte   flags: `FD_PASSING` and `P2P`
@@ -2884,10 +2378,8 @@ fn fds_of<'m>(msgs: impl IntoIterator<Item = &'m Message>) -> impl Iterator<Item
 //    104  N bytes  the unique name (`NAME`), then zeros up to the end of the header
 //
 // Then comes a table, of the length and the number of file descriptors, in 4 bytes each, of each
-// of the `Q` messages, then of each of the `W` ones. Then, in a record with the `HAD` feature
-// only, a byte for each of the `Q` messages, which tells who had it (`Had`), and zeros up to a
-// multiple of 8. Then the inbound bytes, and zeros up to a multiple of 8, then the outbound bytes,
-// and zeros up to a multiple of 8.
+// of the `Q` messages, then of each of the `W` ones. Then the inbound bytes, and zeros up to a
+// multiple of 8, then the outbound bytes, and zeros up to a multiple of 8.
 //
 // Then, in a record with the `RULES` feature only, the match rules that the bus has for the
 // connection and that its streams hold (`HeldRule`): how many there are, `R`, which is at least 1,
@@ -2922,9 +2414,6 @@ struct Layout {
     header_len: usize,
     /// The features of the format that the record needs.
     features: u32,
-    /// How long what tells who had each of the messages is, with the zeros after it: nothing in a
-    /// record without the `HAD` feature.
-    had_len: usize,
     /// How long the bytes that were read off the socket are.
     inbound: usize,
     /// How long the bytes left to write are.
@@ -3257,16 +2746,13 @@ fn invalid_input(reason: &'static str) -> io::Error {
 
 /// The bytes that a record starts with.
 const MAGIC: &[u8; 8] = b"zbus-hov";
-/// The major version of the format of the record, which a version of zbus refuses a record of a
-/// later one of, as it can't read it.
-const MAJOR: u16 = 1;
+/// The major version of the format of the record: zbus refuses a record of another one, which it
+/// can't read. Version 1, of zbus 6.7 and earlier, also held the messages that the stream that a
+/// connection was handed over through had yet to yield.
+const MAJOR: u16 = 2;
 /// The features of the format of the record that this version of zbus knows, as the bits of those
 /// that a record needs.
-const KNOWN_FEATURES: u32 = HAD | STATES | RULES | NAMES;
-/// The feature of a record that tells who had each of the messages that it hands over. A record of
-/// messages that nobody had does without it, so that a version of zbus that doesn't know it
-/// restores the record, if it knows the other features that the record needs.
-const HAD: u32 = 1;
+const KNOWN_FEATURES: u32 = STATES | RULES | NAMES;
 /// The feature of a record that holds the states of interfaces (`#[zbus(save)]`). A record of a
 /// connection whose interfaces have none does without it, so that a version of zbus that doesn't
 /// know it restores the record, if it knows the other features that the record needs.
@@ -3297,16 +2783,6 @@ fn torn() -> Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
         "a send was cut off midway: the socket may hold part of a message",
-    )
-    .into()
-}
-
-/// The error of a hand-over through a stream of a connection that had another stream without a
-/// match rule while it stopped reading.
-fn shared() -> Error {
-    not_connected(
-        "another stream of the connection, with no match rule, may have had messages that the \
-         hand-over holds",
     )
     .into()
 }
@@ -3342,11 +2818,12 @@ mod tests {
     use futures_util::StreamExt;
     use ntest::timeout;
     use test_log::test;
+    use zruntime::Event;
 
     use zoter::{Restore, Restored, Save, Store, testing::Manager};
 
     use super::{
-        HAD, Had, Handover, HandoverSocket, HeldName, HeldRule, KNOWN_FEATURES, MAJOR, NAME, NAMES,
+        Handover, HandoverSocket, HeldName, HeldRule, KNOWN_FEATURES, MAJOR, NAME, NAMES,
         NameWatches, P2P, RULES, ReaderEnd, STATES, SavedState, TCP_STREAM, UNIX_STREAM,
     };
     use crate::{
@@ -3386,8 +2863,7 @@ mod tests {
     #[timeout(15000)]
     fn a_call_that_waits_for_its_reply_fails_once_the_connection_stops() {
         under_every_runtime(|runtime| async move {
-            let (stream, peer) = channel_pair(&runtime).await;
-            let conn = Connection::from(&stream);
+            let (conn, peer) = channel_pair(&runtime).await;
             let mut peer_stream = MessageStream::from(&peer);
 
             // Nothing ever answers this call, so only the stop can end the wait for its reply. The
@@ -3397,7 +2873,7 @@ mod tests {
                 let call = peer_stream.next().await.unwrap().unwrap();
                 assert_eq!(call.header().member().unwrap().as_str(), "NoReply");
 
-                stream.take_handover().await.unwrap()
+                conn.clone().take_handover().await.unwrap()
             };
             let (reply, _handover) = futures_util::future::join(calling, handing_over).await;
             assert_not_connected(reply);
@@ -3410,18 +2886,16 @@ mod tests {
         });
     }
 
-    /// A connection whose peer closed its end, once it sent a last message, is handed over with
-    /// that message, which the stream did not yield, though it came to the end of the input before
-    /// the hand-over. Its streams end on that end then, as another stream, let go of before the
-    /// hand-over, shows, and so do the calls made since. A stream made after that end, which gets
-    /// nothing, doesn't stand in the way of the hand-over. A connection that takes over yields the
-    /// message, then comes to the same end.
+    /// A connection whose peer closed its end, once it sent a last message, is handed over,
+    /// though it came to the end of the input before the hand-over: its streams yield the message,
+    /// then end on that end, and so do the calls made since. A stream made after that end, which
+    /// gets nothing, doesn't stand in the way of the hand-over, which holds nothing that the
+    /// connection read. A connection that takes over comes to the same end.
     #[test]
     #[timeout(15000)]
-    fn a_connection_whose_peer_went_is_handed_over_with_what_it_sent() {
+    fn a_connection_whose_peer_went_is_handed_over() {
         under_every_runtime(|runtime| async move {
-            let (stream, peer) = channel_pair(&runtime).await;
-            let conn = Connection::from(&stream);
+            let (conn, peer) = channel_pair(&runtime).await;
             let msg = signal(1);
             {
                 let mut other = MessageStream::from(&conn);
@@ -3445,35 +2919,32 @@ mod tests {
                 .await;
             assert_end_of_input(call);
             assert_broken_pipe(MessageStream::for_match_rule(signals(), &conn, None).await);
-            let handover = stream.take_handover().await.unwrap();
-            assert_eq!(handover.unread_len(), msg.data().len());
-            assert_eq!(unread(&handover), &msg.data()[..]);
+            let handover = conn.take_handover().await.unwrap();
+            assert_eq!(handover.unread_len(), 0);
             let mut stream = Builder::handover(handover)
                 .on_runtime(&runtime)
                 .build_message_stream()
                 .await
                 .unwrap();
-            let received = stream.next().await.unwrap().unwrap();
-            assert_eq!(&received.data()[..], &msg.data()[..]);
             assert_end_of_input(stream.next().await.unwrap());
             assert!(stream.next().await.is_none(), "the stream outlived its end");
         });
     }
 
-    /// A connection whose peer closed its end of the socket is handed over with what it read, the
-    /// part of a message included, and the socket, which holds the rest up to that end, whether
-    /// the connection came to the end before the hand-over or as the hand-over stopped it, and
-    /// whatever the peer sent before. A connection that takes over, in this process or through the
-    /// record of the hand-over, yields the message that the peer sent whole, then comes to the
-    /// same end.
+    /// A connection whose peer closed its end of the socket is handed over with the part of a
+    /// message that it read, and the socket, which holds the rest up to that end, whether the
+    /// connection came to the end before the hand-over or as the hand-over stopped it, and
+    /// whatever the peer sent before. The message that the peer sent whole comes once: the stream
+    /// of the connection yields it if the connection read it, and a connection that takes over, in
+    /// this process or through the record of the hand-over, otherwise, then comes to the same end.
     #[test]
     #[timeout(15000)]
     fn a_connection_whose_peer_closed_its_end_is_handed_over() {
         under_every_runtime(|runtime| async move {
             for (ended, record) in [(true, false), (false, false), (true, true), (false, true)] {
                 for (whole, cut) in [(true, 0), (true, 10), (false, 10), (false, 0)] {
-                    let (stream, peer, _probe) = served(&runtime).await;
-                    let conn = Connection::from(&stream);
+                    let (conn, peer, _probe) = served(&runtime).await;
+                    let mut stream = MessageStream::from(&conn);
                     let (last, next) = (signal(1), signal(2));
                     let mut sent = if whole { last.data().to_vec() } else { vec![] };
                     sent.extend_from_slice(&next.data()[..cut]);
@@ -3483,7 +2954,7 @@ mod tests {
                     if ended {
                         conn.closed().await;
                     }
-                    let handover = stream.take_handover().await.unwrap();
+                    let handover = conn.take_handover().await.unwrap();
 
                     let case =
                         format!("ended: {ended}, record: {record}, whole: {whole}, cut: {cut}");
@@ -3492,8 +2963,18 @@ mod tests {
                         "{case}: a unix socket was handed over as {:?}",
                         handover.socket,
                     );
+                    // The stream yields the message that the connection read whole, if any, and
+                    // the end of the input, if the connection came to it, then ends.
+                    let mut yielded = vec![];
+                    while let Some(msg) = stream.next().await {
+                        match msg {
+                            Ok(msg) => yielded.push(msg.data().to_vec()),
+                            Err(e) => assert_end_of_input(Err::<(), _>(e)),
+                        }
+                    }
                     // What the connection didn't read is still in the socket, up to its end.
-                    assert!(sent.starts_with(&unread(&handover)), "{case}");
+                    let read = yielded.concat().len();
+                    assert!(sent[read..].starts_with(&unread(&handover)), "{case}");
                     let handover = if record {
                         through_a_record(handover, 5)
                     } else {
@@ -3504,10 +2985,16 @@ mod tests {
                         .build_message_stream()
                         .await
                         .unwrap();
-                    if whole {
+                    if whole && yielded.is_empty() {
                         let received = stream.next().await.unwrap().unwrap();
-                        assert_eq!(&received.data()[..], &last.data()[..], "{case}");
+                        yielded.push(received.data().to_vec());
                     }
+                    let expected = if whole {
+                        vec![last.data().to_vec()]
+                    } else {
+                        vec![]
+                    };
+                    assert_eq!(yielded, expected, "{case}");
                     assert_end_of_input(stream.next().await.unwrap());
                     assert!(stream.next().await.is_none(), "{case}");
                 }
@@ -3519,9 +3006,9 @@ mod tests {
     /// names and the rules of their signals, though the streams of those signals ended along with
     /// the input, and the removals of their rules that they queue as they go may run before the
     /// hand-over: a removal of a rule once the input ended leaves the rule to the hand-over, as one
-    /// once the connection was asked to stop reading does. A connection that takes over through
-    /// the record of the hand-over, which holds no name without those rules, yields the message,
-    /// then comes to the same end.
+    /// once the connection was asked to stop reading does. The stream of the connection yields the
+    /// message, then ends on the end of the input, and a connection that takes over through the
+    /// record of the hand-over, which holds no name without those rules, comes to the same end.
     #[test]
     #[timeout(15000)]
     fn a_connection_whose_bus_closed_its_end_is_handed_over_with_its_names() {
@@ -3536,7 +3023,7 @@ mod tests {
             let mut handover = handover(HandoverSocket::UnixStream(ours), false);
             handover.names = vec![held.clone()];
             handover.rules = rules_of(&handover.names);
-            let stream = Builder::handover(handover)
+            let mut stream = Builder::handover(handover)
                 .on_runtime(&runtime)
                 .build_message_stream()
                 .await
@@ -3550,8 +3037,9 @@ mod tests {
             // As the removal that the stream of the `NameLost` signals of the name queues as it
             // goes, before the hand-over.
             let _ = conn.remove_match(name_rule("NameLost", &held.name)).await;
-            let handover = stream.take_handover().await.unwrap();
+            let handover = conn.take_handover().await.unwrap();
 
+            assert_ends_with(&mut stream, &last).await;
             assert_eq!(handover.names, [held]);
             assert_eq!(handover.rules, rules_of(&handover.names));
             let handover = through_a_record(handover, 5);
@@ -3560,23 +3048,21 @@ mod tests {
                 .build_message_stream()
                 .await
                 .unwrap();
-            let received = stream.next().await.unwrap().unwrap();
-            assert_eq!(&received.data()[..], &last.data()[..]);
             assert_end_of_input(stream.next().await.unwrap());
             assert!(stream.next().await.is_none(), "the stream outlived its end");
         });
     }
 
-    /// A connection whose peer went, once it sent a last message, is handed over with that
-    /// message and the socket, though a send to the peer failed since: the peer receives nothing
-    /// more, so nothing follows what the send may have left in the socket. A connection that takes
-    /// over yields the message, then comes to the same end.
+    /// A connection whose peer went, once it sent a last message, is handed over with the socket,
+    /// though a send to the peer failed since: the peer receives nothing more, so nothing follows
+    /// what the send may have left in the socket. The stream of the connection yields the message,
+    /// then ends on the end of the input, and a connection that takes over comes to the same end.
     #[test]
     #[timeout(15000)]
     fn a_connection_whose_peer_went_is_handed_over_once_a_send_to_it_failed() {
         under_every_runtime(|runtime| async move {
-            let (stream, peer, _probe) = served(&runtime).await;
-            let conn = Connection::from(&stream);
+            let (conn, peer, _probe) = served(&runtime).await;
+            let mut stream = MessageStream::from(&conn);
             let last = signal(1);
 
             // The peer read all that the connection sent it, the answer to its handshake, so it
@@ -3585,50 +3071,57 @@ mod tests {
             drop(peer);
             conn.closed().await;
             assert_broken_pipe(conn.send(&signal(2)).await);
-            let handover = stream.take_handover().await.unwrap();
+            let handover = conn.take_handover().await.unwrap();
 
-            assert_eq!(unread(&handover), &last.data()[..]);
+            assert_ends_with(&mut stream, &last).await;
+            assert_eq!(handover.unread_len(), 0);
             let mut stream = Builder::handover(handover)
                 .on_runtime(&runtime)
                 .build_message_stream()
                 .await
                 .unwrap();
-            let received = stream.next().await.unwrap().unwrap();
-            assert_eq!(&received.data()[..], &last.data()[..]);
             assert_end_of_input(stream.next().await.unwrap());
             assert!(stream.next().await.is_none(), "the stream outlived its end");
         });
     }
 
     /// A connection whose peer went without reading what the connection sent it, once it sent a
-    /// last message, is handed over with that message: Linux tells the connection that the peer
-    /// went with a reset, but only once it read all that the peer sent.
+    /// last message, reads that message, and is handed over: Linux tells the connection that the
+    /// peer went with a reset, but only once it read all that the peer sent, and the connection
+    /// takes that for the end of the input.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     #[timeout(15000)]
     fn a_connection_whose_peer_went_with_messages_unread_is_handed_over() {
         under_every_runtime(|runtime| async move {
-            let (stream, peer, _probe) = served(&runtime).await;
-            let conn = Connection::from(&stream);
+            let (conn, peer, _probe) = served(&runtime).await;
+            let mut stream = MessageStream::from(&conn);
             let last = signal(1);
 
             conn.send(&signal(2)).await.unwrap();
             (&peer).write_all(&last.data()[..]).unwrap();
             drop(peer);
             conn.closed().await;
-            let handover = stream.take_handover().await.unwrap();
+            let handover = conn.take_handover().await.unwrap();
 
-            assert_eq!(unread(&handover), &last.data()[..]);
+            assert_ends_with(&mut stream, &last).await;
+            assert_eq!(handover.unread_len(), 0);
             let mut stream = Builder::handover(handover)
                 .on_runtime(&runtime)
                 .build_message_stream()
                 .await
                 .unwrap();
-            let received = stream.next().await.unwrap().unwrap();
-            assert_eq!(&received.data()[..], &last.data()[..]);
             assert_end_of_input(stream.next().await.unwrap());
             assert!(stream.next().await.is_none(), "the stream outlived its end");
         });
+    }
+
+    /// Asserts that `stream` yields `last`, then the error of the end of the input, then ends.
+    async fn assert_ends_with(stream: &mut MessageStream, last: &Message) {
+        let received = stream.next().await.unwrap().unwrap();
+        assert_eq!(&received.data()[..], &last.data()[..]);
+        assert_end_of_input(stream.next().await.unwrap());
+        assert!(stream.next().await.is_none(), "the stream outlived its end");
     }
 
     /// A connection over a read half that can't take out what it read isn't handed over, and
@@ -3639,16 +3132,15 @@ mod tests {
         under_every_runtime(|runtime| async move {
             let (peer, theirs) = UnixStream::pair().unwrap();
             let split = recvmsg_only(&runtime, theirs, false);
-            let stream = Builder::authenticated_socket(split, Guid::generate())
+            let conn = Builder::authenticated_socket(split, Guid::generate())
                 .on_runtime(&runtime)
                 .p2p()
-                .build_message_stream()
+                .build()
                 .await
                 .unwrap();
-            let conn = Connection::from(&stream);
             let mut other = MessageStream::from(&conn);
 
-            let handed_over = stream.take_handover().await;
+            let handed_over = conn.clone().take_handover().await;
 
             assert!(
                 matches!(handed_over, Err(Error::Unsupported)),
@@ -3666,112 +3158,18 @@ mod tests {
         });
     }
 
-    /// A stream for a match rule never had the messages that didn't match it, so it isn't handed
-    /// over, and the connection reads on.
+    /// The messages that a connection read whole go to its streams with their file descriptors,
+    /// and the part of a message that it read after them is handed over with the descriptors that
+    /// came with it alone, which `fds` gives after that of the socket. A connection that takes
+    /// over, in this process or through the record of the hand-over, yields that message with its
+    /// own descriptors.
     #[test]
     #[timeout(15000)]
-    fn a_stream_for_a_match_rule_is_not_handed_over() {
-        under_every_runtime(|runtime| async move {
-            let (mut stream, peer) = channel_pair(&runtime).await;
-            let conn = Connection::from(&stream);
-            let matching = MessageStream::for_match_rule(signals(), &conn, None)
-                .await
-                .unwrap();
-
-            let handed_over = matching.take_handover().await;
-
-            assert!(
-                matches!(handed_over, Err(Error::Unsupported)),
-                "{handed_over:?}"
-            );
-            let msg = signal(1);
-            peer.send(&msg).await.unwrap();
-            let received = stream.next().await.unwrap().unwrap();
-            assert_eq!(&received.data()[..], &msg.data()[..]);
-        });
-    }
-
-    /// The messages queued on a full stream, which a reader that read more waits for room in, are
-    /// taken off it by the hand-over itself, which lets the reader stop. They are handed over as
-    /// messages, those that the reader read after them too, and nothing is written to the socket.
-    /// A connection that takes over yields them first.
-    #[test]
-    #[timeout(15000)]
-    fn a_full_stream_is_handed_over_with_what_it_queued() {
-        under_every_runtime(|runtime| async move {
-            // However many of the messages the stream yielded before the hand-over.
-            for taken in [0, 1] {
-                let (peer, theirs) = UnixStream::pair().unwrap();
-                // What the reader is yet to take off the socket is read through a descriptor of
-                // its own.
-                let probe = theirs.try_clone().unwrap();
-                let socket = registered(&runtime, theirs, UnixOps).unwrap();
-                let mut stream = Builder::authenticated_socket(socket, Guid::generate())
-                    .on_runtime(&runtime)
-                    .p2p()
-                    .max_queued(NonZeroUsize::MIN)
-                    .build_message_stream()
-                    .await
-                    .unwrap();
-                let conn = Connection::from(&stream);
-                let msgs = [1, 2, 3, 4].map(signal);
-
-                // The first message fills the queue of the stream.
-                (&peer).write_all(&msgs[0].data()[..]).unwrap();
-                wait_until(|| conn.inner.msg_receiver.is_full());
-                // The reader takes in the others at once, and waits for room for the second.
-                let rest: Vec<u8> = msgs[1..]
-                    .iter()
-                    .flat_map(|msg| msg.data().to_vec())
-                    .collect();
-                (&peer).write_all(&rest).unwrap();
-                wait_until(|| unread_len(&probe) == 0);
-                for sent in &msgs[..taken] {
-                    let received = stream.next().await.unwrap().unwrap();
-                    assert_eq!(&received.data()[..], &sent.data()[..]);
-                }
-
-                let handover = stream.take_handover().await.unwrap();
-
-                let left: Vec<u8> = msgs[taken..]
-                    .iter()
-                    .flat_map(|msg| msg.data().to_vec())
-                    .collect();
-                assert_eq!(unread(&handover), left, "taken: {taken}");
-                assert!(!handover.queued.is_empty(), "taken: {taken}");
-                peer.set_nonblocking(true).unwrap();
-                let read = (&peer).read(&mut [0; 1]);
-                assert!(
-                    matches!(&read, Err(e) if e.kind() == ErrorKind::WouldBlock),
-                    "the peer got something: {read:?}",
-                );
-                // Only a stream set up before the connection is built is sure to get the messages
-                // that it takes over whole.
-                let mut stream = Builder::handover(handover)
-                    .on_runtime(&runtime)
-                    .build_message_stream()
-                    .await
-                    .unwrap();
-                for sent in &msgs[taken..] {
-                    let received = stream.next().await.unwrap().unwrap();
-                    assert_eq!(&received.data()[..], &sent.data()[..]);
-                }
-            }
-        });
-    }
-
-    /// The messages queued on the stream, which it didn't yield, are handed over with their file
-    /// descriptors, in their order, ahead of the part of a message that the reader read, and of
-    /// the descriptors that came with that, which `fds` gives in that order, after that of the
-    /// socket. A connection that takes over, in this process or through the record of the
-    /// hand-over, yields each message with its own descriptors.
-    #[test]
-    #[timeout(15000)]
-    fn messages_queued_on_the_stream_are_handed_over_with_their_descriptors() {
+    fn a_message_cut_short_is_handed_over_with_its_own_descriptors() {
         under_every_runtime(|runtime| async move {
             for record in [false, true] {
-                let (stream, peer, probe) = served(&runtime).await;
-                let conn = Connection::from(&stream);
+                let (conn, peer, probe) = served(&runtime).await;
+                let mut stream = MessageStream::from(&conn);
                 let pipes = [pipe(), pipe(), pipe(), pipe()];
                 let fd = |i: usize| crate::Fd::from(&pipes[i]);
                 let msgs = [
@@ -3792,31 +3190,31 @@ mod tests {
 
                 send_with_fds(&peer, &msgs[0].data()[..], &fds[0]);
                 send_with_fds(&peer, &msgs[1].data()[..], &fds[1]);
-                wait_until(|| conn.inner.msg_receiver.len() == 2);
                 // The descriptors go with the first bytes of a message, as D-Bus has it.
                 send_with_fds(&peer, &msgs[2].data()[..20], &fds[2]);
                 wait_until(|| unread_len(&probe) == 0);
 
-                let handover = stream.take_handover().await.unwrap();
+                let handover = conn.take_handover().await.unwrap();
 
-                let sent = [
-                    &msgs[0].data()[..],
-                    &msgs[1].data()[..],
-                    &msgs[2].data()[..20],
-                ]
-                .concat();
-                assert_eq!(unread(&handover), sent, "record: {record}");
-                assert_eq!(handover.queued.len(), 2, "record: {record}");
-                assert_eq!(handover.tail, &msgs[2].data()[..20], "record: {record}");
-                assert_eq!(handover.fds().len(), 1 + pipes.len());
+                for sent in &msgs[..2] {
+                    let received = stream.next().await.unwrap().unwrap();
+                    assert_eq!(&received.data()[..], &sent.data()[..]);
+                    let inodes: Vec<_> = received.data().fds().iter().map(inode).collect();
+                    let sent: Vec<_> = sent.data().fds().iter().map(inode).collect();
+                    assert_eq!(inodes, sent, "record: {record}");
+                }
+                assert!(
+                    stream.next().await.is_none(),
+                    "the stream outlived the hand-over"
+                );
+                assert_eq!(unread(&handover), &msgs[2].data()[..20], "record: {record}");
                 let inodes: Vec<_> = handover
                     .fds()
                     .into_iter()
                     .skip(1)
                     .map(|fd| inode(&fd))
                     .collect();
-                assert_eq!(inodes, pipes.each_ref().map(inode), "record: {record}");
-                drop(conn);
+                assert_eq!(inodes, [inode(&pipes[3])], "record: {record}");
                 let handover = if record {
                     through_a_record(handover, 0)
                 } else {
@@ -3828,110 +3226,10 @@ mod tests {
                     .await
                     .unwrap();
                 (&peer).write_all(&msgs[2].data()[20..]).unwrap();
-                for sent in &msgs {
-                    let received = stream.next().await.unwrap().unwrap();
-                    assert_eq!(&received.data()[..], &sent.data()[..]);
-                    let inodes: Vec<_> = received.data().fds().iter().map(inode).collect();
-                    let sent: Vec<_> = sent.data().fds().iter().map(inode).collect();
-                    assert_eq!(inodes, sent, "record: {record}");
-                }
-            }
-        });
-    }
-
-    /// The messages that a connection hands over are the messages that its stream had queued, not
-    /// copies of their bytes, and so are those that a connection that takes over in this process
-    /// yields, at positions among its own.
-    #[test]
-    #[timeout(15000)]
-    fn queued_messages_are_handed_over_as_they_are() {
-        under_every_runtime(|runtime| async move {
-            let (stream, peer) = channel_pair(&runtime).await;
-            let msgs = [signal(1), signal(2)];
-            // A clone has the messages that the stream has queued, and goes before the hand-over.
-            let queued = {
-                let mut probe = stream.clone();
-                for msg in &msgs {
-                    peer.send(msg).await.unwrap();
-                }
-
-                [
-                    probe.next().await.unwrap().unwrap(),
-                    probe.next().await.unwrap().unwrap(),
-                ]
-            };
-
-            let handover = stream.take_handover().await.unwrap();
-
-            let bytes = |msg: &Message| msg.data().as_ptr();
-            assert_eq!(
-                handover.queued().map(bytes).collect::<Vec<_>>(),
-                queued.iter().map(bytes).collect::<Vec<_>>(),
-            );
-            let mut stream = Builder::handover(handover)
-                .on_runtime(&runtime)
-                .build_message_stream()
-                .await
-                .unwrap();
-            let received = [
-                stream.next().await.unwrap().unwrap(),
-                stream.next().await.unwrap().unwrap(),
-            ];
-            assert_eq!(
-                received.iter().map(bytes).collect::<Vec<_>>(),
-                queued.iter().map(bytes).collect::<Vec<_>>(),
-            );
-            assert!(
-                received[0].recv_position() < received[1].recv_position(),
-                "{received:?}"
-            );
-        });
-    }
-
-    /// A connection that took over is handed over in turn with the messages that it was handed
-    /// and has yet to yield: those that its stream had queued, then those that its reader had yet
-    /// to queue, which those had who had them before, then what was read after them. A connection
-    /// that takes over from that hand-over yields all of them, in order.
-    #[test]
-    #[timeout(15000)]
-    fn a_connection_that_took_over_hands_over_what_it_is_yet_to_yield() {
-        under_every_runtime(|runtime| async move {
-            let msgs = [1, 2, 3, 4].map(signal);
-            let tail = &msgs[3].data()[..10];
-            let (ours, peer) = UnixStream::pair().unwrap();
-            let mut handover = handover(HandoverSocket::UnixStream(ours), true);
-            handover.queued = nobody_had(&msgs[..3]);
-            handover.queued[2].1 = Had::SERVER;
-            handover.tail = tail.to_vec();
-            // The stream of the connection that takes over has room for one message, so its
-            // reader waits for room for the second, with the third still to queue.
-            let stream = Builder::handover(handover)
-                .on_runtime(&runtime)
-                .max_queued(NonZeroUsize::MIN)
-                .build_message_stream()
-                .await
-                .unwrap();
-            let conn = Connection::from(&stream);
-            wait_until(|| conn.inner.msg_receiver.is_full());
-
-            let handover = stream.take_handover().await.unwrap();
-
-            let had: Vec<_> = handover.queued.iter().map(|(_, had)| *had).collect();
-            assert_eq!(had, [Had::NONE, Had::NONE, Had::SERVER]);
-            assert_eq!(
-                unread(&handover),
-                [concat(&msgs[..3]), tail.to_vec()].concat()
-            );
-            drop(conn);
-            let mut stream = Builder::handover(handover)
-                .on_runtime(&runtime)
-                .build_message_stream()
-                .await
-                .unwrap();
-            (&peer).write_all(&msgs[3].data()[10..]).unwrap();
-            for sent in &msgs {
                 let received = stream.next().await.unwrap().unwrap();
-                assert_eq!(&received.data()[..], &sent.data()[..]);
+                assert_eq!(&received.data()[..], &msgs[2].data()[..]);
+                let inodes: Vec<_> = received.data().fds().iter().map(inode).collect();
+                assert_eq!(inodes, [inode(&pipes[3])], "record: {record}");
             }
         });
     }
@@ -3974,7 +3272,7 @@ mod tests {
     #[timeout(15000)]
     fn descriptors_that_came_in_are_handed_over() {
         under_every_runtime(|runtime| async move {
-            let (stream, peer, probe) = served(&runtime).await;
+            let (conn, peer, probe) = served(&runtime).await;
             let pipes = [pipe(), pipe()];
             let msg = Message::signal(PATH, INTERFACE, "WithFds")
                 .build(&(crate::Fd::from(&pipes[0]), crate::Fd::from(&pipes[1])))
@@ -3984,7 +3282,7 @@ mod tests {
             // The descriptors go with the first bytes of the message, as D-Bus has it.
             send_with_fds(&peer, &msg.data()[..20], &fds);
             wait_until(|| unread_len(&probe) == 0);
-            let handover = stream.take_handover().await.unwrap();
+            let handover = conn.take_handover().await.unwrap();
 
             assert_eq!(unread(&handover), &msg.data()[..20]);
             let inodes: Vec<_> = handover
@@ -4014,13 +3312,12 @@ mod tests {
     #[timeout(15000)]
     fn nothing_is_written_once_the_connection_is_handed_over() {
         under_every_runtime(|runtime| async move {
-            let (stream, peer, probe) = served(&runtime).await;
+            let (conn, peer, probe) = served(&runtime).await;
             // Only the socket that is handed over is to keep the connection open.
             drop(probe);
-            let conn = Connection::from(&stream);
             let clone = conn.clone();
 
-            let handover = stream.take_handover().await.unwrap();
+            let handover = conn.clone().take_handover().await.unwrap();
 
             let msg = signal(1);
             assert_not_connected(conn.send(&msg).await);
@@ -4052,11 +3349,8 @@ mod tests {
             let ours = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             let theirs = listener.accept().unwrap().0;
             let guid = Guid::generate();
-            let (stream, peer) = futures_util::try_join!(
-                Builder::tcp_stream(ours)
-                    .p2p()
-                    .on_runtime(&runtime)
-                    .build_message_stream(),
+            let (conn, peer) = futures_util::try_join!(
+                Builder::tcp_stream(ours).p2p().on_runtime(&runtime).build(),
                 Builder::tcp_stream(theirs)
                     .server(&guid)
                     .p2p()
@@ -4066,7 +3360,7 @@ mod tests {
             )
             .unwrap();
 
-            let handover = stream.take_handover().await.unwrap();
+            let handover = conn.take_handover().await.unwrap();
 
             assert_eq!(saved(&handover).0[24], TCP_STREAM);
             match handover.socket {
@@ -4108,16 +3402,13 @@ mod tests {
                     .build()
                     .await
             };
-            let (stream, peer) = futures_util::try_join!(
-                Builder::address(address)
-                    .p2p()
-                    .on_runtime(&runtime)
-                    .build_message_stream(),
+            let (conn, peer) = futures_util::try_join!(
+                Builder::address(address).p2p().on_runtime(&runtime).build(),
                 serving,
             )
             .unwrap();
 
-            let handover = stream.take_handover().await.unwrap();
+            let handover = conn.take_handover().await.unwrap();
 
             assert_eq!(saved(&handover).0[24], UNIX_STREAM);
             match handover.socket {
@@ -4143,7 +3434,7 @@ mod tests {
                 stuck(&runtime, sending, &peer).await;
             }
 
-            let handed_over = stream.take_handover().await;
+            let handed_over = conn.clone().take_handover().await;
 
             let Err(Error::InputOutput(e)) = &handed_over else {
                 panic!("a connection with a torn send was handed over: {handed_over:?}");
@@ -4174,22 +3465,20 @@ mod tests {
     /// A hand-over given up on while a send through a write half of your own that can't resume
     /// writes holds the socket leaves the connection stopped: calls fail before they are sent, and
     /// so does a stream for a match rule. The send goes on once the peer reads, and messages that
-    /// expect no reply still go out. The messages that the hand-over took off its stream went with
-    /// the stream, so every later hand-over, through a stream or through none, which would miss
-    /// them, fails, even once the send is through.
+    /// expect no reply still go out. A later hand-over hands the connection over, once the send is
+    /// through.
     #[test]
     #[timeout(15000)]
     fn a_hand_over_given_up_on_leaves_the_connection_stopped() {
         under_every_runtime(|runtime| async move {
             let (stream, peer) = over_a_socket_pair_of_your_own(&runtime).await;
             let conn = Connection::from(&stream);
-            queue_two(&conn, &peer);
             let big = big_signal();
             let mut sending = pin!(conn.send(&big));
             stuck(&runtime, sending.as_mut(), &peer).await;
 
             let given_up = runtime
-                .timeout(stream.take_handover(), Duration::from_millis(100))
+                .timeout(conn.clone().take_handover(), Duration::from_millis(100))
                 .await;
 
             let Err(Error::InputOutput(e)) = &given_up else {
@@ -4205,8 +3494,6 @@ mod tests {
                 .await;
             assert_not_connected(late);
             assert_not_connected(MessageStream::for_match_rule(signals(), &conn, None).await);
-            assert_not_connected(MessageStream::from(&conn).take_handover().await);
-            assert_not_connected(conn.clone().take_handover().await);
             let len = big.data().len();
             let reading = thread::spawn(move || {
                 let mut received = vec![0; len];
@@ -4223,7 +3510,8 @@ mod tests {
             let mut received = vec![0; msg.data().len()];
             (&peer).read_exact(&mut received).unwrap();
             assert_eq!(received, &msg.data()[..]);
-            assert_not_connected(conn.clone().take_handover().await);
+            let handover = conn.clone().take_handover().await.unwrap();
+            assert_eq!(handover.unwritten_len(), 0);
         });
     }
 
@@ -4244,7 +3532,7 @@ mod tests {
             // that the send is cut off.
             let cutting = async { drop(sending) };
             let (handed_over, ()) =
-                futures_util::future::join(stream.take_handover(), cutting).await;
+                futures_util::future::join(conn.clone().take_handover(), cutting).await;
 
             let Err(Error::InputOutput(e)) = &handed_over else {
                 panic!("a connection with a torn send was handed over: {handed_over:?}");
@@ -4264,11 +3552,10 @@ mod tests {
         under_every_runtime(|runtime| async move {
             let (stream, peer) = over_a_socket_pair_of_your_own(&runtime).await;
             let conn = Connection::from(&stream);
-            let queued = queue_two(&conn, &peer);
             let big = big_signal();
             let mut sending = pin!(conn.send(&big));
             stuck(&runtime, sending.as_mut(), &peer).await;
-            let mut handing_over = pin!(stream.take_handover());
+            let mut handing_over = pin!(conn.clone().take_handover());
             let waiting = futures_lite::future::poll_once(handing_over.as_mut()).await;
             assert!(waiting.is_none(), "the hand-over didn't wait for the send");
             wait_until(|| !conn.inner.socket_status.stop.reading());
@@ -4284,7 +3571,7 @@ mod tests {
                 matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset),
                 "{e}"
             );
-            assert_eq!(unread(&handed_over.unwrap()), queued);
+            assert!(handed_over.is_ok(), "{handed_over:?}");
         });
     }
 
@@ -4316,7 +3603,7 @@ mod tests {
             assert_eq!(&received.data()[..], &before.data()[..]);
             let conn = Connection::from(&stream);
 
-            let error = stream.take_handover().await.unwrap_err();
+            let error = conn.clone().take_handover().await.unwrap_err();
 
             assert_fds_dropped(&error);
             let mut stream = MessageStream::from(&conn);
@@ -4347,11 +3634,11 @@ mod tests {
             let socket = registered(&runtime, theirs, DropsOne::default()).unwrap();
             let waiter = InlineWaiter::default();
             let (started, released) = (waiter.started.clone(), waiter.released.clone());
-            let stream = Builder::authenticated_socket(socket, Guid::generate())
+            let conn = Builder::authenticated_socket(socket, Guid::generate())
                 .on_runtime(&runtime)
                 .p2p()
                 .serve_at(PATH, waiter)
-                .build_message_stream()
+                .build()
                 .await
                 .unwrap();
             let wait = Message::method_call(PATH, "Wait")
@@ -4361,7 +3648,7 @@ mod tests {
             (&peer).write_all(&wait.data()[..]).unwrap();
             started.passed().await;
 
-            let mut handing_over = pin!(stream.take_handover());
+            let mut handing_over = pin!(conn.take_handover());
             let handed_over = futures_lite::future::poll_once(handing_over.as_mut()).await;
             assert!(
                 handed_over.is_none(),
@@ -4390,14 +3677,13 @@ mod tests {
     fn the_rest_of_a_send_cut_off_midway_is_handed_over() {
         under_every_runtime(|runtime| async move {
             for record in [false, true] {
-                let (stream, peer, _probe) = served(&runtime).await;
-                let conn = Connection::from(&stream);
+                let (conn, peer, _probe) = served(&runtime).await;
                 let (big, next) = (big_signal(), signal(1));
                 stuck(&runtime, pin!(conn.send(&big)), &peer).await;
                 let unwritten = conn.unwritten_len();
                 assert!(unwritten > 0, "the send left nothing to write");
 
-                let handover = stream.take_handover().await.unwrap();
+                let handover = conn.clone().take_handover().await.unwrap();
 
                 assert_eq!(handover.unwritten_len(), unwritten, "record: {record}");
                 assert_eq!(conn.unwritten_len(), 0);
@@ -4429,14 +3715,13 @@ mod tests {
     #[timeout(15000)]
     fn a_send_that_waits_for_the_peer_holds_no_hand_over_up() {
         under_every_runtime(|runtime| async move {
-            let (stream, peer, _probe) = served(&runtime).await;
-            let conn = Connection::from(&stream);
+            let (conn, peer, _probe) = served(&runtime).await;
             let msgs = [big_signal(), signal(1)];
             let mut sending = pin!(conn.send_all(&msgs));
             stuck(&runtime, sending.as_mut(), &peer).await;
 
             let (handed_over, sent) =
-                futures_util::future::join(stream.take_handover(), sending).await;
+                futures_util::future::join(conn.clone().take_handover(), sending).await;
 
             sent.unwrap();
             let handover = handed_over.unwrap();
@@ -4464,15 +3749,14 @@ mod tests {
     #[timeout(15000)]
     fn a_flush_under_way_holds_the_hand_over_up() {
         under_every_runtime(|runtime| async move {
-            let (stream, peer, _probe) = served(&runtime).await;
-            let conn = Connection::from(&stream);
+            let (conn, peer, _probe) = served(&runtime).await;
             let big = big_signal();
             stuck(&runtime, pin!(conn.send(&big)), &peer).await;
             let mut flushing = pin!(conn.flush());
             let flushed = futures_lite::future::poll_once(flushing.as_mut()).await;
             assert!(flushed.is_none(), "the flush didn't wait for the peer");
 
-            let mut handing_over = pin!(stream.take_handover());
+            let mut handing_over = pin!(conn.clone().take_handover());
             let waited = runtime
                 .timeout(handing_over.as_mut(), Duration::from_millis(100))
                 .await;
@@ -4497,8 +3781,7 @@ mod tests {
     #[timeout(15000)]
     fn messages_left_to_write_are_handed_over_with_their_descriptors() {
         under_every_runtime(|runtime| async move {
-            let (stream, peer, _probe) = served(&runtime).await;
-            let conn = Connection::from(&stream);
+            let (conn, peer, probe) = served(&runtime).await;
             let pipes = [pipe(), pipe(), pipe()];
             let with = |i: usize| {
                 Message::signal(PATH, INTERFACE, "WithFd")
@@ -4506,13 +3789,14 @@ mod tests {
                     .unwrap()
             };
             let received = with(0);
-            send_with_fds(&peer, &received.data()[..], &[pipes[0].as_fd()]);
-            wait_until(|| conn.inner.msg_receiver.len() == 1);
+            // The descriptor goes with the first bytes of the message, as D-Bus has it.
+            send_with_fds(&peer, &received.data()[..20], &[pipes[0].as_fd()]);
+            wait_until(|| unread_len(&probe) == 0);
             assert!(conn.prepare_hand_over());
             let kept = [big_signal(), with(1), with(2)];
             conn.send_all(&kept).await.unwrap();
 
-            let handover = stream.take_handover().await.unwrap();
+            let handover = conn.take_handover().await.unwrap();
 
             assert!(handover.unwritten_len() > concat(&kept[1..]).len());
             let inodes: Vec<_> = handover
@@ -4522,7 +3806,6 @@ mod tests {
                 .map(|fd| inode(&fd))
                 .collect();
             assert_eq!(inodes, pipes.each_ref().map(inode));
-            drop(conn);
             let handover = through_a_record(handover, 6);
             let mut stream = Builder::handover(handover)
                 .on_runtime(&runtime)
@@ -4530,6 +3813,7 @@ mod tests {
                 .await
                 .unwrap();
             let conn = Connection::from(&stream);
+            (&peer).write_all(&received.data()[20..]).unwrap();
             let msg = stream.next().await.unwrap().unwrap();
             assert_eq!(&msg.data()[..], &received.data()[..]);
             let mut peer = Reader::new(Arc::new(registered(&runtime, peer, UnixOps).unwrap()));
@@ -4560,11 +3844,11 @@ mod tests {
     #[timeout(15000)]
     fn a_closed_connection_is_not_handed_over() {
         under_every_runtime(|runtime| async move {
-            let (stream, _peer) = channel_pair(&runtime).await;
-            Connection::from(&stream).close().await.unwrap();
+            let (conn, _peer) = channel_pair(&runtime).await;
+            conn.clone().close().await.unwrap();
 
             // The reader of a channel reads on after a close, as long as the peer is there.
-            assert_not_connected(stream.take_handover().await);
+            assert_not_connected(conn.take_handover().await);
         });
     }
 
@@ -4584,7 +3868,7 @@ mod tests {
                 let end = conn.inner.socket_status.stop.reader_end.lock().unwrap();
                 assert!(matches!(*end, ReaderEnd::Ended(_)), "the reader {end:?}");
             }
-            assert_not_connected(stream.take_handover().await);
+            assert_not_connected(conn.take_handover().await);
         });
     }
 
@@ -4597,11 +3881,11 @@ mod tests {
 
         futures_lite::future::block_on(async {
             let guid = Guid::generate();
-            let (stream, _peer) = futures_util::try_join!(
+            let (conn, _peer) = futures_util::try_join!(
                 Builder::authenticated_socket(ours, guid.clone())
                     .p2p()
                     .runtime(runtime.clone())
-                    .build_message_stream(),
+                    .build(),
                 Builder::authenticated_socket(theirs, guid)
                     .p2p()
                     .runtime(TestRuntime::new())
@@ -4610,125 +3894,25 @@ mod tests {
             .unwrap();
 
             runtime.abort_tasks();
-            Connection::from(&stream).closed().await;
+            conn.closed().await;
 
-            assert_not_connected(stream.take_handover().await);
-        });
-    }
-
-    /// A hand-over through a stream fails, and does nothing to the connection, which reads on,
-    /// while the connection has another stream without a match rule, be it a clone of the stream
-    /// or one made from the connection. The stream goes with the hand-over, so a hand-over through
-    /// the other one goes through then.
-    #[test]
-    #[timeout(15000)]
-    fn a_hand_over_through_a_stream_fails_while_the_connection_has_another() {
-        under_every_runtime(|runtime| async move {
-            for clone in [true, false] {
-                let (stream, peer) = channel_pair(&runtime).await;
-                let conn = Connection::from(&stream);
-                let mut other = match clone {
-                    true => stream.clone(),
-                    false => MessageStream::from(&conn),
-                };
-
-                let refused = stream.take_handover().await;
-
-                assert!(
-                    matches!(refused, Err(Error::Unsupported)),
-                    "clone: {clone}, {refused:?}"
-                );
-                peer.send(&signal(1)).await.unwrap();
-                let received = other.next().await.unwrap().unwrap();
-                assert_eq!(members(&[received]), ["Test"], "clone: {clone}");
-                peer.send(&signal(2)).await.unwrap();
-                queued(&conn).await;
-                let handover = other.take_handover().await.unwrap();
-                assert_eq!(
-                    who_had(&handover),
-                    [(Type::Signal, Had::NONE)],
-                    "clone: {clone}"
-                );
-            }
-        });
-    }
-
-    /// A stream without a match rule that is made while a hand-over through another stream waits
-    /// for the calls under way, and let go of before the connection stops reading, may have had
-    /// what the hand-over holds: the hand-over fails once the connection stopped reading, and so
-    /// does every later one, through a stream or through none.
-    #[test]
-    #[timeout(15000)]
-    fn a_stream_made_while_the_connection_is_handed_over_fails_the_hand_over() {
-        under_every_runtime(|runtime| async move {
-            let (stream, peer) = serving(&runtime, InlineAsker).await;
-            let conn = Connection::from(&stream);
-            let mut peer_stream = MessageStream::from(&peer);
-
-            let asking = peer.call_method(None::<()>, PATH, Some(INTERFACE), "Ask", &());
-            let handing_over = async {
-                // The method of the call asks the peer, so the call is under way.
-                let question = peer_stream.next().await.unwrap().unwrap();
-                let mut handing_over = pin!(stream.take_handover());
-                let handed_over = futures_lite::future::poll_once(handing_over.as_mut()).await;
-                assert!(handed_over.is_none(), "{handed_over:?}");
-                {
-                    let _made = MessageStream::from(&conn);
-                }
-                peer.reply(&question.header(), &"told").await.unwrap();
-
-                handing_over.await
-            };
-            let (answer, refused) = futures_util::future::join(asking, handing_over).await;
-
-            answer.unwrap();
-            assert_not_connected(refused);
-            assert_not_connected(MessageStream::from(&conn).take_handover().await);
             assert_not_connected(conn.take_handover().await);
         });
     }
 
-    /// Nothing that zbus makes for a connection counts as another stream without a match rule: a
-    /// connection that has an object server, a proxy with a stream of its signals and a stream for
-    /// a match rule is handed over through its one stream without a match rule.
-    #[cfg(feature = "proxy")]
-    #[test]
-    #[timeout(15000)]
-    fn a_connection_with_streams_for_match_rules_is_handed_over_through_its_stream() {
-        under_every_runtime(|runtime| async move {
-            let (stream, peer) = serving(&runtime, Echo).await;
-            let conn = Connection::from(&stream);
-            // A unique name, which a peer-to-peer connection needs no bus to resolve.
-            let proxy = crate::Proxy::new(&conn, ":1.1", PATH, INTERFACE)
-                .await
-                .unwrap();
-            let _signals = proxy.receive_signal("Test").await.unwrap();
-            let _for_a_rule = MessageStream::for_match_rule(signals(), &conn, None)
-                .await
-                .unwrap();
-            let reply = peer
-                .call_method(None::<()>, PATH, Some(INTERFACE), "Echo", &"served")
-                .await
-                .unwrap();
-            assert_eq!(reply.body().deserialize::<&str>().unwrap(), "served");
-
-            let handover = stream.take_handover().await.unwrap();
-
-            assert_eq!(who_had(&handover), [(Type::MethodCall, Had::SERVER)]);
-        });
-    }
-
-    /// Of two hand-overs of a connection at once, through its stream and through none, one hands
-    /// it over and the other finds it handed over already.
+    /// Of two hand-overs of a connection at once, one hands it over and the other finds it handed
+    /// over already.
     #[test]
     #[timeout(15000)]
     fn a_connection_is_handed_over_once() {
         under_every_runtime(|runtime| async move {
-            let (stream, _peer) = channel_pair(&runtime).await;
-            let conn = Connection::from(&stream);
+            let (conn, _peer) = channel_pair(&runtime).await;
 
-            let handing_over = conn.clone().take_handover();
-            let handovers = futures_util::future::join(stream.take_handover(), handing_over).await;
+            let handovers = futures_util::future::join(
+                conn.clone().take_handover(),
+                conn.clone().take_handover(),
+            )
+            .await;
 
             let (handover, refused) = match handovers {
                 (Ok(handover), refused) | (refused, Ok(handover)) => (handover, refused),
@@ -4745,16 +3929,17 @@ mod tests {
         });
     }
 
-    /// A connection over a channel hands over its halves, with the messages that its stream had
-    /// queued, and a connection that takes over gets those, then those that it is yet to read,
-    /// while its peer goes on sending.
+    /// A connection over a channel hands over its halves, while its peer goes on sending: its
+    /// stream yields the messages that it read, then ends, and the stream of a connection that
+    /// takes over yields those that it is yet to read, so each message comes once, in order.
     #[test]
     #[timeout(15000)]
     fn a_channel_is_handed_over_with_the_messages_that_it_is_yet_to_read() {
         under_every_runtime(|runtime| async move {
             // However many of the messages the stream yielded before the hand-over.
             for taken in [0, 7, 50] {
-                let (mut stream, peer) = channel_pair(&runtime).await;
+                let (conn, peer) = channel_pair(&runtime).await;
+                let mut stream = MessageStream::from(&conn);
                 let msgs: Vec<_> = (0..50).map(signal).collect();
 
                 let sending = async {
@@ -4767,7 +3952,10 @@ mod tests {
                     for _ in 0..taken {
                         received.push(stream.next().await.unwrap().unwrap());
                     }
-                    let handover = stream.take_handover().await.unwrap();
+                    let handover = conn.take_handover().await.unwrap();
+                    while let Some(msg) = stream.next().await {
+                        received.push(msg.unwrap());
+                    }
                     // A channel has no descriptor to pass on.
                     assert_eq!(handover.saved_len(), None, "{handover:?}");
                     assert_eq!(handover.fds().len(), 0);
@@ -4791,57 +3979,6 @@ mod tests {
                     .collect();
                 assert_eq!(numbers, (0..50).collect::<Vec<_>>(), "taken: {taken}");
             }
-        });
-    }
-
-    /// A connection that takes over a channel puts the messages that come over the channel after
-    /// those that it was handed, so its streams, joined in the order of the positions of their
-    /// messages, yield them in the order that they came in.
-    #[test]
-    #[timeout(15000)]
-    fn messages_after_a_take_over_are_ordered_after_those_handed_over() {
-        under_every_runtime(|runtime| async move {
-            let (stream, peer) = channel_pair(&runtime).await;
-            let [handed, live] = ["Handed", "Live"]
-                .map(|member| Message::signal(PATH, INTERFACE, member).build(&()).unwrap());
-
-            peer.send(&handed).await.unwrap();
-            // Queued on the stream, which hands it over.
-            queued(&Connection::from(&stream)).await;
-            let handover = stream.take_handover().await.unwrap();
-            let mut stream = Builder::handover(handover)
-                .on_runtime(&runtime)
-                .build_message_stream()
-                .await
-                .unwrap();
-            // A clone has what the stream has queued, and gets what the stream gets.
-            let only = |member: &'static str| {
-                let is_member = move |msg: &Result<Message>| {
-                    msg.as_ref()
-                        .is_ok_and(|msg| msg.header().member().unwrap().as_str() == member)
-                };
-
-                ordered_stream::OrderedStreamExt::filter(stream.clone(), is_member)
-            };
-            let joined = ordered_stream::join(only("Handed"), only("Live"));
-            peer.send(&live).await.unwrap();
-            let received = [
-                stream.next().await.unwrap().unwrap(),
-                stream.next().await.unwrap().unwrap(),
-            ];
-
-            assert_eq!(members(&received), ["Handed", "Live"]);
-            assert!(
-                received[0].recv_position() < received[1].recv_position(),
-                "{received:?}"
-            );
-            // Both are queued on the clones by now.
-            let joined: Vec<_> = ordered_stream::OrderedStreamExt::into_stream(joined)
-                .take(2)
-                .map(Result::unwrap)
-                .collect()
-                .await;
-            assert_eq!(members(&joined), ["Handed", "Live"]);
         });
     }
 
@@ -4869,7 +4006,7 @@ mod tests {
             let received = stream.next().await.unwrap().unwrap();
             assert_eq!(&received.data()[..], &msgs[0].data()[..]);
             wait_until(|| unread_len(&probe) == 0);
-            let handover = stream.take_handover().await.unwrap();
+            let handover = Connection::from(&stream).take_handover().await.unwrap();
 
             assert_eq!(unread(&handover), &msgs[1].data()[..10]);
             assert_eq!(handover.saved_len(), None, "{handover:?}");
@@ -4969,8 +4106,8 @@ mod tests {
         });
     }
 
-    /// A connection to a bus that is handed over, through its stream or not, carries over the rule
-    /// of signals that its stream holds at the bus, and leaves no call that removes it: the
+    /// A connection to a bus that is handed over carries over the rule of signals that its stream
+    /// holds at the bus, and leaves no call that removes it: the
     /// connection that takes over goes on with the rule, with no call that adds it again, and its
     /// first stream for the rule yields the signals that came in for it since the hand-over, then
     /// those after, and the hand-over of that connection carries the rule over in turn. The rule of
@@ -4980,16 +4117,15 @@ mod tests {
     #[timeout(15000)]
     fn a_bus_connection_goes_on_with_the_match_rules_of_its_streams() {
         under_every_runtime(|runtime| async move {
-            for through_its_stream in [false, true] {
+            {
                 // A peer-to-peer connection plays the bus.
                 let (mut bus, ours) = over_a_socket_pair(&runtime).await;
                 let bus_conn = Connection::from(&bus);
-                let stream = Builder::handover(handover(HandoverSocket::UnixStream(ours), false))
+                let conn = Builder::handover(handover(HandoverSocket::UnixStream(ours), false))
                     .on_runtime(&runtime)
-                    .build_message_stream()
+                    .build()
                     .await
                     .unwrap();
-                let conn = Connection::from(&stream);
                 let (signals_stream, _) = futures_util::future::join(
                     MessageStream::for_match_rule(signals(), &conn, None),
                     answer(&mut bus, "AddMatch"),
@@ -5000,11 +4136,7 @@ mod tests {
                     .await
                     .unwrap();
 
-                let mut handover = if through_its_stream {
-                    stream.take_handover().await.unwrap()
-                } else {
-                    conn.take_handover().await.unwrap()
-                };
+                let mut handover = conn.take_handover().await.unwrap();
 
                 let held = HeldRule {
                     rule: signals().into(),
@@ -6736,57 +5868,6 @@ mod tests {
         );
     }
 
-    /// A build that takes over every name of its builder needs no reply from the bus, so the
-    /// stream that it builds along with the connection doesn't hold it up, however much comes in
-    /// for the stream first, more than its queue has room for: here, the messages that the
-    /// hand-over holds, and those that wait in the socket. The stream yields all of them, in order.
-    #[test]
-    #[timeout(15000)]
-    fn a_build_that_takes_over_its_names_waits_for_no_room_in_its_stream() {
-        under_every_runtime(|runtime| async move {
-            // More than the queue of the stream has room for.
-            const BACKLOG: u32 = 4 * DEFAULT_MAX_QUEUED.get() as u32 + 8;
-            // Few enough for the socket of the bus to stay writable: the kernel reports one whose
-            // peer left a quarter of its send buffer unread, some 65 small messages, as not
-            // writable, and a runtime that waits for that before it writes would wait for good.
-            const WAITING: u32 = 16;
-            let (mut bus, ours) = over_a_socket_pair(&runtime).await;
-            let bus_conn = Connection::from(&bus);
-            let name = WellKnownName::from_static_str_unchecked("org.zbus.Backlog");
-            let mut handover = handover(HandoverSocket::UnixStream(ours), false);
-            handover.names = vec![HeldName {
-                name: name.clone(),
-                flags: RequestNameFlags::default(),
-                status: NameStatus::Owner,
-            }];
-            handover.rules = rules_of(&handover.names);
-            let held: Vec<_> = (0..BACKLOG - WAITING).map(signal).collect();
-            handover.queued = nobody_had(&held);
-            for n in BACKLOG - WAITING..BACKLOG {
-                bus_conn.send(&signal(n)).await.unwrap();
-            }
-
-            let mut stream = Builder::handover(handover)
-                .on_runtime(&runtime)
-                .name(name.clone())
-                .build_message_stream()
-                .await
-                .unwrap();
-
-            let yielded: Vec<_> = stream
-                .by_ref()
-                .take(BACKLOG as usize)
-                .map(|msg| msg.unwrap().body().deserialize::<u32>().unwrap())
-                .collect()
-                .await;
-            assert_eq!(yielded, (0..BACKLOG).collect::<Vec<_>>());
-            let conn = Connection::from(&stream);
-            assert!(conn.inner.registered_names.lock().await.contains_key(&name));
-            // The first call that the bus gets is this one.
-            ping(&conn, &mut bus, answer).await;
-        });
-    }
-
     /// The wait of a hand-over for the tasks that watch the names of the connection ends once the
     /// last of them ends, and at once where there are none.
     #[test]
@@ -7016,8 +6097,9 @@ mod tests {
         });
     }
 
-    /// A method call that a connection left unread, queued on its stream or in what it read after
-    /// that, goes to the interface served on the connection that takes over, which replies to it.
+    /// A method call that a connection left, one that it read and that its object server didn't
+    /// take, or one in what it read after that, goes to the interface served on the connection that
+    /// takes over, which replies to it.
     #[test]
     #[timeout(15000)]
     fn a_method_call_left_unread_is_served_once_taken_over() {
@@ -7030,7 +6112,7 @@ mod tests {
                     .unwrap();
                 let mut handover = handover(HandoverSocket::UnixStream(ours), true);
                 if queued {
-                    handover.queued = nobody_had(std::slice::from_ref(&call));
+                    handover.queued = vec![call.clone()];
                 } else {
                     handover.tail = call.data().to_vec();
                 }
@@ -7053,74 +6135,13 @@ mod tests {
         });
     }
 
-    /// A connection that takes over hands each message of the hand-over, whether it comes as it
-    /// is or through its record, to those that are yet to get it, and to no other: its stream
-    /// yields those that no stream had, and its object server answers the method calls that no
-    /// object server had, each once.
-    #[test]
-    #[timeout(15000)]
-    fn a_message_taken_over_goes_to_those_that_are_yet_to_get_it() {
-        under_every_runtime(|runtime| async move {
-            for record in [false, true] {
-                let (mut peer_stream, ours) = over_a_socket_pair(&runtime).await;
-                let peer = Connection::from(&peer_stream);
-                let mut handover = handover(HandoverSocket::UnixStream(ours), true);
-                handover.queued = vec![
-                    (echo("an object server had"), Had::SERVER),
-                    (signal(1), Had::STREAM),
-                    (echo("a stream had"), Had::STREAM),
-                    (echo("both had"), Had::STREAM | Had::SERVER),
-                    (echo("nobody had"), Had::NONE),
-                ];
-                let handover = if record {
-                    through_a_record(handover, 5)
-                } else {
-                    handover
-                };
-
-                let mut stream = Builder::handover(handover)
-                    .on_runtime(&runtime)
-                    .serve_at(PATH, Echo)
-                    .build_message_stream()
-                    .await
-                    .unwrap();
-
-                // What the peer sends next comes right after what the stream yields of them.
-                peer.send(&signal(2)).await.unwrap();
-                let mut yielded = Vec::new();
-                for _ in 0..3 {
-                    let msg = stream.next().await.unwrap().unwrap();
-                    yielded.push(match msg.message_type() {
-                        Type::MethodCall => msg.body().deserialize::<String>().unwrap(),
-                        _ => msg.body().deserialize::<u32>().unwrap().to_string(),
-                    });
-                }
-                assert_eq!(
-                    yielded,
-                    ["an object server had", "nobody had", "2"],
-                    "record: {record}"
-                );
-                // A call that the peer makes next is answered along with those of them that the
-                // object server answers, each in a task of its own.
-                peer.send(&echo("after")).await.unwrap();
-                assert_eq!(
-                    replies(&mut peer_stream, 3).await,
-                    ["a stream had", "after", "nobody had"],
-                    "record: {record}"
-                );
-            }
-        });
-    }
-
-    /// A method call that the object server of a connection answered, and that the stream that the
-    /// connection is handed over through didn't yield, is handed over as one that an object server
-    /// had: the stream of the connection that takes over yields it, and its object server doesn't
-    /// answer it again.
+    /// A method call that the object server of a connection answered is not handed over: the
+    /// object server of the connection that takes over doesn't answer it again.
     #[test]
     #[timeout(15000)]
     fn a_call_that_was_answered_is_not_answered_again() {
         under_every_runtime(|runtime| async move {
-            let (stream, peer) = serving(&runtime, Asker).await;
+            let (conn, peer) = serving(&runtime, Asker).await;
             let mut peer_stream = MessageStream::from(&peer);
             let reply = peer
                 .call_method(None::<()>, PATH, Some(INTERFACE), "Echo", &"once")
@@ -7130,17 +6151,15 @@ mod tests {
             // The stream of the peer gets that reply too, once its call has it.
             assert_eq!(replies(&mut peer_stream, 1).await, ["once"]);
 
-            let handover = stream.take_handover().await.unwrap();
+            let handover = conn.take_handover().await.unwrap();
 
-            assert_eq!(who_had(&handover), [(Type::MethodCall, Had::SERVER)]);
-            let mut stream = Builder::handover(handover)
+            assert!(handover.queued.is_empty(), "{:?}", handover.queued);
+            let _conn = Builder::handover(handover)
                 .on_runtime(&runtime)
                 .serve_at(PATH, Asker)
-                .build_message_stream()
+                .build()
                 .await
                 .unwrap();
-            let call = stream.next().await.unwrap().unwrap();
-            assert_eq!(call.body().deserialize::<&str>().unwrap(), "once");
             // The answer to the next call is the next message that the peer gets.
             peer.send(&echo("after")).await.unwrap();
             let reply = peer_stream.next().await.unwrap().unwrap();
@@ -7159,7 +6178,7 @@ mod tests {
     fn calls_under_way_are_answered_and_those_after_them_are_handed_over() {
         under_every_runtime(|runtime| async move {
             for inline in [false, true] {
-                let (stream, peer) = match inline {
+                let (conn, peer) = match inline {
                     false => serving(&runtime, Asker).await,
                     true => serving(&runtime, InlineAsker).await,
                 };
@@ -7170,7 +6189,7 @@ mod tests {
                     // The method of the call asks the peer, so the call is under way.
                     let question = peer_stream.next().await.unwrap().unwrap();
                     assert_eq!(question.header().member().unwrap().as_str(), "Tell");
-                    let mut handing_over = pin!(stream.take_handover());
+                    let mut handing_over = pin!(conn.clone().take_handover());
                     let handed_over = futures_lite::future::poll_once(handing_over.as_mut()).await;
                     assert!(
                         handed_over.is_none(),
@@ -7185,162 +6204,22 @@ mod tests {
 
                 let answer = answer.unwrap();
                 assert_eq!(answer.body().deserialize::<&str>().unwrap(), "told");
-                // The stream yielded none of the two calls, nor what the peer told.
-                assert_eq!(
-                    who_had(&handover),
-                    [
-                        (Type::MethodCall, Had::SERVER),
-                        (Type::MethodCall, Had::NONE),
-                        (Type::MethodReturn, Had::NONE),
-                    ],
-                    "inline: {inline}"
+                assert!(
+                    conn.is_closed(),
+                    "the connection is open after its hand-over, inline: {inline}"
                 );
+                assert_eq!(members(&handover.queued), ["Echo"], "inline: {inline}");
                 let answer = peer_stream.next().await.unwrap().unwrap();
                 assert_eq!(answer.body().deserialize::<&str>().unwrap(), "told");
-                let mut stream = Builder::handover(handover)
+                let _conn = Builder::handover(handover)
                     .on_runtime(&runtime)
                     .serve_at(PATH, Asker)
-                    .build_message_stream()
+                    .build()
                     .await
                     .unwrap();
                 peer.send(&echo("after")).await.unwrap();
                 assert_eq!(replies(&mut peer_stream, 2).await, ["after", "left"]);
-                let mut yielded = Vec::new();
-                for _ in 0..4 {
-                    yielded.push(stream.next().await.unwrap().unwrap().message_type());
-                }
-                assert_eq!(
-                    yielded,
-                    [
-                        Type::MethodCall,
-                        Type::MethodCall,
-                        Type::MethodReturn,
-                        Type::MethodCall,
-                    ]
-                );
             }
-        });
-    }
-
-    /// A method call that the stream of a connection yielded, and that its object server is yet to
-    /// take as the connection is handed over, as it is in the method of the call before it, is
-    /// handed over as one that the stream had: the object server of the connection that takes over
-    /// answers it, and its stream doesn't yield it again.
-    #[test]
-    #[timeout(15000)]
-    fn a_call_that_the_stream_yielded_is_handed_over_for_the_object_server() {
-        under_every_runtime(|runtime| async move {
-            let (mut stream, peer) = serving(&runtime, InlineAsker).await;
-            let mut peer_stream = MessageStream::from(&peer);
-
-            let asking = peer.call_method(None::<()>, PATH, Some(INTERFACE), "Ask", &());
-            let handing_over = async {
-                let question = peer_stream.next().await.unwrap().unwrap();
-                // The object server runs the method of the first call itself, so the second one
-                // waits for it, while the stream yields both.
-                peer.send(&echo("queued")).await.unwrap();
-                for member in ["Ask", "Echo"] {
-                    let call = stream.next().await.unwrap().unwrap();
-                    assert_eq!(call.header().member().unwrap().as_str(), member);
-                }
-                let mut handing_over = pin!(stream.take_handover());
-                let handed_over = futures_lite::future::poll_once(handing_over.as_mut()).await;
-                assert!(
-                    handed_over.is_none(),
-                    "handed over with a call under way: {handed_over:?}"
-                );
-                peer.reply(&question.header(), &"told").await.unwrap();
-
-                handing_over.await.unwrap()
-            };
-            let (answer, handover) = futures_util::future::join(asking, handing_over).await;
-
-            answer.unwrap();
-            assert_eq!(
-                who_had(&handover),
-                [
-                    (Type::MethodCall, Had::STREAM),
-                    (Type::MethodReturn, Had::NONE),
-                ]
-            );
-            let answer = peer_stream.next().await.unwrap().unwrap();
-            assert_eq!(answer.body().deserialize::<&str>().unwrap(), "told");
-            let mut stream = Builder::handover(handover)
-                .on_runtime(&runtime)
-                .serve_at(PATH, Asker)
-                .build_message_stream()
-                .await
-                .unwrap();
-            let reply = peer_stream.next().await.unwrap().unwrap();
-            assert_eq!(reply.body().deserialize::<&str>().unwrap(), "queued");
-            let told = stream.next().await.unwrap().unwrap();
-            assert_eq!(told.message_type(), Type::MethodReturn);
-            // What the peer sends next is what the stream yields next.
-            peer.send(&signal(1)).await.unwrap();
-            let next = stream.next().await.unwrap().unwrap();
-            assert_eq!(next.message_type(), Type::Signal);
-        });
-    }
-
-    /// A connection is handed over through no stream too, as one whose object server takes its
-    /// method calls, and which was built without a stream: the object server takes no more calls,
-    /// the call that it has under way is answered, and the one that it didn't take is handed
-    /// over, as one that nobody had, for the object server of the connection that takes over to
-    /// answer it.
-    #[test]
-    #[timeout(15000)]
-    fn a_connection_is_handed_over_through_no_stream() {
-        under_every_runtime(|runtime| async move {
-            let guid = Guid::generate();
-            let (ours, theirs) = Channel::pair();
-            let (conn, peer) = futures_util::try_join!(
-                Builder::authenticated_socket(ours, guid.clone())
-                    .on_runtime(&runtime)
-                    .p2p()
-                    .serve_at(PATH, InlineAsker)
-                    .build(),
-                Builder::authenticated_socket(theirs, guid)
-                    .on_runtime(&runtime)
-                    .p2p()
-                    .build(),
-            )
-            .unwrap();
-            let mut peer_stream = MessageStream::from(&peer);
-
-            let asking = peer.call_method(None::<()>, PATH, Some(INTERFACE), "Ask", &());
-            let handing_over = async {
-                let question = peer_stream.next().await.unwrap().unwrap();
-                // The object server runs the method of the first call itself, so the second one
-                // waits for it.
-                peer.send(&echo("left")).await.unwrap();
-                let mut handing_over = pin!(conn.clone().take_handover());
-                let handed_over = futures_lite::future::poll_once(handing_over.as_mut()).await;
-                assert!(
-                    handed_over.is_none(),
-                    "handed over with a call under way: {handed_over:?}"
-                );
-                peer.reply(&question.header(), &"told").await.unwrap();
-
-                handing_over.await.unwrap()
-            };
-            let (answer, handover) = futures_util::future::join(asking, handing_over).await;
-
-            answer.unwrap();
-            assert!(
-                conn.is_closed(),
-                "the connection is open after its hand-over"
-            );
-            assert_eq!(who_had(&handover), [(Type::MethodCall, Had::NONE)]);
-            let answer = peer_stream.next().await.unwrap().unwrap();
-            assert_eq!(answer.body().deserialize::<&str>().unwrap(), "told");
-            let _conn = Builder::handover(handover)
-                .on_runtime(&runtime)
-                .serve_at(PATH, Asker)
-                .build()
-                .await
-                .unwrap();
-            peer.send(&echo("after")).await.unwrap();
-            assert_eq!(replies(&mut peer_stream, 2).await, ["after", "left"]);
         });
     }
 
@@ -7352,7 +6231,7 @@ mod tests {
     fn work_that_waits_for_the_listener_of_a_response_is_not_waited_for() {
         under_every_runtime(|runtime| async move {
             let announcement = Arc::new(Announcement::default());
-            let (stream, peer) = serving(&runtime, Announcer(announcement.clone())).await;
+            let (conn, peer) = serving(&runtime, Announcer(announcement.clone())).await;
             let mut peer_stream = MessageStream::from(&peer);
 
             let reply = peer
@@ -7362,7 +6241,7 @@ mod tests {
             assert_eq!(reply.body().deserialize::<&str>().unwrap(), "announcing");
             // The task of the method is past the listener, and yet to send the signal.
             announcement.answered.passed().await;
-            let handover = stream.take_handover().await.unwrap();
+            let handover = conn.take_handover().await.unwrap();
             announcement.released.open();
             announcement.tried.passed().await;
 
@@ -7394,7 +6273,7 @@ mod tests {
     fn work_that_follows_a_response_is_waited_for() {
         under_every_runtime(|runtime| async move {
             let announcement = Arc::new(Announcement::default());
-            let (stream, peer) = serving(&runtime, Announcer(announcement.clone())).await;
+            let (conn, peer) = serving(&runtime, Announcer(announcement.clone())).await;
             let mut peer_stream = MessageStream::from(&peer);
 
             let reply = peer
@@ -7404,7 +6283,7 @@ mod tests {
             assert_eq!(reply.body().deserialize::<&str>().unwrap(), "announcing");
             // The work is under way, and yet to send the signal.
             announcement.answered.passed().await;
-            let mut handing_over = pin!(stream.take_handover());
+            let mut handing_over = pin!(conn.take_handover());
             let handed_over = futures_lite::future::poll_once(handing_over.as_mut()).await;
             assert!(
                 handed_over.is_none(),
@@ -7416,14 +6295,8 @@ mod tests {
 
             let sent = announcement.sent.lock().unwrap().take().unwrap();
             sent.unwrap();
-            // The stream yielded neither call, and the object server left the second one.
-            assert_eq!(
-                who_had(&handover),
-                [
-                    (Type::MethodCall, Had::SERVER),
-                    (Type::MethodCall, Had::NONE)
-                ]
-            );
+            // The object server left the second call.
+            assert_eq!(members(&handover.queued), ["Echo"]);
             // The peer gets the reply, and then the signal.
             let reply = peer_stream.next().await.unwrap().unwrap();
             assert_eq!(reply.message_type(), Type::MethodReturn, "{reply:?}");
@@ -7444,8 +6317,7 @@ mod tests {
                 let gated = GatedRuntime::holding("response follow-up");
                 let runtime = Runtime::from_external(gated.clone());
                 let announcement = Arc::new(Announcement::default());
-                let (stream, peer) = serving(&runtime, Announcer(announcement.clone())).await;
-                let conn = Connection::from(&stream);
+                let (conn, peer) = serving(&runtime, Announcer(announcement.clone())).await;
                 let member = match early {
                     false => "AnnounceAfter",
                     true => "AnnounceOnceLetGo",
@@ -7456,7 +6328,7 @@ mod tests {
                     calling.as_mut().await.unwrap();
                 }
 
-                let mut handing_over = pin!(stream.take_handover());
+                let mut handing_over = pin!(conn.clone().take_handover());
                 if early {
                     // The method of the call waits to be let go, so the call is under way.
                     let entered = pin!(announcement.entered.passed());
@@ -7494,9 +6366,9 @@ mod tests {
 
     /// Both ends of a channel are handed over, the one that serves an interface first, and taken
     /// over, with all that was on its way between them: a call that the object server didn't
-    /// take, calls that the channel held, calls that a send kept, and a reply that the stream of
-    /// the other end didn't yield. Each call is answered once, and the stream of the connection
-    /// that takes over yields the replies in the order of their calls.
+    /// take, calls that the channel held, and calls that a send kept. Each call is answered once,
+    /// and the stream of the connection that takes over yields the replies in the order of their
+    /// calls.
     #[test]
     #[timeout(15000)]
     fn both_ends_of_a_channel_are_handed_over_with_what_is_on_its_way() {
@@ -7542,7 +6414,7 @@ mod tests {
 
                 handing_over.await.unwrap()
             };
-            assert_eq!(who_had(&service_handover), [(Type::MethodCall, Had::NONE)]);
+            assert_eq!(members(&service_handover.queued), ["Echo"]);
             // Nobody reads the channel now: it holds the calls that it has room for, and the sends
             // keep the others, as the hand-over of the caller is prepared.
             assert!(caller.prepare_hand_over());
@@ -7551,10 +6423,10 @@ mod tests {
                 caller.send(&echo(text)).await.unwrap();
             }
             assert_ne!(caller.unwritten_len(), 0);
-            // The stream is yet to yield the answer to the first call, once the caller read it.
-            queued(&caller).await;
-            let caller_handover = stream.take_handover().await.unwrap();
-            assert_eq!(who_had(&caller_handover), [(Type::MethodReturn, Had::NONE)]);
+            // The answer to the first call, which the hand-over of the caller doesn't hold.
+            let answer = stream.next().await.unwrap().unwrap();
+            assert_eq!(answer.body().deserialize::<&str>().unwrap(), "told");
+            let caller_handover = caller.take_handover().await.unwrap();
             assert_ne!(caller_handover.unwritten_len(), 0);
 
             let _service = Builder::handover(service_handover)
@@ -7577,12 +6449,12 @@ mod tests {
             caller.send(&echo("after")).await.unwrap();
 
             let mut answers = Vec::new();
-            for _ in 0..texts.len() + 3 {
+            for _ in 0..texts.len() + 2 {
                 let reply = stream.next().await.unwrap().unwrap();
                 assert_eq!(reply.message_type(), Type::MethodReturn, "{reply:?}");
                 answers.push(reply.body().deserialize::<String>().unwrap());
             }
-            let expected: Vec<_> = ["told", "left"]
+            let expected: Vec<_> = ["left"]
                 .into_iter()
                 .chain(texts.iter().map(String::as_str))
                 .chain(["after"])
@@ -7591,18 +6463,17 @@ mod tests {
         });
     }
 
-    /// The streams of a connection that is handed over through none of them, one for a match rule
-    /// among them, as the stream of a proxy is, yield what the connection read, then end, with no
-    /// error before their end, and a call that waits for its reply fails. The hand-over holds none
-    /// of the messages that the connection read.
+    /// The streams of a connection that is handed over, one for a match rule among them, as the
+    /// stream of a proxy is, yield what the connection read, then end, with no error before their
+    /// end, and a call that waits for its reply fails. The hand-over holds none of the messages
+    /// that the connection read.
     #[test]
     #[timeout(15000)]
-    fn the_streams_of_a_connection_handed_over_through_none_end() {
+    fn the_streams_of_a_connection_that_is_handed_over_end() {
         under_every_runtime(|runtime| async move {
-            let (stream, peer) = channel_pair(&runtime).await;
-            let conn = Connection::from(&stream);
+            let (conn, peer) = channel_pair(&runtime).await;
             let mut streams = [
-                stream,
+                MessageStream::from(&conn),
                 MessageStream::for_match_rule(signals(), &conn, None)
                     .await
                     .unwrap(),
@@ -7622,7 +6493,6 @@ mod tests {
             let (reply, handover) = futures_util::future::join(calling, handing_over).await;
 
             assert_not_connected(reply);
-            assert!(handover.queued.is_empty());
             assert_eq!(handover.unread_len(), 0);
             for stream in &mut streams {
                 let received = stream.next().await.unwrap().unwrap();
@@ -7640,10 +6510,7 @@ mod tests {
     #[timeout(15000)]
     fn a_hand_over_given_up_on_with_a_call_under_way_stops_the_connection() {
         under_every_runtime(|runtime| async move {
-            // The hand-overs go through no stream, as one through a stream takes the stream, so
-            // that no later hand-over goes on from it.
-            let (stream, peer) = serving(&runtime, Asker).await;
-            let conn = Connection::from(stream);
+            let (conn, peer) = serving(&runtime, Asker).await;
             let mut peer_stream = MessageStream::from(&peer);
 
             let asking = peer.call_method(None::<()>, PATH, Some(INTERFACE), "Ask", &());
@@ -7665,76 +6532,7 @@ mod tests {
                 .await;
             assert_not_connected(late);
             let handover = conn.take_handover().await.unwrap();
-            assert!(handover.queued.is_empty(), "{:?}", who_had(&handover));
-        });
-    }
-
-    /// A connection that took a message over hands it on, as it is handed over in turn, as one
-    /// that those had who had it before, whatever it has itself: a method call that an object
-    /// server answered goes on as that through a connection that has no object server.
-    #[test]
-    #[timeout(15000)]
-    fn who_had_a_message_is_handed_on() {
-        under_every_runtime(|runtime| async move {
-            let (ours, _peer) = UnixStream::pair().unwrap();
-            let mut handover = handover(HandoverSocket::UnixStream(ours), true);
-            handover.queued = vec![(echo("answered"), Had::SERVER), (signal(1), Had::NONE)];
-            let stream = Builder::handover(handover)
-                .on_runtime(&runtime)
-                .build_message_stream()
-                .await
-                .unwrap();
-            let conn = Connection::from(&stream);
-            wait_until(|| conn.inner.msg_receiver.len() == 2);
-
-            let handover = stream.take_handover().await.unwrap();
-
-            assert_eq!(
-                who_had(&handover),
-                [(Type::MethodCall, Had::SERVER), (Type::Signal, Had::NONE)]
-            );
-        });
-    }
-
-    /// A connection that checks the bodies of the messages that it receives checks those that it
-    /// takes over too, whether they were queued on the stream of the connection that was handed
-    /// over or in what it read after them.
-    #[cfg(feature = "bus-impl")]
-    #[test]
-    #[timeout(15000)]
-    fn the_bodies_of_messages_left_unread_are_checked() {
-        under_every_runtime(|runtime| async move {
-            for queued in [true, false] {
-                let (_peer, ours) = UnixStream::pair().unwrap();
-                let builder = Message::signal(PATH, INTERFACE, "Test");
-                // SAFETY: The body carries no file descriptors, and the connection is to check it.
-                let invalid =
-                    unsafe { builder.build_raw_body(&[2, 0, 0, 0], "b", vec![]) }.unwrap();
-                let valid = signal(1);
-                let mut handover = handover(HandoverSocket::UnixStream(ours), true);
-                if queued {
-                    handover.queued = nobody_had(&[valid.clone(), invalid]);
-                } else {
-                    handover.tail = concat(&[valid.clone(), invalid]);
-                }
-
-                #[allow(deprecated)]
-                let mut stream = Builder::handover(handover)
-                    .validate_bodies()
-                    .on_runtime(&runtime)
-                    .build_message_stream()
-                    .await
-                    .unwrap();
-
-                let received = stream.next().await.unwrap().unwrap();
-                assert_eq!(&received.data()[..], &valid.data()[..], "queued: {queued}");
-                let error = stream.next().await.unwrap().unwrap_err();
-                assert!(matches!(error, Error::Failure(_)), "{error:?}");
-                assert!(
-                    stream.next().await.is_none(),
-                    "the stream outlived its error"
-                );
-            }
+            assert!(handover.queued.is_empty(), "{:?}", handover.queued);
         });
     }
 
@@ -7939,16 +6737,12 @@ mod tests {
 
     /// A connection handed over to the store (`Connection::hand_over`) is the one item of the
     /// hand-over, which has no state, and the connection that goes on from it
-    /// (`Builder::take_over`) yields what the peer sent meanwhile, and writes to the peer.
+    /// (`Builder::take_over`) answers the method call that the peer made meanwhile.
     #[test]
     #[timeout(15000)]
     fn a_connection_goes_on_from_its_hand_over_to_the_store() {
         under_every_runtime(|runtime| async move {
-            let (conn, peer) = {
-                let (stream, peer, _probe) = served(&runtime).await;
-
-                (Connection::from(&stream), peer)
-            };
+            let (conn, peer, _probe) = served(&runtime).await;
             let manager = Manager::new().unwrap();
 
             let stored = conn.hand_over(store_of(&manager)).await.unwrap();
@@ -7956,48 +6750,24 @@ mod tests {
             assert_eq!(stored.items(), 1);
             let restored = taken_over(&manager);
             assert!(restored.as_ref().unwrap().state().is_empty());
-            let (meanwhile, after) = (signal(1), signal(2));
+            let meanwhile = echo("meanwhile");
             (&peer).write_all(&meanwhile.data()[..]).unwrap();
-            let mut stream = next_instance(restored)
+            let _conn = next_instance(restored)
                 .on_runtime(&runtime)
-                .build_message_stream()
+                .serve_at(PATH, Echo)
+                .build()
                 .await
                 .unwrap();
-            let received = stream.next().await.unwrap().unwrap();
-            assert_eq!(&received.data()[..], &meanwhile.data()[..]);
-            Connection::from(&stream).send(&after).await.unwrap();
-            let mut sent = vec![0; after.data().len()];
-            (&peer).read_exact(&mut sent).unwrap();
-            assert_eq!(sent, &after.data()[..]);
-        });
-    }
-
-    /// A stream that hands its connection over to the store (`MessageStream::hand_over`) hands it
-    /// over with the message that it read and didn't yield, which the stream of the connection
-    /// that goes on from it (`Builder::take_over`) yields first, then what the peer sent meanwhile.
-    #[test]
-    #[timeout(15000)]
-    fn a_stream_hands_its_connection_over_to_the_store_with_what_it_did_not_yield() {
-        under_every_runtime(|runtime| async move {
-            let (stream, peer, probe) = served(&runtime).await;
-            let manager = Manager::new().unwrap();
-            let (before, meanwhile) = (signal(1), signal(2));
-            (&peer).write_all(&before.data()[..]).unwrap();
-            wait_until(|| unread_len(&probe) == 0);
-
-            let stored = stream.hand_over(store_of(&manager)).await.unwrap();
-
-            assert_eq!(stored.items(), 1);
-            (&peer).write_all(&meanwhile.data()[..]).unwrap();
-            let mut stream = next_instance(taken_over(&manager))
-                .on_runtime(&runtime)
-                .build_message_stream()
+            let mut peer = Reader::new(Arc::new(registered(&runtime, peer, UnixOps).unwrap()));
+            let reply = peer
+                .receive_message(0, &mut vec![], &mut vec![])
                 .await
                 .unwrap();
-            for msg in [&before, &meanwhile] {
-                let received = stream.next().await.unwrap().unwrap();
-                assert_eq!(&received.data()[..], &msg.data()[..]);
-            }
+            assert_eq!(
+                reply.header().reply_serial(),
+                Some(meanwhile.primary_header().serial_num()),
+            );
+            assert_eq!(reply.body().deserialize::<&str>().unwrap(), "meanwhile");
         });
     }
 
@@ -8274,11 +7044,7 @@ mod tests {
 
     /// A build that connects afresh in place of a connection that was handed over asks for a name
     /// that is free as a build that connects as usual does, with no rule of its own for the
-    /// `NameOwnerChanged` signals of the name. So the stream that it builds along with the
-    /// connection needs no more room for what comes in before the build is over, which nothing
-    /// takes off it meanwhile: here, the reply to the call that adds the rule of the `NameLost`
-    /// signals of the name, and the `NameAcquired` signal, which a bus sends ahead of its reply to
-    /// the request.
+    /// `NameOwnerChanged` signals of the name.
     #[test]
     #[timeout(15000)]
     fn a_build_that_connects_afresh_asks_for_a_free_name_as_any_build_does() {
@@ -8293,8 +7059,7 @@ mod tests {
                 .on_runtime(&runtime)
                 .take_over(restored)
                 .name("org.zbus.Test.Name")
-                .max_queued(NonZeroUsize::new(2).unwrap())
-                .build_message_stream();
+                .build();
             // The bus answers every call, and gives the name at once.
             let answering = async {
                 let mut added = Vec::new();
@@ -8330,26 +7095,11 @@ mod tests {
             };
             let (built, added) = futures_util::future::join(building, answering).await;
 
-            let stream = built.unwrap();
-            assert!(
-                added
-                    .iter()
-                    .all(|rule| !rule.contains("member='NameOwnerChanged'")),
-                "{added:?}"
-            );
-            let received: Vec<_> = stream
-                .take(3)
-                .map(|msg| {
-                    let msg = msg.unwrap();
-                    let member = msg.header().member().map(|member| member.to_string());
-
-                    (msg.message_type(), member)
-                })
-                .collect()
-                .await;
-            let reply = (Type::MethodReturn, None);
-            let acquired = (Type::Signal, Some("NameAcquired".to_string()));
-            assert_eq!(received, [reply.clone(), acquired, reply]);
+            let _conn = built.unwrap();
+            // Nor any other rule but that of the `NameLost` signals of the name, which any build
+            // adds.
+            let name = WellKnownName::from_static_str_unchecked("org.zbus.Test.Name");
+            assert_eq!(added, [name_rule("NameLost", &name).to_string()]);
         });
     }
 
@@ -8709,25 +7459,21 @@ mod tests {
 
     /// A hand-over that goes through its record and its file descriptors has all that it had,
     /// and a connection that takes over from it goes on where the one that was handed over
-    /// stopped, with the messages and the descriptors that it left unread.
+    /// stopped, with the part of a message and the descriptors that it left unread.
     #[test]
     #[timeout(15000)]
     fn a_hand_over_goes_through_its_record() {
         under_every_runtime(|runtime| async move {
-            let (stream, peer, probe) = served(&runtime).await;
+            let (conn, peer, probe) = served(&runtime).await;
             let pipes = [pipe(), pipe()];
-            let msgs = [
-                Message::signal(PATH, INTERFACE, "WithFds")
-                    .build(&crate::Fd::from(&pipes[0]))
-                    .unwrap(),
-                Message::signal(PATH, INTERFACE, "WithFds")
-                    .build(&crate::Fd::from(&pipes[1]))
-                    .unwrap(),
-            ];
-            send_with_fds(&peer, &msgs[0].data()[..], &[pipes[0].as_fd()]);
-            send_with_fds(&peer, &msgs[1].data()[..20], &[pipes[1].as_fd()]);
+            let msg = Message::signal(PATH, INTERFACE, "WithFds")
+                .build(&(crate::Fd::from(&pipes[0]), crate::Fd::from(&pipes[1])))
+                .unwrap();
+            let fds: Vec<_> = msg.data().fds().iter().map(AsFd::as_fd).collect();
+            // The descriptors go with the first bytes of the message, as D-Bus has it.
+            send_with_fds(&peer, &msg.data()[..20], &fds);
             wait_until(|| unread_len(&probe) == 0);
-            let mut handover = stream.take_handover().await.unwrap();
+            let mut handover = conn.take_handover().await.unwrap();
             handover.unique_name = Some(UNIQUE_NAME.try_into().unwrap());
             let left = unread(&handover);
             let next_serial = handover.next_serial;
@@ -8762,13 +7508,11 @@ mod tests {
                 Connection::from(&stream).unique_name().unwrap().as_str(),
                 UNIQUE_NAME
             );
-            (&peer).write_all(&msgs[1].data()[20..]).unwrap();
-            for (sent, pipe) in msgs.iter().zip(&pipes) {
-                let received = stream.next().await.unwrap().unwrap();
-                assert_eq!(&received.data()[..], &sent.data()[..]);
-                let inodes: Vec<_> = received.data().fds().iter().map(inode).collect();
-                assert_eq!(inodes, [inode(pipe)]);
-            }
+            (&peer).write_all(&msg.data()[20..]).unwrap();
+            let received = stream.next().await.unwrap().unwrap();
+            assert_eq!(&received.data()[..], &msg.data()[..]);
+            let inodes: Vec<_> = received.data().fds().iter().map(inode).collect();
+            assert_eq!(inodes, pipes.each_ref().map(inode));
         });
     }
 
@@ -8824,15 +7568,20 @@ mod tests {
         assert_eq!(handover.unwritten.kept.len(), 2);
     }
 
-    /// A record of a later major version of the format, or one that needs a feature of the format
-    /// that this version of zbus doesn't know, as a later version may save, is refused as one that
-    /// it can't read, while a record of a major version of 0, which there is none of, is not a
-    /// record.
+    /// A record of another major version of the format, earlier or later, or one that needs a
+    /// feature of the format that this version of zbus doesn't know, as a later version may save,
+    /// is refused as one that it can't read, while a record of a major version of 0, which there is
+    /// none of, is not a record.
     #[test]
-    fn a_record_of_a_later_format_is_refused() {
-        // A later major version, and the first feature that this version doesn't know.
+    fn a_record_of_another_format_is_refused() {
+        // The major version of zbus 6.7 and earlier, a later one, and a feature that this version
+        // doesn't know.
         let unknown = (KNOWN_FEATURES + 1).to_le_bytes();
-        for (at, value) in [(8, &(MAJOR + 1).to_le_bytes()[..]), (12, &unknown[..])] {
+        for (at, value) in [
+            (8, &1u16.to_le_bytes()[..]),
+            (8, &(MAJOR + 1).to_le_bytes()[..]),
+            (12, &unknown[..]),
+        ] {
             let (record, fds) =
                 changed(|record| record[at..at + value.len()].copy_from_slice(value));
 
@@ -8842,41 +7591,6 @@ mod tests {
         }
         let (record, fds) = changed(|record| record[8..10].copy_from_slice(&[0, 0]));
         assert_invalid_data(Handover::restore(&record, fds));
-    }
-
-    /// The record of a hand-over tells who had each of its messages if anyone had one of them, and
-    /// the hand-over that it restores has them as they were had. A record of messages that nobody
-    /// had needs no feature of the format, and is as long as before, so that a version of zbus
-    /// that knows nothing of who had a message restores it. A record that tells of someone that
-    /// this version doesn't know, or that has anything but zeros after what it tells, is not one.
-    #[test]
-    fn a_record_tells_who_had_its_messages() {
-        let (mut handover, _peer) = every_part();
-        let (plain, _) = saved(&handover);
-        assert_eq!(plain[12..16], [0; 4], "the record needs a feature");
-        let had = [Had::SERVER, Had::STREAM];
-        for ((_, slot), had) in handover.queued.iter_mut().zip(had) {
-            *slot = had;
-        }
-
-        let (record, fds) = saved(&handover);
-
-        assert_eq!(record[12..16], HAD.to_le_bytes());
-        assert_eq!(record.len(), plain.len() + 8);
-        let restored = Handover::restore(&record, fds).unwrap();
-        let restored_had: Vec<_> = restored.queued.iter().map(|(_, had)| *had).collect();
-        assert_eq!(restored_had, had);
-        assert_eq!(saved(&restored).0, record);
-
-        // Who had the messages comes after the table, of two queued messages and two left to
-        // write: a byte for each queued message, then zeros.
-        let header_len = usize::from(u16::from_le_bytes([record[10], record[11]]));
-        let told = header_len + 4 * 8;
-        for (at, value) in [(told, 4), (told + 2, 1)] {
-            let mut record = record.clone();
-            record[at] = value;
-            assert_invalid_data(Handover::restore(&record, duplicates(&handover)));
-        }
     }
 
     /// The record of a hand-over holds the states of the interfaces of its connection, after all
@@ -9279,7 +7993,7 @@ mod tests {
     fn a_socket_of_your_own_has_no_record() {
         let (ours, _theirs) = Channel::pair();
         let mut handover = handover(HandoverSocket::Socket(ours.into()), true);
-        handover.queued = nobody_had(&[with_fd(1)]);
+        handover.queued = vec![call_with_fd(1)];
 
         let saved = handover.save(&mut []);
 
@@ -9314,8 +8028,8 @@ mod tests {
     /// Hands over a connection that yielded a whole message, and read `cut` up to `at`, checks what
     /// it handed over, and takes it over. Gives how much room the bytes that it handed over had.
     async fn hand_over_in_the_middle_of(runtime: &Runtime, cut: &Message, at: usize) -> usize {
-        let (mut stream, peer, probe) = served(runtime).await;
-        let conn = Connection::from(&stream);
+        let (conn, peer, probe) = served(runtime).await;
+        let mut stream = MessageStream::from(&conn);
         let (whole, last) = (signal(1), signal(3));
 
         let mut sent = whole.data().to_vec();
@@ -9326,14 +8040,13 @@ mod tests {
         // The reader waits for the rest of the message.
         wait_until(|| unread_len(&probe) == 0);
 
-        let handover = stream.take_handover().await.unwrap();
+        let handover = conn.clone().take_handover().await.unwrap();
 
         assert!(
             conn.is_closed(),
             "the connection is open after its hand-over"
         );
         assert_eq!(unread(&handover), &cut.data()[..at]);
-        assert!(handover.queued.is_empty());
         assert_eq!(handover.fds().len(), 1);
         assert_eq!(&handover.server_guid, conn.server_guid());
         assert_eq!(handover.unique_name.as_ref(), conn.unique_name());
@@ -9374,7 +8087,7 @@ mod tests {
         // The connection that took over is handed over in turn, in the middle of a message too.
         (&peer).write_all(&cut.data()[..at]).unwrap();
         wait_until(|| unread_len(&probe) == 0);
-        let handover = stream.take_handover().await.unwrap();
+        let handover = conn.take_handover().await.unwrap();
         assert_eq!(unread(&handover), &cut.data()[..at]);
         assert!(
             matches!(handover.socket, HandoverSocket::UnixStream(_)),
@@ -9418,11 +8131,11 @@ mod tests {
         }
     }
 
-    /// The stream of the server end of a peer-to-peer connection over a unix socket pair, on
-    /// `runtime`, and the other end of the pair, through which the test plays the client. Also a
-    /// descriptor of the server's end of the pair, which tells how much of what the client sent
-    /// the connection is yet to read.
-    async fn served(runtime: &Runtime) -> (MessageStream, UnixStream, UnixStream) {
+    /// The server end of a peer-to-peer connection over a unix socket pair, on `runtime`, and the
+    /// other end of the pair, through which the test plays the client. Also a descriptor of the
+    /// server's end of the pair, which tells how much of what the client sent the connection is
+    /// yet to read.
+    async fn served(runtime: &Runtime) -> (Connection, UnixStream, UnixStream) {
         let (client, server) = UnixStream::pair().unwrap();
         let probe = server.try_clone().unwrap();
         // The client's side of the handshake, all at once, which the server takes as it comes.
@@ -9431,11 +8144,11 @@ mod tests {
         (&client).write_all(commands.as_bytes()).unwrap();
         let guid = Guid::generate();
 
-        let stream = Builder::unix_stream(server)
+        let conn = Builder::unix_stream(server)
             .server(&guid)
             .p2p()
             .on_runtime(runtime)
-            .build_message_stream()
+            .build()
             .await
             .unwrap();
 
@@ -9444,7 +8157,7 @@ mod tests {
         (&client).read_exact(&mut answered).unwrap();
         assert_eq!(answered, answer.as_bytes());
 
-        (stream, client, probe)
+        (conn, client, probe)
     }
 
     /// The stream of a connection over one end of a unix socket pair, on `runtime`, with no
@@ -9502,19 +8215,6 @@ mod tests {
         }
     }
 
-    /// Has `peer` send two signals to the connection of `conn`, and waits for them to be queued
-    /// on its streams. Gives their bytes.
-    fn queue_two(conn: &Connection, peer: &UnixStream) -> Vec<u8> {
-        let queued: Vec<u8> = [signal(1), signal(2)]
-            .iter()
-            .flat_map(|msg| msg.data().to_vec())
-            .collect();
-        (&*peer).write_all(&queued).unwrap();
-        wait_until(|| conn.inner.msg_receiver.len() == 2);
-
-        queued
-    }
-
     /// A hand-over of a connection over `socket`, with nothing left unread or unwritten: a
     /// peer-to-peer one if `p2p` says so, and otherwise one to a bus, whose unique name is
     /// `UNIQUE_NAME`.
@@ -9538,8 +8238,8 @@ mod tests {
 
     /// A hand-over of a peer-to-peer connection over one end of a new unix socket pair, and the
     /// other end, with some of everything: a unique name, the passing of file descriptors, two
-    /// messages queued, the first of which carries a descriptor, the start of a third read after
-    /// them, with a descriptor that came with it, and, left to write, the last 15 bytes of a
+    /// method calls queued, the first of which carries a descriptor, the start of a message read
+    /// after them, with a descriptor that came with it, and, left to write, the last 15 bytes of a
     /// message that a write ended in the middle of, then two more, the first of which carries a
     /// descriptor.
     fn every_part() -> (Handover, UnixStream) {
@@ -9548,7 +8248,7 @@ mod tests {
         handover.unique_name = Some(UNIQUE_NAME.try_into().unwrap());
         handover.unix_fd_passing = true;
         handover.next_serial = NonZeroU32::new(42).unwrap();
-        handover.queued = nobody_had(&[with_fd(1), signal(2)]);
+        handover.queued = vec![call_with_fd(1), echo("left")];
         handover.tail = with_fd(3).data()[..10].to_vec();
         handover.tail_fds = vec![pipe()];
         let cut = signal(4);
@@ -9750,15 +8450,7 @@ mod tests {
     /// The bytes that `handover` left unread: those of the messages that were queued, then those
     /// that were read after them.
     fn unread(handover: &Handover) -> Vec<u8> {
-        let queued: Vec<_> = handover.queued().cloned().collect();
-
-        [concat(&queued), handover.tail.clone()].concat()
-    }
-
-    /// `msgs`, as a hand-over holds the messages that neither the stream nor the object server
-    /// of its connection had.
-    fn nobody_had(msgs: &[Message]) -> Vec<(Message, Had)> {
-        msgs.iter().map(|msg| (msg.clone(), Had::NONE)).collect()
+        [concat(&handover.queued), handover.tail.clone()].concat()
     }
 
     /// The bytes of `msgs`, one after the other.
@@ -9833,55 +8525,26 @@ mod tests {
         assert_eq!(received, &msg.data()[..]);
     }
 
-    /// A connection that isn't built with an object server keeps none of the method calls that it
-    /// took over for one: a call that its stream yielded doesn't go on with its next hand-over.
+    /// The method calls that a connection took over, and that its object server didn't take before
+    /// the connection was handed over in turn, are handed on ahead of those that the connection
+    /// read meanwhile, and the object server of the connection that takes over answers each of them
+    /// once, in order.
     #[test]
     #[timeout(15000)]
-    fn a_call_that_the_stream_yielded_is_not_handed_on() {
+    fn calls_that_a_connection_took_over_and_left_are_handed_on() {
         under_every_runtime(|runtime| async move {
-            let (stream, peer) = channel_pair(&runtime).await;
-            let conn = Connection::from(&stream);
-            peer.send(&echo("handed")).await.unwrap();
-            wait_until(|| conn.inner.msg_receiver.len() == 1);
-            let handover = stream.take_handover().await.unwrap();
-            assert_eq!(handover.queued.len(), 1);
-
-            let mut stream = Builder::handover(handover)
-                .on_runtime(&runtime)
-                .build_message_stream()
-                .await
-                .unwrap();
-            assert!(Connection::from(&stream).inner.calls.existing().is_none());
-            let call = stream.next().await.unwrap().unwrap();
-            assert_eq!(call.body().deserialize::<&str>().unwrap(), "handed");
-            let handover = stream.take_handover().await.unwrap();
-
-            assert!(handover.queued.is_empty(), "{:?}", handover.queued);
-        });
-    }
-
-    /// A method call that a connection took over, and that its object server left as the
-    /// connection was handed over in turn, goes on as a call that no object server had, and the
-    /// object server of the connection that takes over then answers it, once.
-    #[test]
-    #[timeout(15000)]
-    fn a_call_that_the_object_server_was_handed_and_left_is_handed_on() {
-        under_every_runtime(|runtime| async move {
-            let (stream, peer) = channel_pair(&runtime).await;
-            let conn = Connection::from(&stream);
-            let mut peer_stream = MessageStream::from(&peer);
+            let (mut peer_stream, ours) = over_a_socket_pair(&runtime).await;
+            let peer = Connection::from(&peer_stream);
             let ask = Message::method_call(PATH, "Ask")
                 .interface(INTERFACE)
                 .build(&())
                 .unwrap();
-            peer.send(&ask).await.unwrap();
-            peer.send(&echo("left")).await.unwrap();
-            wait_until(|| conn.inner.msg_receiver.len() == 2);
-            let handover = stream.take_handover().await.unwrap();
-            assert_eq!(who_had(&handover), [(Type::MethodCall, Had::NONE); 2]);
+            let mut handover = handover(HandoverSocket::UnixStream(ours), true);
+            handover.queued = vec![ask, echo("left")];
 
-            // The object server is handed both calls. The method of the first one asks the peer,
-            // so the call is under way, and the object server leaves the next one.
+            // The object server is handed both calls, and runs the method of the first one itself,
+            // which asks the peer, so the call is under way: it leaves the next one, and the one
+            // that the connection reads meanwhile.
             let conn = Builder::handover(handover)
                 .on_runtime(&runtime)
                 .serve_at(PATH, InlineAsker)
@@ -9889,6 +8552,8 @@ mod tests {
                 .await
                 .unwrap();
             let question = peer_stream.next().await.unwrap().unwrap();
+            assert_eq!(question.header().member().unwrap(), "Tell");
+            peer.send(&echo("read")).await.unwrap();
             let handover = {
                 let mut handing_over = pin!(conn.take_handover());
                 let handed_over = futures_lite::future::poll_once(handing_over.as_mut()).await;
@@ -9897,168 +8562,78 @@ mod tests {
 
                 handing_over.await.unwrap()
             };
-            assert_eq!(who_had(&handover), [(Type::MethodCall, Had::NONE)]);
+            assert_eq!(members(&handover.queued), ["Echo", "Echo"]);
 
             let _conn = Builder::handover(handover)
                 .on_runtime(&runtime)
-                .serve_at(PATH, Echo)
+                .serve_at(PATH, InlineAsker)
                 .build()
                 .await
                 .unwrap();
-            assert_eq!(replies(&mut peer_stream, 2).await, ["left", "told"]);
             peer.send(&echo("after")).await.unwrap();
-            assert_eq!(replies(&mut peer_stream, 1).await, ["after"]);
+            let mut answers = Vec::new();
+            for _ in 0..4 {
+                let reply = peer_stream.next().await.unwrap().unwrap();
+                assert_eq!(reply.message_type(), Type::MethodReturn, "{reply:?}");
+                answers.push(reply.body().deserialize::<String>().unwrap());
+            }
+            assert_eq!(answers, ["told", "left", "read", "after"]);
         });
     }
 
-    /// An object server that starts once the connection is built gets none of the method calls
-    /// that the connection took over, so they go on as calls that no object server had.
+    /// A connection built with no interface to serve lets go of the method calls of the hand-over
+    /// that it takes over, as nothing is there to answer them, and goes on all the same: an object
+    /// server that it gets later gets none of them, and a later hand-over hands none of them on.
     #[test]
     #[timeout(15000)]
-    fn an_object_server_that_starts_late_gets_no_call_of_a_hand_over() {
+    fn a_build_with_no_interface_lets_go_of_the_calls_of_a_hand_over() {
         under_every_runtime(|runtime| async move {
-            let (stream, peer) = channel_pair(&runtime).await;
-            let conn = Connection::from(&stream);
-            let mut peer_stream = MessageStream::from(&peer);
-            peer.send(&echo("handed")).await.unwrap();
-            wait_until(|| conn.inner.msg_receiver.len() == 1);
-            let handover = stream.take_handover().await.unwrap();
+            let (mut peer_stream, ours) = over_a_socket_pair(&runtime).await;
+            let peer = Connection::from(&peer_stream);
+            let mut handover = handover(HandoverSocket::UnixStream(ours), true);
+            handover.queued = vec![echo("handed")];
 
-            let stream = Builder::handover(handover)
+            let conn = Builder::handover(handover)
                 .on_runtime(&runtime)
-                .build_message_stream()
-                .await
-                .unwrap();
-            let conn = Connection::from(&stream);
-            conn.object_server().at(PATH, Echo).await.unwrap();
-            wait_until(|| conn.inner.msg_receiver.len() == 1);
-            let handover = stream.take_handover().await.unwrap();
-            assert_eq!(who_had(&handover), [(Type::MethodCall, Had::NONE)]);
-
-            let _conn = Builder::handover(handover)
-                .on_runtime(&runtime)
-                .serve_at(PATH, Echo)
                 .build()
                 .await
                 .unwrap();
-            assert_eq!(replies(&mut peer_stream, 1).await, ["handed"]);
+            // The object server that the connection gets now takes the calls that come in once
+            // its task has the stream of them.
+            let started = Event::new();
+            let listener = started.listen();
+            conn.start_object_server(Some(started));
+            listener.await;
+            conn.object_server().at(PATH, InlineAsker).await.unwrap();
             peer.send(&echo("after")).await.unwrap();
-            assert_eq!(replies(&mut peer_stream, 1).await, ["after"]);
+
+            let reply = peer_stream.next().await.unwrap().unwrap();
+            assert_eq!(reply.body().deserialize::<&str>().unwrap(), "after");
+            let handover = conn.take_handover().await.unwrap();
+            assert!(handover.queued.is_empty(), "{:?}", handover.queued);
         });
     }
 
-    /// The object server of a connection that took a method call over answers it before the
-    /// reader yields it, as it gets it from the connection directly. Handed over again before
-    /// the reader yielded anything, the connection hands the call on as one that an object server
-    /// had, and the object server of the connection that takes over leaves it alone.
+    /// A builder of `Builder::take_over` builds no connection along with a stream of every message
+    /// (`Builder::build_message_stream`), whether or not there is anything to take over, as the
+    /// connection hands the method calls of a hand-over to its object server alone.
     #[test]
-    #[timeout(15000)]
-    fn a_call_answered_before_the_reader_yielded_it_is_handed_on_as_answered() {
-        futures_lite::future::block_on(async {
-            let runtime = Runtime::from_external(TestRuntime::new());
-            let (stream, peer) = channel_pair(&runtime).await;
-            let mut peer_stream = MessageStream::from(&peer);
-            let conn = Connection::from(&stream);
-            peer.send(&echo("handed")).await.unwrap();
-            wait_until(|| conn.inner.msg_receiver.len() == 1);
-            let handover = stream.take_handover().await.unwrap();
-            assert_eq!(who_had(&handover), [(Type::MethodCall, Had::NONE)]);
+    fn a_build_that_takes_over_builds_no_message_stream() {
+        let (ours, _peer) = UnixStream::pair().unwrap();
+        let handed_over =
+            through_the_store([(0, handover(HandoverSocket::UnixStream(ours), true))]);
+        assert!(handed_over.is_some());
+        for restored in [None, handed_over] {
+            let taken_over = restored.is_some();
 
-            // The reader of the connection that takes over doesn't run until the gate opens.
-            let gated = GatedRuntime::new();
-            let conn = Builder::handover(handover)
-                .runtime(gated.clone())
-                .serve_at(PATH, Echo)
-                .build()
-                .await
-                .unwrap();
-            assert_eq!(replies(&mut peer_stream, 1).await, ["handed"]);
-            let handover = {
-                let mut handing_over = pin!(conn.clone().take_handover());
-                // The reader finds that it is to stop as it starts, before it yields anything.
-                until_asked_to_stop(&conn, handing_over.as_mut()).await;
-                gated.open();
+            let built =
+                futures_lite::future::block_on(next_instance(restored).build_message_stream());
 
-                handing_over.await.unwrap()
-            };
-
-            assert_eq!(who_had(&handover), [(Type::MethodCall, Had::SERVER)]);
-            let _conn = Builder::handover(handover)
-                .on_runtime(&runtime)
-                .serve_at(PATH, Echo)
-                .build()
-                .await
-                .unwrap();
-            peer.send(&echo("after")).await.unwrap();
-            assert_eq!(replies(&mut peer_stream, 1).await, ["after"]);
-        });
-    }
-
-    /// The object server of a connection that took method calls over is handed them ahead of the
-    /// reader. Handed over again before the reader yielded anything, the connection hands the
-    /// call that its object server answered on as one that an object server had, and the call
-    /// that it left as one that no object server had, which the object server of the connection
-    /// that takes over answers.
-    #[test]
-    #[timeout(15000)]
-    fn a_call_left_before_the_reader_yielded_it_is_handed_on_as_left() {
-        futures_lite::future::block_on(async {
-            let runtime = Runtime::from_external(TestRuntime::new());
-            let (stream, peer) = channel_pair(&runtime).await;
-            let mut peer_stream = MessageStream::from(&peer);
-            let conn = Connection::from(&stream);
-            let wait = Message::method_call(PATH, "Wait")
-                .interface(INTERFACE)
-                .build(&())
-                .unwrap();
-            peer.send(&wait).await.unwrap();
-            peer.send(&echo("left")).await.unwrap();
-            wait_until(|| conn.inner.msg_receiver.len() == 2);
-            let handover = stream.take_handover().await.unwrap();
-
-            // The reader of the connection that takes over doesn't run until the gate of its
-            // runtime opens. The method of the first call waits at a gate of its own, so the call
-            // is under way, and the object server leaves the next one.
-            let gated = GatedRuntime::new();
-            let waiter = InlineWaiter::default();
-            let (started, released) = (waiter.started.clone(), waiter.released.clone());
-            let conn = Builder::handover(handover)
-                .runtime(gated.clone())
-                .serve_at(PATH, waiter)
-                .build()
-                .await
-                .unwrap();
-            started.passed().await;
-            let handover = {
-                let mut handing_over = pin!(conn.clone().take_handover());
-                let handed_over = futures_lite::future::poll_once(handing_over.as_mut()).await;
-                assert!(handed_over.is_none(), "{handed_over:?}");
-                released.open();
-                assert_eq!(replies(&mut peer_stream, 1).await, ["waited"]);
-                // The reader finds that it is to stop as it starts, before it yields anything.
-                until_asked_to_stop(&conn, handing_over.as_mut()).await;
-                gated.open();
-
-                handing_over.await.unwrap()
-            };
-            assert_eq!(
-                who_had(&handover),
-                [
-                    (Type::MethodCall, Had::SERVER),
-                    (Type::MethodCall, Had::NONE)
-                ]
+            assert!(
+                matches!(built, Err(Error::Unsupported)),
+                "taken over: {taken_over}: {built:?}"
             );
-
-            let _conn = Builder::handover(handover)
-                .on_runtime(&runtime)
-                .serve_at(PATH, Echo)
-                .build()
-                .await
-                .unwrap();
-            assert_eq!(replies(&mut peer_stream, 1).await, ["left"]);
-            peer.send(&echo("after")).await.unwrap();
-            assert_eq!(replies(&mut peer_stream, 1).await, ["after"]);
-        });
+        }
     }
 
     /// A call that comes in once the object server takes no more calls, as from when a hand-over
@@ -10131,58 +8706,8 @@ mod tests {
         }
     }
 
-    /// A stream for a match rule for method calls, which a connection has besides the stream that
-    /// it is handed over through, got a call and answered it while the stream still had it
-    /// queued. The stream that the connection that takes over builds yields the call, and a
-    /// stream for the same rule there, made before the reader yields anything, gets none of the
-    /// hand-over: the first call that it gets is the next one that the peer makes.
-    #[test]
-    #[timeout(15000)]
-    fn a_stream_for_method_calls_gets_none_of_a_hand_over() {
-        futures_lite::future::block_on(async {
-            let runtime = Runtime::from_external(TestRuntime::new());
-            let (stream, peer) = channel_pair(&runtime).await;
-            let conn = Connection::from(&stream);
-            let mut dispatcher = MessageStream::for_match_rule(calls(), &conn, None)
-                .await
-                .unwrap();
-            let mut peer_stream = MessageStream::from(&peer);
-            peer.send(&echo("handed")).await.unwrap();
-            let call = dispatcher.next().await.unwrap().unwrap();
-            conn.reply(&call.header(), &"answered").await.unwrap();
-            assert_eq!(replies(&mut peer_stream, 1).await, ["answered"]);
-
-            let handover = stream.take_handover().await.unwrap();
-
-            let gated = GatedRuntime::new();
-            let mut stream = Builder::handover(handover)
-                .runtime(gated.clone())
-                .build_message_stream()
-                .await
-                .unwrap();
-            let conn = Connection::from(&stream);
-            let mut dispatcher = MessageStream::for_match_rule(calls(), &conn, None)
-                .await
-                .unwrap();
-            gated.open();
-            let call = stream.next().await.unwrap().unwrap();
-            assert_eq!(call.body().deserialize::<&str>().unwrap(), "handed");
-            peer.send(&echo("after")).await.unwrap();
-            let call = dispatcher.next().await.unwrap().unwrap();
-            assert_eq!(call.body().deserialize::<&str>().unwrap(), "after");
-        });
-    }
-
-    /// Waits for `conn` to have queued a message for its streams, which its reader does in a task
-    /// of its own, as it reads one.
-    async fn queued(conn: &Connection) {
-        while conn.inner.msg_receiver.is_empty() {
-            futures_lite::future::yield_now().await;
-        }
-    }
-
-    /// The stream of a connection and its peer, over a channel, both on `runtime`.
-    async fn channel_pair(runtime: &Runtime) -> (MessageStream, Connection) {
+    /// A connection and its peer, over a channel, both on `runtime`.
+    async fn channel_pair(runtime: &Runtime) -> (Connection, Connection) {
         let guid = Guid::generate();
         let (ours, theirs) = Channel::pair();
 
@@ -10190,7 +8715,7 @@ mod tests {
             Builder::authenticated_socket(ours, guid.clone())
                 .on_runtime(runtime)
                 .p2p()
-                .build_message_stream(),
+                .build(),
             Builder::authenticated_socket(theirs, guid)
                 .on_runtime(runtime)
                 .p2p()
@@ -10257,9 +8782,9 @@ mod tests {
         counter.get().await.0
     }
 
-    /// The stream of a connection over a channel, which serves `iface` at `PATH`, and its peer,
-    /// both on `runtime`.
-    async fn serving<I>(runtime: &Runtime, iface: I) -> (MessageStream, Connection)
+    /// A connection over a channel, which serves `iface` at `PATH`, and its peer, both on
+    /// `runtime`.
+    async fn serving<I>(runtime: &Runtime, iface: I) -> (Connection, Connection)
     where
         I: crate::object_server::Interface,
     {
@@ -10271,23 +8796,13 @@ mod tests {
                 .on_runtime(runtime)
                 .p2p()
                 .serve_at(PATH, iface)
-                .build_message_stream(),
+                .build(),
             Builder::authenticated_socket(theirs, guid)
                 .on_runtime(runtime)
                 .p2p()
                 .build(),
         )
         .unwrap()
-    }
-
-    /// The type of each message that `handover` hands over of those that its connection read, and
-    /// who had it.
-    fn who_had(handover: &Handover) -> Vec<(Type, Had)> {
-        handover
-            .queued
-            .iter()
-            .map(|(msg, had)| (msg.message_type(), *had))
-            .collect()
     }
 
     /// What the next `count` messages of `stream` answer calls of `Echo` with, sorted, as an
@@ -10309,6 +8824,14 @@ mod tests {
         Message::method_call(PATH, "Echo")
             .interface(INTERFACE)
             .build(&text)
+            .unwrap()
+    }
+
+    /// A method call that carries `n` and the file descriptor of a pipe of its own.
+    fn call_with_fd(n: u32) -> Message {
+        Message::method_call(PATH, "WithFd")
+            .interface(INTERFACE)
+            .build(&(n, crate::Fd::from(&pipe())))
             .unwrap()
     }
 
@@ -10357,18 +8880,6 @@ mod tests {
         Message::signal(PATH, INTERFACE, "Big")
             .build(&vec![0u8; 1024 * 1024])
             .unwrap()
-    }
-
-    /// Poll `handing_over`, a hand-over of `conn`, until it asked the connection to stop reading.
-    async fn until_asked_to_stop<F>(conn: &Connection, mut handing_over: Pin<&mut F>)
-    where
-        F: Future<Output = Result<Handover>>,
-    {
-        while !conn.inner.socket_status.stop.asked() {
-            let handed_over = futures_lite::future::poll_once(handing_over.as_mut()).await;
-            assert!(handed_over.is_none(), "{handed_over:?}");
-            thread::sleep(Duration::from_millis(1));
-        }
     }
 
     /// Poll `first`, a hand-over of `conn`, until the connection stopped reading and the task of

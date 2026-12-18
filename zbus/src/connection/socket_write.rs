@@ -1073,7 +1073,7 @@ mod tests {
     };
     #[cfg(all(target_os = "linux", feature = "handover"))]
     use crate::{
-        MessageStream, Result,
+        Result,
         connection::{handover::StopStatus, socket::Writes, socket_reader::SocketStatus},
         runtime::io::PollSend,
     };
@@ -1294,7 +1294,7 @@ mod tests {
             assert_eq!(received, sent);
             #[cfg(all(target_os = "linux", feature = "handover"))]
             {
-                let handed_over = MessageStream::from(&conn).take_handover().await;
+                let handed_over = conn.clone().take_handover().await;
                 assert!(handed_over.is_ok(), "{handed_over:?}");
             }
         });
@@ -1440,7 +1440,7 @@ mod tests {
             stuck(&runtime, pin!(conn.send(&big)), &peer).await;
             let unwritten = conn.unwritten_len();
 
-            let handover = MessageStream::from(&conn).take_handover().await.unwrap();
+            let handover = conn.clone().take_handover().await.unwrap();
 
             assert_eq!(handover.unwritten_len(), unwritten);
             assert_eq!(handover.saved_len(), None);
@@ -1907,7 +1907,7 @@ mod tests {
             without_waiting(&runtime, conn.send(&next)).await;
             let unwritten = conn.unwritten_len();
 
-            let handover = MessageStream::from(&conn).take_handover().await.unwrap();
+            let handover = conn.clone().take_handover().await.unwrap();
 
             assert_eq!(handover.unwritten_len(), unwritten);
             assert_eq!(conn.unwritten_len(), 0);
@@ -1952,9 +1952,7 @@ mod tests {
                 }
                 queued += 1;
             };
-            let stream = MessageStream::from(&conn);
-
-            let (handed_over, sent) = futures_util::join!(stream.take_handover(), sending);
+            let (handed_over, sent) = futures_util::join!(conn.clone().take_handover(), sending);
 
             sent.unwrap();
             let handover = handed_over.unwrap();
