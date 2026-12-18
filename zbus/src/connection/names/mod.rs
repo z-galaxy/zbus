@@ -216,6 +216,58 @@ impl Connection {
         Ok(reply)
     }
 
+    /// Deregister a previously registered well-known name for this service on the bus.
+    ///
+    /// Use this method to deregister a well-known name, registered through
+    /// [`Connection::request_name`].
+    ///
+    /// Unless an error is encountered, returns `Ok(true)` if name was previously registered with
+    /// the bus through `self` and it has now been successfully deregistered, `Ok(false)` if name
+    /// was not previously registered or already deregistered.
+    pub async fn release_name<'w, W>(&self, well_known_name: W) -> Result<bool>
+    where
+        W: TryInto<WellKnownName<'w>>,
+        W::Error: Into<Error>,
+    {
+        let well_known_name: WellKnownName<'w> = well_known_name.try_into().map_err(Into::into)?;
+        let _releasing = self.inner.name_requests.lock().await;
+        // FIXME: Should be possible to avoid cloning/allocation here
+        let well_known_name = well_known_name.to_owned();
+        let names = &self.inner.registered_names;
+        if !names.lock().await.contains_key(&well_known_name) {
+            return Ok(false);
+        }
+
+        if !self.is_bus() {
+            names.lock().await.remove(&well_known_name);
+
+            return Ok(true);
+        }
+
+        let release = self.bus_call("ReleaseName", &well_known_name)?;
+        let releasing = self.register_for_reply(&release)?;
+        {
+            // The connection lets go of the name, and of the tasks that watch it, before the call
+            // goes out to the bus, under the lock that a send takes to write and a hand-over takes
+            // the names under. So a hand-over either finds the name gone, and the call among what
+            // the connection wrote or has left to write, or the name there, and takes the write
+            // half, for want of which the call then fails. The name is gone however the send ends,
+            // as one that fails midway, or whose future is dropped as it waits for the socket or
+            // for a flush, leaves the rest of the call for the next send or flush to write. Where
+            // it wrote nothing of the call, the bus still has the name that the connection let go
+            // of, and a request of the name gets it back.
+            let mut write = self.lock_for_send().await;
+            names.lock().await.remove(&well_known_name);
+            write.send_message(&release).await?;
+        }
+
+        self.wait_for_reply(releasing)
+            .await?
+            .body()
+            .deserialize::<ReleaseNameReply>()
+            .map(|r| r == ReleaseNameReply::Released)
+    }
+
     /// Watch `name`, a well-known name of the connection, for the signals that tell how its
     /// ownership changes, and give its status. Where `acquired` is given, the connection waits in
     /// the queue of the name, and owns it once `acquired` yields a `NameAcquired` signal of it.
@@ -340,75 +392,24 @@ impl Connection {
         NameStatus::Queued(task)
     }
 
-    /// Deregister a previously registered well-known name for this service on the bus.
-    ///
-    /// Use this method to deregister a well-known name, registered through
-    /// [`Connection::request_name`].
-    ///
-    /// Unless an error is encountered, returns `Ok(true)` if name was previously registered with
-    /// the bus through `self` and it has now been successfully deregistered, `Ok(false)` if name
-    /// was not previously registered or already deregistered.
-    pub async fn release_name<'w, W>(&self, well_known_name: W) -> Result<bool>
+    /// A call to `member`, a method of the bus, with `body`.
+    fn bus_call<B>(&self, member: &'static str, body: &B) -> Result<Message>
     where
-        W: TryInto<WellKnownName<'w>>,
-        W::Error: Into<Error>,
+        B: serde::ser::Serialize + crate::DynamicType,
     {
-        let well_known_name: WellKnownName<'w> = well_known_name.try_into().map_err(Into::into)?;
-        let _releasing = self.inner.name_requests.lock().await;
-        // FIXME: Should be possible to avoid cloning/allocation here
-        let well_known_name = well_known_name.to_owned();
-        let names = &self.inner.registered_names;
-        if !names.lock().await.contains_key(&well_known_name) {
-            return Ok(false);
-        }
-
-        if !self.is_bus() {
-            names.lock().await.remove(&well_known_name);
-
-            return Ok(true);
-        }
-
-        let release = self
-            .method_call_builder(
-                Some(BusName::WellKnown(
-                    WellKnownName::from_static_str_unchecked("org.freedesktop.DBus"),
-                )),
-                ObjectPath::from_static_str_unchecked("/org/freedesktop/DBus"),
-                Some(InterfaceName::from_static_str_unchecked(
-                    "org.freedesktop.DBus",
-                )),
-                MemberName::from_static_str_unchecked("ReleaseName"),
-                Flags::empty(),
-            )
-            .build(&well_known_name)?;
-        let releasing = self
-            .inner
-            .pending_method_calls
-            .register_call(release.primary_header().serial_num())?;
-        // As for any other call (`Connection::send_method_call`).
-        #[cfg(all(target_os = "linux", feature = "handover"))]
-        self.inner.socket_status.stop.ensure_reading()?;
-        self.inner.socket_status.activity_event.notify(usize::MAX);
-        {
-            // The connection lets go of the name, and of the tasks that watch it, before the call
-            // goes out to the bus, under the lock that a send takes to write and a hand-over takes
-            // the names under. So a hand-over either finds the name gone, and the call among what
-            // the connection wrote or has left to write, or the name there, and takes the write
-            // half, for want of which the call then fails. The name is gone however the send ends,
-            // as one that fails midway, or whose future is dropped as it waits for the socket or
-            // for a flush, leaves the rest of the call for the next send or flush to write. Where
-            // it wrote nothing of the call, the bus still has the name that the connection let go
-            // of, and a request of the name gets it back.
-            let mut write = self.inner.socket_write.lock().await;
-            names.lock().await.remove(&well_known_name);
-            write.send_message(&release).await?;
-        }
-
-        self.wait_for_reply(releasing)
-            .await?
-            .body()
-            .deserialize::<ReleaseNameReply>()
-            .map(|r| r == ReleaseNameReply::Released)
+        // TODO: Use constants for the name, the path and the interface of the bus.
+        self.method_call_builder(
+            Some(BusName::WellKnown(
+                WellKnownName::from_static_str_unchecked("org.freedesktop.DBus"),
+            )),
+            ObjectPath::from_static_str_unchecked("/org/freedesktop/DBus"),
+            Some(InterfaceName::from_static_str_unchecked(
+                "org.freedesktop.DBus",
+            )),
+            MemberName::from_static_str_unchecked(member),
+            Flags::empty(),
+        )
+        .build(body)
     }
 }
 

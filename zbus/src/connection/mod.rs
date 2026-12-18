@@ -31,7 +31,11 @@ use crate::{
     log::{Instrument, trace_span},
     message::{self, Flags, Message, Type},
     names::{BusName, ErrorName, InterfaceName, MemberName, OwnedUniqueName, WellKnownName},
-    runtime::{Runtime, Task, locks::Mutex, traits},
+    runtime::{
+        Runtime, Task,
+        locks::{Mutex, MutexGuard},
+        traits,
+    },
 };
 #[cfg(feature = "service")]
 use crate::{
@@ -367,8 +371,7 @@ impl Connection {
             return Err(Error::Unsupported);
         }
 
-        self.inner.socket_status.activity_event.notify(usize::MAX);
-        let mut write = self.inner.socket_write.lock().await;
+        let mut write = self.lock_for_send().await;
 
         write.send_message(msg).await
     }
@@ -417,8 +420,7 @@ impl Connection {
             return Ok(());
         }
 
-        self.inner.socket_status.activity_event.notify(usize::MAX);
-        let mut write = self.inner.socket_write.lock().await;
+        let mut write = self.lock_for_send().await;
 
         write.send_messages(msgs).await
     }
@@ -455,10 +457,17 @@ impl Connection {
     ///
     /// [`WriteHalf::flush`]: socket::WriteHalf::flush
     pub async fn flush(&self) -> Result<()> {
-        self.inner.socket_status.activity_event.notify(usize::MAX);
-        let mut write = self.inner.socket_write.lock().await;
+        let mut write = self.lock_for_send().await;
 
         write.flush().await
+    }
+
+    /// Lock the write half of the connection for a send, which counts as activity on the
+    /// connection ([`Connection::monitor_activity`]).
+    async fn lock_for_send(&self) -> MutexGuard<'_, SocketWrite> {
+        self.inner.socket_status.activity_event.notify(usize::MAX);
+
+        self.inner.socket_write.lock().await
     }
 
     /// How many bytes the connection took to send and hasn't written yet.
@@ -646,21 +655,29 @@ impl Connection {
         msg: Message,
         flags: Flags,
     ) -> Result<Option<PendingMethodCall>> {
-        let serial = msg.primary_header().serial_num();
         if flags.contains(Flags::NO_REPLY_EXPECTED) {
             self.send(&msg).await?;
 
             Ok(None)
         } else {
-            let pending_call = self.inner.pending_method_calls.register_call(serial)?;
-            // The reader fails the calls that wait for their replies once it stops, which can be
-            // a while after it was asked to, but a call made since is not to go out at all.
-            #[cfg(all(target_os = "linux", feature = "handover"))]
-            self.inner.socket_status.stop.ensure_reading()?;
+            let pending_call = self.register_for_reply(&msg)?;
             self.send(&msg).await?;
 
             Ok(Some(pending_call))
         }
+    }
+
+    /// Register for the reply to `call`, a method call that the connection is about to send, for
+    /// [`Connection::wait_for_reply`] to wait for.
+    fn register_for_reply(&self, call: &Message) -> Result<PendingMethodCall> {
+        let serial = call.primary_header().serial_num();
+        let pending_call = self.inner.pending_method_calls.register_call(serial)?;
+        // The reader fails the calls that wait for their replies once it stops, which can be a
+        // while after it was asked to, but a call made since is not to go out at all.
+        #[cfg(all(target_os = "linux", feature = "handover"))]
+        self.inner.socket_status.stop.ensure_reading()?;
+
+        Ok(pending_call)
     }
 
     /// Wait for the reply to `call`, a method call that the connection sent, for as long as the
