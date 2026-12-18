@@ -43,7 +43,10 @@ impl Connection {
     ///
     /// # Errors
     ///
-    /// Fails with `zbus::Error::NameTaken` if the name is already owned by another peer.
+    /// Fails with `zbus::Error::NameTaken` if another peer owns the name and doesn't allow
+    /// replacement. While the connection waits in the queue of the name, where an earlier request
+    /// of the name put it ([`RequestNameReply::InQueue`]), this returns `Ok(())` without asking the
+    /// bus.
     pub async fn request_name<'w, W>(&self, well_known_name: W) -> Result<()>
     where
         W: TryInto<WellKnownName<'w>>,
