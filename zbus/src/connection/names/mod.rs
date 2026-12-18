@@ -1,6 +1,12 @@
 //! The well-known names that a connection requests of the bus, and the tasks that watch the
 //! signals of the bus that tell how their ownership changes.
 
+use std::{
+    pin::Pin,
+    task::{Context, Poll},
+};
+
+use futures_core::Stream;
 use zruntime::broadcast::Receiver;
 
 use super::{Connection, WeakConnection};
@@ -68,7 +74,25 @@ impl Connection {
     ///
     /// If the [`RequestNameFlags::ALLOW_REPLACEMENT`] flag is specified, the requested name can
     /// be lost if another peer requests the same name. You can use `fdo::NameLostStream`
-    /// (requires the `proxy` feature) to be notified when the name is lost.
+    /// (requires the `proxy` feature) to be notified when the name is lost. If another peer
+    /// replaces the connection as the owner, the bus puts the connection back in the queue of the
+    /// name, unless it specified [`RequestNameFlags::DO_NOT_QUEUE`], and gives it the name again
+    /// once its turn comes.
+    ///
+    /// While the connection waits in the queue of a name where its request put it, a further
+    /// request for the name returns [`RequestNameReply::InQueue`] without asking the bus, whatever
+    /// its flags. Where the bus put it back there instead, a further request for the name goes to
+    /// the bus, such as one that takes the name back with [`RequestNameFlags::REPLACE_EXISTING`].
+    /// If the bus answers [`RequestNameReply::InQueue`] to it, later requests return that without
+    /// asking the bus, until the connection gets the name.
+    ///
+    /// On a request with [`RequestNameFlags::DO_NOT_QUEUE`] of a name that the bus put the
+    /// connection back in the queue of, the bus takes the connection out of the queue, unless it
+    /// gives the connection the name, so the name is deregistered as the call of the request goes
+    /// out. Such a request that fails after that, or whose future is dropped then, leaves the name
+    /// deregistered, though the bus may still have the connection in its queue, or have given it
+    /// the name: [`Connection::release_name`] then returns `Ok(false)` for it without asking the
+    /// bus, and a further request for the name asks the bus again.
     ///
     /// # Example
     ///
@@ -130,6 +154,13 @@ impl Connection {
     ///   `fdo::NameAcquiredStream` and/or `fdo::NameLostStream` instance(s) (requiring the `proxy`
     ///   feature) are created **before** calling this method. Otherwise, you may loose the signal
     ///   if it's emitted after this call but just before the stream instance get created.
+    /// * Release a name that you requested through the connection with
+    ///   [`Connection::release_name`]. A release through the `ReleaseName` method of the bus, such
+    ///   as with `fdo::DBusProxy::release_name`, reaches the connection as a `NameLost` signal at
+    ///   most, which it can't tell from a replacement. So unless the request had both
+    ///   [`RequestNameFlags::ALLOW_REPLACEMENT`] and [`RequestNameFlags::DO_NOT_QUEUE`], as that of
+    ///   [`Connection::request_name`] has, the connection goes on taking the name for its own, or
+    ///   for one that it waits in the queue of.
     pub async fn request_name_with_flags<'w, W>(
         &self,
         well_known_name: W,
@@ -152,65 +183,71 @@ impl Connection {
             );
         }
         let _requesting = self.inner.name_requests.lock().await;
-        let status = self
-            .inner
-            .registered_names
-            .lock()
-            .await
-            .get(&well_known_name)
-            .map(|registered| match registered.status {
-                NameStatus::Owner(_) => RequestNameReply::AlreadyOwner,
-                NameStatus::Queued(_) => RequestNameReply::InQueue,
-            });
-        if let Some(status) = status {
-            return Ok(status);
+        let had = self.name_status(&well_known_name).await;
+        match had {
+            Some(NameStatus::Owner) => return Ok(RequestNameReply::AlreadyOwner),
+            Some(NameStatus::Queued) => return Ok(RequestNameReply::InQueue),
+            // The bus answers, and the name goes by its answer from then on, as one that the
+            // connection didn't have would.
+            Some(NameStatus::Requeued) | None => (),
         }
 
         if !self.is_bus() {
             self.inner.registered_names.lock().await.insert(
                 well_known_name.to_owned(),
-                RegisteredName::new(flags, NameStatus::Owner(None)),
+                RegisteredName::new(flags, NameStatus::Owner, message::Sequence::default(), None),
             );
 
             return Ok(RequestNameReply::PrimaryOwner);
         }
 
-        let acquired_stream = self
-            .add_match(name_signal_rule("NameAcquired", &well_known_name)?, None)
-            .await?;
-        let lost_stream = self
-            .add_match(name_signal_rule("NameLost", &well_known_name)?, None)
-            .await?;
-        let reply = self
-            .call_method(
-                Some("org.freedesktop.DBus"),
-                "/org/freedesktop/DBus",
-                Some("org.freedesktop.DBus"),
-                "RequestName",
-                &(well_known_name.clone(), flags),
-            )
-            .await?;
+        // Taken from before the call on, so that the task that watches the name misses none of
+        // the signals that come in after the reply.
+        let signals = NameSignals::new(&well_known_name, |rule| self.add_match(rule, None)).await?;
+        let request = self.bus_call("RequestName", &(well_known_name.clone(), flags))?;
+        let requesting = self.register_for_reply(&request)?;
+        if had == Some(NameStatus::Requeued) && flags.contains(RequestNameFlags::DO_NOT_QUEUE) {
+            // The bus takes the connection out of the queue of a name that it put the connection
+            // back in the queue of, on a request that asks not to queue, or gives it the name,
+            // which the next replacement then takes from it for good: either way, the name goes as
+            // the call goes out, as for a release (`Connection::release_name`).
+            let mut write = self.lock_for_send().await;
+            self.inner
+                .registered_names
+                .lock()
+                .await
+                .remove(well_known_name.as_str());
+            write.send_message(&request).await?;
+        } else {
+            // Any other request of a name that the bus put the connection back in the queue of
+            // leaves the name as it is until the answer comes in, as the bus keeps the connection
+            // in the queue, or gives it the name, which a `NameAcquired` signal tells the task that
+            // watches the name of.
+            self.send(&request).await?;
+        }
+        let reply = self.wait_for_reply(requesting).await?;
         // The signals that came in before the reply tell of an ownership that the reply
         // supersedes, such as those that a connection that took over held for the rules of the
         // name since the hand-over, which the streams yield first.
         let replied_at = reply.recv_position();
         let reply = reply.body().deserialize::<RequestNameReply>()?;
-        let acquired_stream = match reply {
-            RequestNameReply::InQueue => Some(acquired_stream),
-            RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner => None,
+        let status = match reply {
+            RequestNameReply::InQueue => NameStatus::Queued,
+            RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner => NameStatus::Owner,
+            // Only a request with `DO_NOT_QUEUE` gets this answer, on which the bus takes the
+            // connection out of the queue of the name, where it waited in it: the connection let
+            // go of such a name already, as the call went out.
             RequestNameReply::Exists => return Err(Error::NameTaken),
         };
-        let lost_stream = flags
-            .contains(RequestNameFlags::ALLOW_REPLACEMENT)
-            .then_some(lost_stream);
-        // Held from before the tasks that watch the name start until the name is in, so that they
-        // find it there, and that a hand-over that takes the names under the lock finds the tasks
-        // counted.
+        // Held from before the task that watches the name starts until the name is in, so that it
+        // finds it there, and that a hand-over that takes the names under the lock finds the task
+        // counted. The name takes the place of the one that the bus put back in the queue, if
+        // any, and of the task that watched that one.
         let mut names = self.inner.registered_names.lock().await;
-        let status = self.watch_name(&well_known_name, acquired_stream, lost_stream, replied_at);
+        let watch = self.watch_name(&well_known_name, flags, status, signals, replied_at);
         names.insert(
             well_known_name.to_owned(),
-            RegisteredName::new(flags, status),
+            RegisteredName::new(flags, status, replied_at, watch),
         );
 
         Ok(reply)
@@ -247,7 +284,7 @@ impl Connection {
         let release = self.bus_call("ReleaseName", &well_known_name)?;
         let releasing = self.register_for_reply(&release)?;
         {
-            // The connection lets go of the name, and of the tasks that watch it, before the call
+            // The connection lets go of the name, and of its watcher, if any, before the call
             // goes out to the bus, under the lock that a send takes to write and a hand-over takes
             // the names under. So a hand-over either finds the name gone, and the call among what
             // the connection wrote or has left to write, or the name there, and takes the write
@@ -268,128 +305,123 @@ impl Connection {
             .map(|r| r == ReleaseNameReply::Released)
     }
 
-    /// Watch `name`, a well-known name of the connection, for the signals that tell how its
-    /// ownership changes, and give its status. Where `acquired` is given, the connection waits in
-    /// the queue of the name, and owns it once `acquired` yields a `NameAcquired` signal of it.
-    /// Otherwise, it owns the name. Where `lost` is given, as for a name that the connection lets
-    /// another connection take, the connection no longer has the name once `lost` yields a
-    /// `NameLost` signal of it. Those that came in before `from` are left out.
+    /// The status of `name`, a well-known name of the connection, if the connection has the name.
+    pub(super) async fn name_status(&self, name: &WellKnownName<'_>) -> Option<NameStatus> {
+        self.inner
+            .registered_names
+            .lock()
+            .await
+            .get(name.as_str())
+            .map(|registered| registered.status)
+    }
+
+    /// Watch `name`, a well-known name of the connection that it requested with `flags`, from
+    /// `status` on, for the signals that change its status, out of `signals`, and give the task
+    /// that does, for the registry to hold along with the name, unless no signal can change its
+    /// status: the connection owns the name once a `NameAcquired` signal comes in, and loses it on
+    /// a `NameLost` one, where it lets another connection take the name
+    /// ([`RequestNameFlags::ALLOW_REPLACEMENT`]). A connection that loses a name waits in its queue
+    /// from then on, as the bus puts it back there ([`NameStatus::Requeued`]), unless it requested
+    /// the name with [`RequestNameFlags::DO_NOT_QUEUE`], which takes the name out of the registry.
+    /// The task reads both streams of `signals`, whatever the status, and goes by the latest signal
+    /// that came in, which tells what the status is from then on ([`NameSignals::poll_next`]).
+    /// Called under the lock of the registry, which the caller puts the name in, with `replied_at`
+    /// as its reply position ([`RegisteredName::replied_at`]), before it lets go of the lock, so
+    /// that the task finds the name there. The task changes no other registration of the name,
+    /// such as one that took the place of its own.
     pub(super) fn watch_name(
         &self,
         name: &WellKnownName<'_>,
-        acquired: Option<Receiver<Result<Message>>>,
-        lost: Option<Receiver<Result<Message>>>,
-        from: message::Sequence,
-    ) -> NameStatus {
-        let lost_task_name = format!("monitor_name_lost{{name={name}}}");
-        let lost_task_name_span = info_span!("monitor_name_lost", name = %name);
-        let name_lost_fut = lost.map(|mut lost_stream| {
-            let weak_conn = WeakConnection::from(self);
-            let well_known_name = name.to_owned();
-            // Counted from here on, for a hand-over to wait for, whether the task ever runs or not.
-            #[cfg(all(target_os = "linux", feature = "handover"))]
-            let watch = self.inner.name_watches.start();
-
-            async move {
-                #[cfg(all(target_os = "linux", feature = "handover"))]
-                let _watch = watch;
-                loop {
-                    let signal = next(&mut lost_stream).await;
-                    if let Some(Ok(signal)) = &signal
-                        && signal.recv_position() < from
-                    {
-                        continue;
-                    }
-                    let inner = match weak_conn.upgrade() {
-                        Some(conn) => conn.inner,
-                        None => break,
-                    };
-
-                    match signal {
-                        Some(signal) => match signal {
-                            Ok(_) => {
-                                info!(
-                                    "Connection `{}` lost name `{}`",
-                                    // SAFETY: This is bus connection so unique name can't be
-                                    // None.
-                                    inner.unique_name.get().unwrap(),
-                                    well_known_name
-                                );
-                                inner.registered_names.lock().await.remove(&well_known_name);
-
-                                break;
-                            }
-                            Err(e) => warn!("Failed to parse `NameLost` signal: {}", e),
-                        },
-                        None => {
-                            trace!("`NameLost` signal stream closed");
-                            // The stream ends as the connection goes, and the name with it, or
-                            // once the connection stopped reading for a hand-over and the stream
-                            // yielded each signal that the connection read: the hand-over then
-                            // holds the name as this task leaves it in the registry, for the
-                            // connection that takes over to watch from there.
-                            break;
-                        }
-                    }
-                }
-            }
-            .instrument(lost_task_name_span)
-        });
-        let Some(mut acquired_stream) = acquired else {
-            let task = name_lost_fut.map(|fut| self.runtime().spawn(lost_task_name, fut));
-
-            return NameStatus::Owner(task);
-        };
+        flags: RequestNameFlags,
+        mut status: NameStatus,
+        mut signals: NameSignals,
+        replied_at: message::Sequence,
+    ) -> Option<Task<()>> {
+        if !status.can_change(flags) {
+            return None;
+        }
         let weak_conn = WeakConnection::from(self);
-        let well_known_name = name.to_owned();
-        let task_name = format!("monitor_name_acquired{{name={well_known_name}}}");
-        let task_name_span = info_span!("monitor_name_acquired", name = %well_known_name);
-        // As for the other task, which this one spawns, if it does, once it is counted itself.
+        let name = name.to_owned();
+        let task_name = format!("watch_name{{name={name}}}");
+        let span = info_span!("watch_name", name = %name);
+        // Counted from here on, for a hand-over to wait for, whether the task ever runs or not.
         #[cfg(all(target_os = "linux", feature = "handover"))]
         let watch = self.inner.name_watches.start();
-        let task = self.runtime().spawn(
-            task_name,
-            async move {
-                #[cfg(all(target_os = "linux", feature = "handover"))]
-                let _watch = watch;
-                loop {
-                    let signal = next(&mut acquired_stream).await;
-                    if let Some(Ok(signal)) = &signal
-                        && signal.recv_position() < from
-                    {
+        let watching = async move {
+            #[cfg(all(target_os = "linux", feature = "handover"))]
+            let _watch = watch;
+            // A signal that came in before this tells of an ownership that what came in then
+            // supersedes: the reply to the request of the name at first, and then the latest
+            // signal that the task took in, after which the other stream may still yield one that
+            // came in earlier.
+            let mut from = replied_at;
+            while status.can_change(flags) {
+                let signal = match next(&mut signals).await {
+                    Some(Ok(signal)) => signal,
+                    Some(Err(e)) => {
+                        warn!("Failed to read the signals of name `{name}`: {e}");
+
                         continue;
                     }
-                    let inner = match weak_conn.upgrade() {
-                        Some(conn) => conn.inner,
-                        None => break,
-                    };
-                    match signal {
-                        Some(signal) => match signal {
-                            Ok(_) => {
-                                let mut names = inner.registered_names.lock().await;
-                                if let Some(registered) = names.get_mut(&well_known_name) {
-                                    let task = name_lost_fut
-                                        .map(|fut| inner.runtime.spawn(lost_task_name, fut));
-                                    registered.status = NameStatus::Owner(task);
+                    // The signals end as the connection goes, and the name with it, or once the
+                    // connection stopped reading for a hand-over, or came to the end of the input,
+                    // and they yielded each signal that the connection read: a hand-over then
+                    // holds the name as this task leaves it in the registry, for the connection
+                    // that takes over to watch from there.
+                    None => {
+                        trace!("The signals of name `{name}` ended");
 
-                                    break;
-                                }
-                                // else the name was released in the meantime. :shrug:
-                            }
-                            Err(e) => warn!("Failed to parse `NameAcquired` signal: {}", e),
-                        },
-                        None => {
-                            trace!("`NameAcquired` signal stream closed");
-                            // As for the `NameLost` stream, above.
-                            break;
-                        }
+                        break;
                     }
+                };
+                let position = signal.recv_position();
+                if position < from {
+                    continue;
                 }
-            }
-            .instrument(task_name_span),
-        );
+                let Some(conn) = weak_conn.upgrade() else {
+                    break;
+                };
+                let mut names = conn.inner.registered_names.lock().await;
+                // Released in the meantime, or registered anew, which a task of its own watches:
+                // this one may still run once let go of, as where its poll is under way on another
+                // thread as its registration goes.
+                let Some(registered) = names
+                    .get_mut(&name)
+                    .filter(|registered| registered.replied_at == replied_at)
+                else {
+                    break;
+                };
+                // The signal tells what the status is from here on, whatever it was: where the two
+                // streams yielded their signals in another order than they came in, the earlier
+                // ones were left out above.
+                let acquired = signal
+                    .header()
+                    .member()
+                    .is_some_and(|member| member == "NameAcquired");
+                status = if acquired {
+                    if status != NameStatus::Owner {
+                        info!("Acquired name `{name}`");
+                    }
 
-        NameStatus::Queued(task)
+                    NameStatus::Owner
+                } else if flags.contains(RequestNameFlags::DO_NOT_QUEUE) {
+                    info!("Lost name `{name}`");
+                    names.remove(&name);
+
+                    break;
+                } else {
+                    if status == NameStatus::Owner {
+                        info!("Lost name `{name}`, waiting to reacquire it");
+                    }
+
+                    NameStatus::Requeued
+                };
+                registered.status = status;
+                from = position;
+            }
+        };
+
+        Some(self.runtime().spawn(task_name, watching.instrument(span)))
     }
 
     /// A call to `member`, a method of the bus, with `body`.
@@ -422,10 +454,23 @@ pub(super) struct RegisteredName {
     #[cfg(all(target_os = "linux", feature = "handover"))]
     pub(super) flags: RequestNameFlags,
     pub(super) status: NameStatus,
+    /// The position of the reply to the request that registered the name, which identifies this
+    /// registration: a task that watched an earlier one may still run, and checks it before it
+    /// changes the registry ([`Connection::watch_name`]). A name that the connection took over,
+    /// or has on a peer-to-peer connection, has the default one.
+    replied_at: message::Sequence,
+    /// The task that watches the name for the signals that change its status, if any can
+    /// ([`Connection::watch_name`]), held for the name to end it as it goes.
+    _watch: Option<Task<()>>,
 }
 
 impl RegisteredName {
-    pub(super) fn new(flags: RequestNameFlags, status: NameStatus) -> Self {
+    pub(super) fn new(
+        flags: RequestNameFlags,
+        status: NameStatus,
+        replied_at: message::Sequence,
+        watch: Option<Task<()>>,
+    ) -> Self {
         #[cfg(not(all(target_os = "linux", feature = "handover")))]
         let _ = flags;
 
@@ -433,16 +478,95 @@ impl RegisteredName {
             #[cfg(all(target_os = "linux", feature = "handover"))]
             flags,
             status,
+            replied_at,
+            _watch: watch,
         }
     }
 }
 
-#[derive(Debug)]
+/// Whether the connection owns a well-known name of its, or waits in the queue of the name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NameStatus {
-    // The task waits for name lost signal if owner allows replacement.
-    Owner(#[allow(unused)] Option<Task<()>>),
-    // The task waits for name acquisition signal.
-    Queued(#[allow(unused)] Task<()>),
+    /// The connection owns the name: a request of the name gets
+    /// [`RequestNameReply::AlreadyOwner`] from then on, with no call to the bus.
+    Owner,
+    /// The connection waits in the queue of the name, where its request put it: a request of the
+    /// name gets [`RequestNameReply::InQueue`] from then on, with no call to the bus, whatever its
+    /// flags.
+    Queued,
+    /// The connection waits in the queue of the name, where the bus put it back as another
+    /// connection replaced it as the owner: a request of the name goes to the bus, which may give
+    /// the name back to the connection, or take it out of the queue.
+    Requeued,
+}
+
+impl NameStatus {
+    /// Whether a signal of the bus can change this status of a name that the connection requested
+    /// with `flags`: a `NameAcquired` one, where the connection waits in the queue of the name, or
+    /// a `NameLost` one, where it owns the name and lets another connection take it
+    /// ([`RequestNameFlags::ALLOW_REPLACEMENT`]).
+    pub(super) fn can_change(self, flags: RequestNameFlags) -> bool {
+        self != Self::Owner || flags.contains(RequestNameFlags::ALLOW_REPLACEMENT)
+    }
+}
+
+/// The streams of the signals of the bus that can change the status of a well-known name of the
+/// connection ([`Connection::watch_name`]), through the match rules of those signals.
+pub(super) struct NameSignals {
+    /// The `NameAcquired` signals of the name.
+    acquired: Option<Receiver<Result<Message>>>,
+    /// The `NameLost` signals of the name.
+    lost: Option<Receiver<Result<Message>>>,
+}
+
+impl NameSignals {
+    /// The streams for `name` out of those that `stream` gives for the rules of the signals: that
+    /// of the `NameAcquired` signals of the name, and that of its `NameLost` signals.
+    pub(super) async fn new<S, F>(name: &WellKnownName<'_>, stream: S) -> Result<Self>
+    where
+        S: Fn(OwnedMatchRule) -> F,
+        F: Future<Output = Result<Receiver<Result<Message>>>>,
+    {
+        let acquired = stream(name_signal_rule("NameAcquired", name)?).await?;
+        let lost = stream(name_signal_rule("NameLost", name)?).await?;
+
+        Ok(Self {
+            acquired: Some(acquired),
+            lost: Some(lost),
+        })
+    }
+}
+
+impl Stream for NameSignals {
+    type Item = Result<Message>;
+
+    /// The next signal that either stream yields, or `None` once both ended. Both are read,
+    /// whatever the status of the name, so that neither holds the reader of the connection up with
+    /// signals that nobody takes, such as the `NameAcquired` signal of a request that the bus
+    /// answers with the name, in a queue that a stream of the program for the same rule made with
+    /// room for one signal. Each stream yields its signals in the order that they came in, but the
+    /// two may yield theirs in another order between them.
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let mut pending = false;
+        for signals in [&mut this.acquired, &mut this.lost] {
+            let Some(receiver) = signals else {
+                continue;
+            };
+            match Pin::new(receiver).poll_next(cx) {
+                // Not to be polled again.
+                Poll::Ready(None) => *signals = None,
+                Poll::Ready(signal) => return Poll::Ready(signal),
+                Poll::Pending => pending = true,
+            }
+        }
+
+        if pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(None)
+        }
+    }
 }
 
 /// The match rule of the `member` signals of the bus, `NameAcquired` or `NameLost`, of the

@@ -951,9 +951,9 @@ impl<'a> Builder<'a> {
         // The connection has the names that it took over already, as the one that handed it over
         // had them, and the signals that the rules that it took over hold from now on tell it of
         // what becomes of them: it requests only the others, and not even one of those that it
-        // lost by the time it gets to them, which stays lost. Before the reader starts too, so that
-        // nothing holds the queues of those rules up, as a reader that waits for room in the queue
-        // of a stream does.
+        // lost by the time it gets to them, which it waits in the queue of, or doesn't have, as the
+        // bus has it. Before the reader starts too, so that nothing holds the queues of those rules
+        // up, as a reader that waits for room in the queue of a stream does.
         #[cfg(all(target_os = "linux", feature = "handover"))]
         {
             for held in &held_names {

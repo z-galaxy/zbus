@@ -9,8 +9,10 @@ use std::{
     },
 };
 
+use futures_util::future::join;
+
 use crate::{
-    Connection, Guid, Message, Result,
+    Connection, Guid, Message, MessageStream, OwnedMatchRule, Result,
     connection::{
         Builder,
         socket::{BoxedSplit, ReadHalf, Split, WriteHalf},
@@ -77,6 +79,44 @@ pub(crate) const CAP: usize = 16;
 /// for a send of a message longer than the socket holds, which would take tens of thousands of
 /// calls of `CAP` bytes. It still takes such a message in several calls.
 pub(crate) const BIG_CAP: usize = 64 * 1024;
+
+/// Waits for the streams for `rule` of `conn`, such as that of the task that watches a name, to
+/// take in every signal that their queue holds, then for one more reply, which gives what took the
+/// last of them the time to be done with it. The bus that `bus` plays answers the pings through
+/// `answer`, which takes the next call off the bus as the tests of the caller do.
+pub(crate) async fn taken_in<A>(
+    conn: &Connection,
+    bus: &mut MessageStream,
+    rule: &OwnedMatchRule,
+    answer: A,
+) where
+    A: AsyncFn(&mut MessageStream, &str) -> Message,
+{
+    while !conn.inner.subscriptions.lock().await[rule].1.is_empty() {
+        ping(conn, bus, &answer).await;
+    }
+    ping(conn, bus, answer).await;
+}
+
+/// Has `conn` call the bus that `bus` plays, which answers through `answer`, and waits for the
+/// reply, which comes in after whatever the bus sent before.
+pub(crate) async fn ping<A>(conn: &Connection, bus: &mut MessageStream, answer: A)
+where
+    A: AsyncFnOnce(&mut MessageStream, &str) -> Message,
+{
+    let (pinged, _) = join(
+        conn.call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus.Peer"),
+            "Ping",
+            &(),
+        ),
+        answer(bus, "Ping"),
+    )
+    .await;
+    pinged.unwrap();
+}
 
 /// The halves of one end of a unix socket pair, on `runtime`, whose write half is of your own,
 /// as `over_a_half_of_your_own` takes them, and the other end of the pair.

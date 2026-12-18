@@ -314,3 +314,133 @@ fn a_clone_of_a_stream_for_a_match_rule_outlives_it() {
         assert!(!conn.inner.subscriptions.lock().await.contains_key(&rule));
     });
 }
+
+/// A connection that another replaces as the owner of a name that it requested without
+/// `DO_NOT_QUEUE` waits in the queue of the name, as the bus puts it back there, and owns the
+/// name again once the other lets go of it, unless it releases the name first, which takes it
+/// out of the queue. One that requested the name with `DO_NOT_QUEUE` has it no more.
+#[cfg(any(feature = "default-rt", feature = "tokio"))]
+#[test]
+#[ntest::timeout(15000)]
+fn a_replaced_owner_of_a_name_queues_for_it_unless_told_not_to() {
+    use super::{Connection, names::NameStatus};
+    use crate::{
+        fdo::{RequestNameFlags, RequestNameReply},
+        names::WellKnownName,
+    };
+
+    crate::block_on(async {
+        let replacing = RequestNameFlags::REPLACE_EXISTING | RequestNameFlags::DO_NOT_QUEUE;
+        let queueing = RequestNameFlags::ALLOW_REPLACEMENT;
+        for (case, flags, queues, gets_back) in [
+            (0, queueing, true, true),
+            (1, queueing, true, false),
+            (2, queueing | RequestNameFlags::DO_NOT_QUEUE, false, false),
+        ] {
+            // A name of each case, which the connections of no other case hold.
+            let name = format!("org.zbus.ReplacedOwnerTest.Case{case}");
+            let name = WellKnownName::try_from(name).unwrap();
+            let conn = Connection::session().await.unwrap();
+            let other = Connection::session().await.unwrap();
+            let status = async || conn.name_status(&name).await;
+            let requested = conn.request_name_with_flags(&name, flags).await.unwrap();
+            assert_eq!(requested, RequestNameReply::PrimaryOwner);
+            let replaced = other.request_name_with_flags(&name, replacing).await;
+            assert_eq!(replaced.unwrap(), RequestNameReply::PrimaryOwner);
+
+            let owner = Some(NameStatus::Owner);
+            while status().await == owner {
+                round_trip(&conn).await;
+            }
+            if queues {
+                assert_eq!(status().await, Some(NameStatus::Requeued));
+            }
+            if gets_back {
+                assert!(other.release_name(&name).await.unwrap());
+                while status().await != owner {
+                    round_trip(&conn).await;
+                }
+            }
+            // The bus answers that it released the name, from its queue or not.
+            assert_eq!(conn.release_name(&name).await.unwrap(), queues);
+            assert_eq!(status().await, None);
+        }
+    });
+}
+
+/// A connection that another replaced as the owner of a name, and that waits in the queue of the
+/// name since, requests the name from the bus: it takes the name back where the other lets it, and
+/// is taken out of the queue where the other doesn't and it asked not to queue.
+#[cfg(any(feature = "default-rt", feature = "tokio"))]
+#[test]
+#[ntest::timeout(15000)]
+fn a_replaced_owner_of_a_name_requests_it_from_the_bus() {
+    use super::{Connection, names::NameStatus};
+    use crate::{
+        fdo::{RequestNameFlags, RequestNameReply},
+        names::WellKnownName,
+    };
+
+    crate::block_on(async {
+        let name = WellKnownName::from_static_str_unchecked("org.zbus.TakenBackTest");
+        let conn = Connection::session().await.unwrap();
+        let other = Connection::session().await.unwrap();
+        let status = async || conn.name_status(&name).await;
+        let owner = Some(NameStatus::Owner);
+        let requeued = Some(NameStatus::Requeued);
+        let queueing = RequestNameFlags::ALLOW_REPLACEMENT;
+        let replacing = queueing | RequestNameFlags::REPLACE_EXISTING;
+
+        let requested = conn.request_name_with_flags(&name, queueing).await.unwrap();
+        assert_eq!(requested, RequestNameReply::PrimaryOwner);
+        // The other lets a connection take the name back.
+        other.request_name(&name).await.unwrap();
+        while status().await == owner {
+            round_trip(&conn).await;
+        }
+        assert_eq!(status().await, requeued);
+        let requested = conn
+            .request_name_with_flags(&name, replacing)
+            .await
+            .unwrap();
+        assert_eq!(requested, RequestNameReply::PrimaryOwner);
+        assert_eq!(status().await, owner);
+        // The other asked not to queue, so it has the name no more.
+        while other.name_status(&name).await.is_some() {
+            round_trip(&other).await;
+        }
+
+        // The other doesn't let a connection take the name back.
+        let unreplaceable = RequestNameFlags::REPLACE_EXISTING | RequestNameFlags::DO_NOT_QUEUE;
+        let requested = other.request_name_with_flags(&name, unreplaceable).await;
+        assert_eq!(requested.unwrap(), RequestNameReply::PrimaryOwner);
+        while status().await == owner {
+            round_trip(&conn).await;
+        }
+        assert_eq!(status().await, requeued);
+        let requested = conn.request_name(&name).await;
+        assert!(matches!(requested, Err(crate::Error::NameTaken)));
+        assert_eq!(status().await, None);
+        // Nor does it get the name once the other lets go of it, as the bus took it out of the
+        // queue, as dbus-daemon and dbus-broker do. busd 0.8 keeps it there, and gives it the name,
+        // of which the connection takes no notice (https://github.com/z-galaxy/busd/issues/525).
+        assert!(other.release_name(&name).await.unwrap());
+        round_trip(&conn).await;
+        assert_eq!(status().await, None);
+    });
+}
+
+/// Has `conn` call the bus and waits for the reply, which comes in after whatever the bus sent
+/// before.
+#[cfg(any(feature = "default-rt", feature = "tokio"))]
+async fn round_trip(conn: &super::Connection) {
+    conn.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus"),
+        "GetId",
+        &(),
+    )
+    .await
+    .unwrap();
+}
