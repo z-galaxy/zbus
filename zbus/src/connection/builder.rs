@@ -56,9 +56,9 @@ use super::{
     handover::{Had, HandoverSocket, HeldName, HeldRule},
     socket_write::Unwritten,
 };
-#[cfg(all(target_os = "linux", feature = "handover", feature = "service"))]
+#[cfg(all(target_os = "linux", feature = "handover"))]
 use crate::{connection::handover::SavedState, log::debug, object_server::InterfaceState};
-#[cfg(all(target_os = "linux", feature = "handover", feature = "service"))]
+#[cfg(all(target_os = "linux", feature = "handover"))]
 use std::any::Any;
 
 #[derive(Debug)]
@@ -910,13 +910,7 @@ impl<'a> Builder<'a> {
         // `Builder::take_over` went on from theirs as it settled on taking the hand-over over
         // (`settle_from_store`), so that it could connect afresh where one couldn't read its
         // state.
-        #[cfg(all(
-            test,
-            target_os = "linux",
-            feature = "handover",
-            feature = "service",
-            feature = "p2p"
-        ))]
+        #[cfg(all(test, target_os = "linux", feature = "handover", feature = "p2p"))]
         {
             let states = self
                 .taken_over
@@ -977,7 +971,7 @@ impl<'a> Builder<'a> {
         conn.set_max_queued(self.max_queued.unwrap_or(DEFAULT_MAX_QUEUED));
 
         // Handing the object server its calls notes them as had by it.
-        #[cfg(all(target_os = "linux", feature = "handover", feature = "service"))]
+        #[cfg(all(target_os = "linux", feature = "handover"))]
         let mut taken_over = taken_over;
         #[cfg(feature = "service")]
         if !self.interfaces.is_empty() {
@@ -1126,7 +1120,7 @@ impl<'a> Builder<'a> {
     /// place of the connection that was handed over.
     #[cfg(all(target_os = "linux", feature = "handover"))]
     async fn settle_from_store(&mut self) -> Option<Settled> {
-        let handover = match self.from_store.take()? {
+        let mut handover = match self.from_store.take()? {
             FromStore::Handover(handover) => handover,
             FromStore::Lost => return Some(Settled::Afresh),
         };
@@ -1143,20 +1137,14 @@ impl<'a> Builder<'a> {
             return Some(Settled::Afresh);
         }
         // Before anything is taken over, so that the build can still connect afresh.
-        #[cfg(feature = "service")]
-        let handover = {
-            let mut handover = handover;
-            if let Err(e) = self.resume(mem::take(&mut handover.states)).await {
-                warn!(
-                    "Connecting afresh, as an interface can't read the state that the one before \
-                     it saved: {e}"
-                );
+        if let Err(e) = self.resume(mem::take(&mut handover.states)).await {
+            warn!(
+                "Connecting afresh, as an interface can't read the state that the one before it \
+                 saved: {e}"
+            );
 
-                return Some(Settled::Afresh);
-            }
-
-            handover
-        };
+            return Some(Settled::Afresh);
+        }
         self.go_on_from(*handover);
 
         Some(Settled::TakesOver)
@@ -1185,7 +1173,7 @@ impl<'a> Builder<'a> {
         // Only a build of the test-only `Builder::handover` reads them from here on: one of
         // `Builder::take_over` took them out of the hand-over before (`settle_from_store`), and
         // without an object server, there is no interface to go on from them.
-        #[cfg(not(all(test, feature = "service", feature = "p2p")))]
+        #[cfg(not(all(test, feature = "p2p")))]
         let _ = states;
         // The handshake is behind the socket, so it is taken as authenticated.
         self.target = Some(match socket {
@@ -1208,7 +1196,7 @@ impl<'a> Builder<'a> {
                 rules,
                 names,
             },
-            #[cfg(all(test, feature = "service", feature = "p2p"))]
+            #[cfg(all(test, feature = "p2p"))]
             states,
         });
     }
@@ -1219,7 +1207,7 @@ impl<'a> Builder<'a> {
     ///
     /// It fails as an interface fails to read its state, as one of another type than the one that
     /// it takes, before any interface goes on from its state.
-    #[cfg(all(target_os = "linux", feature = "handover", feature = "service"))]
+    #[cfg(all(target_os = "linux", feature = "handover"))]
     async fn resume(&self, states: Vec<SavedState>) -> Result<()> {
         // A local, not a field of the builder, which it would make `!Sync`.
         let resumes = self.read_states(states).await?;
@@ -1237,7 +1225,7 @@ impl<'a> Builder<'a> {
     /// It fails as an interface fails to read its state, as one of another type than the one that
     /// it takes, so that [`Builder::resume`] has no interface go on from its state unless all of
     /// them can.
-    #[cfg(all(target_os = "linux", feature = "handover", feature = "service"))]
+    #[cfg(all(target_os = "linux", feature = "handover"))]
     async fn read_states(&self, states: Vec<SavedState>) -> Result<Vec<Resume>> {
         let mut resumes = Vec::new();
         for SavedState {
@@ -1464,7 +1452,7 @@ struct TakenOver {
     left: Left,
     /// The states of the interfaces of a build of the test-only `Builder::handover`, until the
     /// build reads them.
-    #[cfg(all(test, feature = "service", feature = "p2p"))]
+    #[cfg(all(test, feature = "p2p"))]
     states: Vec<SavedState>,
 }
 
@@ -1538,7 +1526,7 @@ enum Settled {
 }
 
 /// An interface of a builder, and the state, as it read it, that it goes on from.
-#[cfg(all(target_os = "linux", feature = "handover", feature = "service"))]
+#[cfg(all(target_os = "linux", feature = "handover"))]
 #[derive(Debug)]
 struct Resume {
     iface: ArcInterface,

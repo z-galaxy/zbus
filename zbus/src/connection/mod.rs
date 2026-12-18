@@ -20,7 +20,7 @@ use zruntime::{
 
 #[cfg(feature = "service")]
 use crate::ObjectServer;
-#[cfg(all(target_os = "linux", feature = "handover", feature = "service"))]
+#[cfg(all(target_os = "linux", feature = "handover"))]
 use crate::object_server::{Calls, CallsSlot, UnderWay};
 #[cfg(all(target_os = "linux", feature = "handover"))]
 use crate::runtime::IoSource;
@@ -161,7 +161,7 @@ pub(crate) struct ConnectionInner {
     object_server_dispatch_task: OnceLock<Task<()>>,
     /// The method calls that the object server has under way, and those that it leaves as the
     /// connection is handed over.
-    #[cfg(all(target_os = "linux", feature = "handover", feature = "service"))]
+    #[cfg(all(target_os = "linux", feature = "handover"))]
     calls: CallsSlot,
     /// The task that writes what the connection that this one took over left unwritten, if any
     /// ([`Connection::write_left`]), which a close of the connection, or its drop, cancels.
@@ -923,7 +923,7 @@ impl Connection {
 
     /// The method calls that the object server has under way, and those that it leaves as the
     /// connection is handed over.
-    #[cfg(all(target_os = "linux", feature = "handover", feature = "service"))]
+    #[cfg(all(target_os = "linux", feature = "handover"))]
     pub(crate) fn calls(&self) -> &Arc<Calls> {
         self.inner.calls.get_or_create()
     }
@@ -931,7 +931,7 @@ impl Connection {
     /// Have the method calls under way include the work that a method leaves to be done once
     /// its call is answered, until what this gives is dropped. It gives nothing on a connection
     /// with no object server, which has no calls.
-    #[cfg(all(target_os = "linux", feature = "handover", feature = "service"))]
+    #[cfg(all(target_os = "linux", feature = "handover"))]
     pub(crate) fn follow_up(&self) -> Option<UnderWay> {
         self.inner.calls.of_object_server().map(Calls::follow_up)
     }
@@ -1371,7 +1371,7 @@ impl Connection {
                 object_server: OnceLock::new(),
                 #[cfg(feature = "service")]
                 object_server_dispatch_task: OnceLock::new(),
-                #[cfg(all(target_os = "linux", feature = "handover", feature = "service"))]
+                #[cfg(all(target_os = "linux", feature = "handover"))]
                 calls: CallsSlot::default(),
                 #[cfg(all(target_os = "linux", feature = "handover"))]
                 writing_left: Default::default(),

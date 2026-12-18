@@ -1,7 +1,8 @@
 //! Handing a connection over to the next instance of the program, for it to go on from where it
 //! stopped, as a D-Bus service that restarts under systemd does.
 //!
-//! This is behind the `handover` cargo feature, which is off by default, and only on Linux.
+//! This is behind the `handover` cargo feature, which is off by default, and only on Linux. It
+//! turns on the `service` feature.
 //!
 //! # A service that restarts
 //!
@@ -17,18 +18,14 @@
 //! interfaces](#the-state-of-the-interfaces)), as the count of the greetings of this one:
 //!
 //! ```rust,standalone_crate
-//! # #[cfg(feature = "service")]
 //! use zbus::{connection::Builder, interface};
-//! # #[cfg(feature = "service")]
 //! use zoter::{Error, Passed, Store};
 //!
-//! # #[cfg(feature = "service")]
 //! #[derive(Default)]
 //! struct Greeter {
 //!     greeted: u64,
 //! }
 //!
-//! # #[cfg(feature = "service")]
 //! #[interface(name = "org.zbus.Greeter")]
 //! impl Greeter {
 //!     fn greet(&mut self, name: &str) -> String {
@@ -50,10 +47,6 @@
 //!     }
 //! }
 //!
-//! # // The example serves an interface, which needs the `service` feature.
-//! # #[cfg(not(feature = "service"))]
-//! # fn main() {}
-//! # #[cfg(feature = "service")]
 //! fn main() -> zbus::Result<()> {
 //!     // The next instance takes the file descriptors of a hand-over out of the store under this
 //!     // limit, and connects afresh if they don't fit.
@@ -247,11 +240,10 @@
 //! An interface that keeps a state of its own, such as what it holds for its clients, can carry it
 //! over with the hand-over: mark the method of the interface that returns the state
 //! `#[zbus(save)]`, and the one that takes it `#[zbus(resume)]`, as the `Greeter` above does. These
-//! need the `service` feature, and are no methods of the interface on the bus. The interface that
-//! goes on from the state is the one that the builder of the connection that goes on serves at the
-//! same path, under the same name (`Builder::serve_at`). The build lets go of the states that no
-//! such interface takes, so an interface that you add once the connection is built
-//! (`ObjectServer::at`) starts afresh.
+//! are no methods of the interface on the bus. The interface that goes on from the state is the one
+//! that the builder of the connection that goes on serves at the same path, under the same name
+//! (`Builder::serve_at`). The build lets go of the states that no such interface takes, so an
+//! interface that you add once the connection is built (`ObjectServer::at`) starts afresh.
 //!
 //! The hand-over saves the states once the object server is done with its method calls and the
 //! connection stopped reading, so that no call changes a state from then on, and fails where an
@@ -401,8 +393,6 @@ use super::{
     names::{NameSignals, NameStatus, RegisteredName, name_signal_rule},
     socket_write::Unwritten,
 };
-#[cfg(feature = "service")]
-use crate::runtime::locks;
 use crate::{
     Connection, Error, Guid, MatchRule, Message, ObjectPath, OwnedGuid, OwnedMatchRule,
     OwnedObjectPath, Result,
@@ -413,7 +403,7 @@ use crate::{
     names::{
         BusName, InterfaceName, MemberName, OwnedInterfaceName, OwnedUniqueName, WellKnownName,
     },
-    runtime::{IoSource, io::fds_dropped_error},
+    runtime::{IoSource, io::fds_dropped_error, locks},
     utils::next,
     wire::{
         Endian, LE,
@@ -449,26 +439,26 @@ impl Connection {
     ///
     /// 1. It prepares the hand-over, as [`Connection::prepare_hand_over`] does: from then on, for
     ///    good, no send waits for the peer to take what it sends, a send under way included.
-    /// 2. With the `service` feature, it has the object server take no more method calls, for good,
-    ///    and waits for it to be done with those that it has under way, while the connection reads
-    ///    on. [The calls under way](#the-calls-under-way) tells more.
+    /// 2. It has the object server take no more method calls, for good, and waits for it to be done
+    ///    with those that it has under way, while the connection reads on. [The calls under
+    ///    way](#the-calls-under-way) tells more.
     /// 3. It stops the connection reading, wherever it is, even in the middle of a message.
     /// 4. It waits for the connection to have stopped.
-    /// 5. With the `service` feature, it waits for the socket to be free, as in the next step, and
-    ///    fails there, before any interface saves its state, where the connection is gone: closed
-    ///    with [`Connection::close`], handed over, or ended otherwise than at the end of what the
-    ///    peer sent. Then it saves the state of each interface of the object server that has one,
+    /// 5. It waits for the socket to be free, as in the next step, and fails there, before any
+    ///    interface saves its state, where the connection is gone: closed with
+    ///    [`Connection::close`], handed over, or ended otherwise than at the end of what the peer
+    ///    sent. Then it saves the state of each interface of the object server that has one,
     ///    through the method of the interface that `#[zbus(save)]` marks (see `#[interface]`), one
     ///    interface after the other, each under its lock for reading: a guard of such an interface
     ///    for writing that is held meanwhile (`InterfaceRef::get_mut`) holds the hand-over up. It
     ///    takes no lock of an interface that has no state. [The module of the
     ///    hand-over](crate::connection::handover#the-state-of-the-interfaces) tells more.
-    /// 6. It waits for the socket to be free (a second time with the `service` feature): a flush
-    ///    under way ([`Connection::flush`]), which waits for the peer to take what the connection
-    ///    has left to write, holds it until it is through. Nothing else here waits for the peer to
-    ///    take anything, but a send that is under way, or that waits for the socket, such as that
-    ///    of a method call, or of a request or a release of a name, can hold the hand-over up until
-    ///    its future is polled again or dropped. So keep polling such a future while the hand-over
+    /// 6. It waits for the socket to be free (a second time): a flush under way
+    ///    ([`Connection::flush`]), which waits for the peer to take what the connection has left to
+    ///    write, holds it until it is through. Nothing else here waits for the peer to take
+    ///    anything, but a send that is under way, or that waits for the socket, such as that of a
+    ///    method call, or of a request or a release of a name, can hold the hand-over up until its
+    ///    future is polled again or dropped. So keep polling such a future while the hand-over
     ///    runs, or drop it: one that is kept without being polled, as by a `select!` whose branch
     ///    awaits the hand-over, holds it up for as long as it is kept.
     /// 7. It waits for the connection to take in the `NameAcquired` and `NameLost` signals of its
@@ -503,9 +493,9 @@ impl Connection {
     /// may have for the connection, after those messages, which expects no reply: [the module of
     /// the hand-over](crate::connection::handover#what-a-bus-keeps) tells more. It holds the
     /// well-known names that the connection owns or queues for as well, with the flags that they
-    /// were requested with, for the connection that takes over to have. With the `service`
-    /// feature, it holds the states of the interfaces too, the only state of the program that it
-    /// holds: keep what the next instance is to go on from in an interface.
+    /// were requested with, for the connection that takes over to have. It holds the states of the
+    /// interfaces too, the only state of the program that it holds: keep what the next instance is
+    /// to go on from in an interface.
     ///
     /// # The calls under way
     ///
@@ -606,8 +596,8 @@ impl Connection {
     ///   The hand-over is then prepared, the object server takes no more method calls, and the
     ///   connection has stopped reading, unless it ended before, or the hand-over failed before
     ///   anything was done to it.
-    /// * With the `service` feature, as an interface fails to save its state, with nothing taken
-    ///   out of the connection: with an I/O error ([`Error::InputOutput`]) of kind
+    /// * As an interface fails to save its state, with nothing taken out of the connection: with an
+    ///   I/O error ([`Error::InputOutput`]) of kind
     ///   [`InvalidInput`](std::io::ErrorKind::InvalidInput) for a state that carries file
     ///   descriptors, which a hand-over can't save, or as the serialization of the state fails. The
     ///   hand-over is then prepared, the object server takes no more method calls, and the
@@ -690,7 +680,6 @@ impl Connection {
             // The connection stops reading once the object server is done with the calls that it
             // has under way, or as soon as the hand-over is given up on, whichever comes first.
             let _stop = StopReading(self);
-            #[cfg(feature = "service")]
             self.finish_calls(&mut through).await;
         }
         taking(&mut through, self.stopped()).await;
@@ -704,7 +693,6 @@ impl Connection {
         // A reader that stopped, or came to the end of the input, ended the streams of the
         // connection, so the task of the object server ends, once it got the calls that were
         // queued for it, all of which it leaves.
-        #[cfg(feature = "service")]
         if self.inner.socket_status.stop.ended_streams()
             && let Some(calls) = self.inner.calls.existing()
         {
@@ -713,29 +701,20 @@ impl Connection {
         // One hand-over at a time saves the states and takes the connection apart, so that one that
         // waits for another that hands the connection over finds it gone, and saves no state. A
         // failure, or a drop of the future, lets the next one go on.
-        #[cfg(feature = "service")]
         let _committing = self.inner.socket_status.stop.committing.lock().await;
         // A connection that was handed over, or that ended otherwise than by its peer closing its
         // end, fails before any interface saves its state, which runs code of the program.
-        #[cfg(feature = "service")]
         self.ensure_not_gone().await?;
-        #[cfg(feature = "service")]
         let states = self.save_states().await?;
 
-        let handover = self
-            .take_apart(through.map(|through| through.taken))
-            .await?;
-        #[cfg(feature = "service")]
-        let handover = Handover { states, ..handover };
-
-        Ok(handover)
+        self.take_apart(through.map(|through| through.taken), states)
+            .await
     }
 
     /// Fail as `take_apart` does where the connection was handed over already, was closed
     /// ([`Connection::close`]), or ended before it stopped reading otherwise than at the end of
     /// what the peer sent, which a connection is handed over at. `take_apart` checks again, under
     /// the lock of the socket, for what comes after this.
-    #[cfg(feature = "service")]
     async fn ensure_not_gone(&self) -> Result<()> {
         let stop = &self.inner.socket_status.stop;
         if stop.handed_over() {
@@ -755,7 +734,6 @@ impl Connection {
     /// (`#[zbus(save)]`), as they save them, each under the lock of its interface for reading.
     ///
     /// It fails as an interface fails to save its state.
-    #[cfg(feature = "service")]
     async fn save_states(&self) -> Result<Vec<SavedState>> {
         let Some(server) = self.inner.object_server.get() else {
             return Ok(Vec::new());
@@ -785,7 +763,6 @@ impl Connection {
     /// that their methods wait for to come in. The object server leaves the method calls that come
     /// in meanwhile, and the hand-over takes what is queued on its stream, if it goes through one,
     /// so that the connection never waits for room to queue a message.
-    #[cfg(feature = "service")]
     async fn finish_calls(&self, through: &mut Option<Through<'_>>) {
         // A connection with no object server has no calls to wait for, and one that it gets from
         // now on takes none.
@@ -867,14 +844,19 @@ impl Connection {
     }
 
     /// Take the connection apart, once its reader stopped or came to the end of the input, with
-    /// the messages of `taken`, which the hand-over took off the stream that it goes through, if
-    /// any, and those that the object server left, ahead of what the reader read, and with the
-    /// well-known names of the connection.
+    /// `states`, the states that its interfaces saved, with the messages of `taken`, which the
+    /// hand-over took off the stream that it goes through, if any, and those that the object
+    /// server left, ahead of what the reader read, and with the well-known names of the
+    /// connection.
     ///
     /// The messages stay in `taken`, and with the object server, unless the connection is handed
     /// over. An error in `taken` is that which the reader ended on, as it came to the end of the
     /// input, and goes with them then.
-    async fn take_apart(&self, taken: Option<&mut VecDeque<Result<Message>>>) -> Result<Handover> {
+    async fn take_apart(
+        &self,
+        taken: Option<&mut VecDeque<Result<Message>>>,
+        states: Vec<SavedState>,
+    ) -> Result<Handover> {
         let inner = &*self.inner;
         let stop = &inner.socket_status.stop;
         // Under the lock that every send, flush, shutdown and hand-over takes. A send over a write
@@ -958,17 +940,13 @@ impl Connection {
         } = parts;
         // The error that the reader ended on, if any, is no message to hand over. An object server
         // that ever took calls had every method call that it doesn't leave.
-        #[cfg(feature = "service")]
         let mut left = inner
             .calls
             .existing()
             .filter(|calls| calls.started())
             .map(|calls| calls.take_left());
-        #[cfg(not(feature = "service"))]
-        let left = None;
         // The object server was handed its calls, of those that the connection took over, ahead
         // of the reader, so it may have left some that the reader is yet to yield.
-        #[cfg(feature = "service")]
         let taken_over = {
             let mut taken_over = taken_over;
             if let Some(left) = &mut left
@@ -1021,7 +999,7 @@ impl Connection {
             tail_fds,
             unwritten,
             rules,
-            states: Vec::new(),
+            states,
             names,
         })
     }
@@ -1454,10 +1432,9 @@ pub(crate) struct HeldName {
 /// that takes over to go on with ([What a bus keeps](crate::connection::handover#what-a-bus-keeps)
 /// tells more).
 ///
-/// With the `service` feature, the hand-over also holds the state of each interface of the object
-/// server of the connection that has one, which the interface saves (`#[zbus(save)]`), for the
-/// interface at the same path in the connection that takes over to go on from
-/// (`#[zbus(resume)]`).
+/// The hand-over also holds the state of each interface of the object server of the connection
+/// that has one, which the interface saves (`#[zbus(save)]`), for the interface at the same path in
+/// the connection that takes over to go on from (`#[zbus(resume)]`).
 ///
 /// [`Builder::take_over`]: super::Builder::take_over
 /// [`Connection::hand_over`]: crate::Connection::hand_over
@@ -2191,7 +2168,6 @@ impl Drop for StopReading<'_> {
 /// connection took over, from the position `first` on: the object server was handed them ahead
 /// of the reader, as calls that it had from then on. They go on from `taken_over`, as calls that
 /// no object server had.
-#[cfg(feature = "service")]
 fn left_unyielded(
     taken_over: &mut VecDeque<(Message, Had)>,
     left: &mut VecDeque<Message>,
@@ -2318,7 +2294,6 @@ pub(super) struct StopStatus {
     /// Held by a hand-over from before it saves the states of the interfaces until it has taken
     /// the connection apart, or failed to, so that hand-overs of the connection at once take those
     /// steps one at a time, and none saves a state once another handed the connection over.
-    #[cfg(feature = "service")]
     committing: locks::Mutex<()>,
     /// Who had each of the messages that the connection took over, which are the first that its
     /// reader yields, in their order: the connection hands those that it is handed over with on
@@ -2336,7 +2311,6 @@ impl StopStatus {
             stream: Mutex::default(),
             reader_end: Mutex::new(ReaderEnd::Reading),
             reader_end_event: Event::new(),
-            #[cfg(feature = "service")]
             committing: locks::Mutex::new(()),
             had_before: OnceLock::new(),
         }
@@ -2382,7 +2356,6 @@ impl StopStatus {
 
     /// Whether the reader ended on an error other than the end of the input, or was let go of
     /// before it ended on its own.
-    #[cfg(feature = "service")]
     fn failed(&self) -> bool {
         matches!(
             *self
@@ -2490,7 +2463,6 @@ impl StopStatus {
     }
 
     /// How many messages the connection took over.
-    #[cfg(feature = "service")]
     fn taken_over_len(&self) -> usize {
         self.had_before.get().map_or(0, |had| had.len())
     }
@@ -2714,7 +2686,6 @@ impl Connection {
     /// here on, which a hand-over of the connection puts right for those that it left. Each is
     /// at the position that the reader gives it, as it gives the first message that it yields
     /// the position 1.
-    #[cfg(feature = "service")]
     pub(super) fn hand_calls(&self, taken_over: &mut [(Message, Had)]) {
         // Most connections take nothing over.
         if taken_over.is_empty() {
@@ -2742,20 +2713,17 @@ impl Connection {
 
 /// The method calls for an object server: `handed`, those that its connection took over and that no
 /// object server had, oldest first, then those of `stream`, the stream of its method calls.
-#[cfg(feature = "service")]
 pub(crate) struct HandedFirst<'a, S> {
     handed: &'a mut VecDeque<Message>,
     stream: &'a mut S,
 }
 
-#[cfg(feature = "service")]
 impl<'a, S> HandedFirst<'a, S> {
     pub(crate) fn new(handed: &'a mut VecDeque<Message>, stream: &'a mut S) -> Self {
         Self { handed, stream }
     }
 }
 
-#[cfg(feature = "service")]
 impl<S> Stream for HandedFirst<'_, S>
 where
     S: Stream<Item = Result<Message>> + Unpin,
@@ -2806,7 +2774,6 @@ impl Had {
 
     /// Whether a connection that takes `msg` over, which these had, hands it to its object server:
     /// whether it is a method call that no object server had.
-    #[cfg(feature = "service")]
     fn leaves_to_server(self, msg: &Message) -> bool {
         msg.message_type() == message::Type::MethodCall && !self.has(Self::SERVER)
     }
@@ -3352,11 +3319,10 @@ fn not_connected(reason: &'static str) -> io::Error {
 
 #[cfg(all(test, feature = "p2p"))]
 mod tests {
-    #[cfg(feature = "service")]
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::{
         collections::VecDeque,
         fmt::Debug,
+        future::Future,
         io::{self, ErrorKind, IoSlice, Read, Write},
         net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
         num::{NonZeroU32, NonZeroUsize},
@@ -3364,13 +3330,14 @@ mod tests {
             fd::{AsFd, BorrowedFd, OwnedFd},
             unix::net::{UnixListener, UnixStream},
         },
-        pin::pin,
-        sync::Arc,
+        pin::{Pin, pin},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
         thread,
         time::Duration,
     };
-    #[cfg(feature = "service")]
-    use std::{future::Future, pin::Pin};
 
     use futures_util::StreamExt;
     use ntest::timeout;
@@ -3382,12 +3349,6 @@ mod tests {
         HAD, Had, Handover, HandoverSocket, HeldName, HeldRule, KNOWN_FEATURES, MAJOR, NAME, NAMES,
         NameWatches, P2P, RULES, ReaderEnd, STATES, SavedState, TCP_STREAM, UNIX_STREAM,
     };
-    #[cfg(feature = "service")]
-    use crate::object_server::{ResponseDispatchNotifier, SignalEmitter};
-    #[cfg(feature = "service")]
-    use crate::runtime::test_runtime::Gate;
-    #[cfg(feature = "service")]
-    use crate::runtime::traits::TaskHandle;
     use crate::{
         Address, AsyncDrop, Connection, Error, Guid, MatchRule, Message, MessageStream,
         OwnedMatchRule, Result,
@@ -3402,13 +3363,15 @@ mod tests {
         fdo::{ReleaseNameReply, RequestNameFlags, RequestNameReply},
         message::{Flags, Sequence, Type, header::next_serial},
         names::WellKnownName,
+        object_server::{ResponseDispatchNotifier, SignalEmitter},
         runtime::{
             Runtime,
             io::{
                 Reader, RegisteredIo, UnixOps, registered,
                 tests::{DropsOne, assert_fds_dropped, stuck, unread_len},
             },
-            test_runtime::{AbortingRuntime, GatedRuntime, TestRuntime, under_every_runtime},
+            test_runtime::{AbortingRuntime, Gate, GatedRuntime, TestRuntime, under_every_runtime},
+            traits::TaskHandle,
         },
         wire::{
             LE,
@@ -4373,7 +4336,6 @@ mod tests {
 
     /// The kernel dropping file descriptors that come in while a hand-over waits for the calls
     /// under way fails the hand-over too, once the connection stopped reading.
-    #[cfg(feature = "service")]
     #[test]
     #[timeout(15000)]
     fn descriptors_that_the_kernel_drops_while_a_hand_over_waits_fail_it() {
@@ -4695,7 +4657,6 @@ mod tests {
     /// for the calls under way, and let go of before the connection stops reading, may have had
     /// what the hand-over holds: the hand-over fails once the connection stopped reading, and so
     /// does every later one, through a stream or through none.
-    #[cfg(feature = "service")]
     #[test]
     #[timeout(15000)]
     fn a_stream_made_while_the_connection_is_handed_over_fails_the_hand_over() {
@@ -4730,7 +4691,7 @@ mod tests {
     /// Nothing that zbus makes for a connection counts as another stream without a match rule: a
     /// connection that has an object server, a proxy with a stream of its signals and a stream for
     /// a match rule is handed over through its one stream without a match rule.
-    #[cfg(all(feature = "service", feature = "proxy"))]
+    #[cfg(feature = "proxy")]
     #[test]
     #[timeout(15000)]
     fn a_connection_with_streams_for_match_rules_is_handed_over_through_its_stream() {
@@ -7033,7 +6994,6 @@ mod tests {
 
     /// An interface served on a connection to a bus that took over gets the method calls to the
     /// unique name of the hand-over.
-    #[cfg(feature = "service")]
     #[test]
     #[timeout(15000)]
     fn a_bus_connection_that_took_over_serves_calls_to_its_unique_name() {
@@ -7058,7 +7018,6 @@ mod tests {
 
     /// A method call that a connection left unread, queued on its stream or in what it read after
     /// that, goes to the interface served on the connection that takes over, which replies to it.
-    #[cfg(feature = "service")]
     #[test]
     #[timeout(15000)]
     fn a_method_call_left_unread_is_served_once_taken_over() {
@@ -7098,7 +7057,6 @@ mod tests {
     /// is or through its record, to those that are yet to get it, and to no other: its stream
     /// yields those that no stream had, and its object server answers the method calls that no
     /// object server had, each once.
-    #[cfg(feature = "service")]
     #[test]
     #[timeout(15000)]
     fn a_message_taken_over_goes_to_those_that_are_yet_to_get_it() {
@@ -7158,7 +7116,6 @@ mod tests {
     /// connection is handed over through didn't yield, is handed over as one that an object server
     /// had: the stream of the connection that takes over yields it, and its object server doesn't
     /// answer it again.
-    #[cfg(feature = "service")]
     #[test]
     #[timeout(15000)]
     fn a_call_that_was_answered_is_not_answered_again() {
@@ -7197,7 +7154,6 @@ mod tests {
     /// call is answered as at any other time. A call that comes in meanwhile is left for the
     /// object server of the connection that takes over, which answers it, and none of those that
     /// were answered.
-    #[cfg(feature = "service")]
     #[test]
     #[timeout(15000)]
     fn calls_under_way_are_answered_and_those_after_them_are_handed_over() {
@@ -7270,7 +7226,6 @@ mod tests {
     /// take as the connection is handed over, as it is in the method of the call before it, is
     /// handed over as one that the stream had: the object server of the connection that takes over
     /// answers it, and its stream doesn't yield it again.
-    #[cfg(feature = "service")]
     #[test]
     #[timeout(15000)]
     fn a_call_that_the_stream_yielded_is_handed_over_for_the_object_server() {
@@ -7332,7 +7287,6 @@ mod tests {
     /// the call that it has under way is answered, and the one that it didn't take is handed
     /// over, as one that nobody had, for the object server of the connection that takes over to
     /// answer it.
-    #[cfg(feature = "service")]
     #[test]
     #[timeout(15000)]
     fn a_connection_is_handed_over_through_no_stream() {
@@ -7393,7 +7347,6 @@ mod tests {
     /// What a task of the service does once the listener of a response resolved is no part of the
     /// call: a hand-over of the connection doesn't wait for it, and what it sends once the
     /// connection is handed over fails.
-    #[cfg(feature = "service")]
     #[test]
     #[timeout(15000)]
     fn work_that_waits_for_the_listener_of_a_response_is_not_waited_for() {
@@ -7436,7 +7389,6 @@ mod tests {
     /// The work that follows a response is part of its call: a hand-over of the connection waits
     /// for it, as for the method, with the calls that come in meanwhile left, and what the work
     /// sends goes out ahead of the hand-over.
-    #[cfg(feature = "service")]
     #[test]
     #[timeout(15000)]
     fn work_that_follows_a_response_is_waited_for() {
@@ -7484,7 +7436,6 @@ mod tests {
     /// response, before the task that does the work ever ran: a hand-over that started while the
     /// method was running, or once the call was answered, waits for it, and doesn't stop the
     /// connection meanwhile.
-    #[cfg(feature = "service")]
     #[test]
     #[timeout(15000)]
     fn work_that_is_yet_to_start_is_waited_for() {
@@ -7546,7 +7497,6 @@ mod tests {
     /// take, calls that the channel held, calls that a send kept, and a reply that the stream of
     /// the other end didn't yield. Each call is answered once, and the stream of the connection
     /// that takes over yields the replies in the order of their calls.
-    #[cfg(feature = "service")]
     #[test]
     #[timeout(15000)]
     fn both_ends_of_a_channel_are_handed_over_with_what_is_on_its_way() {
@@ -7686,7 +7636,6 @@ mod tests {
     /// reading all the same: the call that the method waits for the reply to fails, and so the
     /// call does, with its error. A later hand-over of the connection hands it over, without the
     /// call, which the object server answered.
-    #[cfg(feature = "service")]
     #[test]
     #[timeout(15000)]
     fn a_hand_over_given_up_on_with_a_call_under_way_stops_the_connection() {
@@ -8440,7 +8389,6 @@ mod tests {
     /// connection that takes over serves at the same paths, under the same names, go on from them,
     /// whether it takes over in the same process (`Builder::handover`) or through the store
     /// (`Builder::take_over`).
-    #[cfg(feature = "service")]
     #[test]
     #[timeout(15000)]
     fn interfaces_go_on_from_the_states_of_those_handed_over() {
@@ -8477,7 +8425,6 @@ mod tests {
     /// a connection that takes over in the same process, and has one that takes over through the
     /// store connect afresh, as where nothing was handed over, with no interface going on from a
     /// state.
-    #[cfg(feature = "service")]
     #[test]
     #[timeout(15000)]
     fn a_state_that_an_interface_cant_read_is_not_gone_on_from() {
@@ -8536,7 +8483,6 @@ mod tests {
     /// No interface goes on from its state as a hand-over of a connection to a bus is taken over
     /// as a peer-to-peer connection, which fails the build with `Error::Unsupported`, whether the
     /// interface can read the state or not.
-    #[cfg(feature = "service")]
     #[test]
     #[timeout(15000)]
     fn no_interface_goes_on_from_its_state_in_a_connection_of_the_other_kind() {
@@ -8586,7 +8532,6 @@ mod tests {
     /// A hand-over of a connection that a hand-over through a clone of it handed over already, that
     /// a clone of it closed, or whose reader failed, fails before any interface saves its state,
     /// which runs code of the program.
-    #[cfg(feature = "service")]
     #[test]
     #[timeout(15000)]
     fn no_interface_saves_its_state_for_a_connection_that_is_gone() {
@@ -8627,7 +8572,6 @@ mod tests {
     /// Of hand-overs of a connection at once, one at a time saves the states of the interfaces and
     /// takes the connection apart: one that waits for another that hands the connection over saves
     /// no state, and one that waits for another whose future is dropped goes on.
-    #[cfg(feature = "service")]
     #[test]
     #[timeout(15000)]
     fn hand_overs_at_once_save_the_states_one_at_a_time() {
@@ -8679,7 +8623,6 @@ mod tests {
     /// An interface with no state to go on from, as the connection that was handed over served
     /// none with a state at its path, starts as it was served, and a state that no interface of
     /// the connection that takes over goes on from is let go of.
-    #[cfg(feature = "service")]
     #[test]
     #[timeout(15000)]
     fn an_interface_with_no_state_to_go_on_from_starts_as_served() {
@@ -8708,7 +8651,6 @@ mod tests {
     /// A hand-over takes the lock of no interface that has no state, so that a guard of one for
     /// writing that is held meanwhile, as for a state of the service's own that it hands over
     /// itself, doesn't hold it up, and it saves the states of the others.
-    #[cfg(feature = "service")]
     #[test]
     #[timeout(15000)]
     fn a_hand_over_takes_no_lock_of_an_interface_without_a_state() {
@@ -8737,7 +8679,6 @@ mod tests {
 
     /// A state that can't be saved, as one that carries a file descriptor, fails the hand-over,
     /// which goes through once the interface is gone.
-    #[cfg(feature = "service")]
     #[test]
     #[timeout(15000)]
     fn a_state_that_cant_be_saved_fails_the_hand_over() {
@@ -9910,7 +9851,6 @@ mod tests {
                 .build_message_stream()
                 .await
                 .unwrap();
-            #[cfg(feature = "service")]
             assert!(Connection::from(&stream).inner.calls.existing().is_none());
             let call = stream.next().await.unwrap().unwrap();
             assert_eq!(call.body().deserialize::<&str>().unwrap(), "handed");
@@ -9923,7 +9863,6 @@ mod tests {
     /// A method call that a connection took over, and that its object server left as the
     /// connection was handed over in turn, goes on as a call that no object server had, and the
     /// object server of the connection that takes over then answers it, once.
-    #[cfg(feature = "service")]
     #[test]
     #[timeout(15000)]
     fn a_call_that_the_object_server_was_handed_and_left_is_handed_on() {
@@ -9974,7 +9913,6 @@ mod tests {
 
     /// An object server that starts once the connection is built gets none of the method calls
     /// that the connection took over, so they go on as calls that no object server had.
-    #[cfg(feature = "service")]
     #[test]
     #[timeout(15000)]
     fn an_object_server_that_starts_late_gets_no_call_of_a_hand_over() {
@@ -10013,7 +9951,6 @@ mod tests {
     /// reader yields it, as it gets it from the connection directly. Handed over again before
     /// the reader yielded anything, the connection hands the call on as one that an object server
     /// had, and the object server of the connection that takes over leaves it alone.
-    #[cfg(feature = "service")]
     #[test]
     #[timeout(15000)]
     fn a_call_answered_before_the_reader_yielded_it_is_handed_on_as_answered() {
@@ -10062,7 +9999,6 @@ mod tests {
     /// call that its object server answered on as one that an object server had, and the call
     /// that it left as one that no object server had, which the object server of the connection
     /// that takes over answers.
-    #[cfg(feature = "service")]
     #[test]
     #[timeout(15000)]
     fn a_call_left_before_the_reader_yielded_it_is_handed_on_as_left() {
@@ -10131,7 +10067,6 @@ mod tests {
     /// the same rule there, made before the reader yields anything, doesn't get it. That goes for
     /// a rule of its own, and for the rule of the object server itself, whose queue an equal rule
     /// shares.
-    #[cfg(feature = "service")]
     #[test]
     #[timeout(15000)]
     fn only_the_object_server_gets_the_calls_of_a_hand_over() {
@@ -10302,7 +10237,6 @@ mod tests {
 
     /// A peer-to-peer connection over `socket`, on `runtime`, which serves at `PATH` a [`Counter`]
     /// that counted `count` calls.
-    #[cfg(feature = "service")]
     async fn counting(runtime: &Runtime, socket: UnixStream, count: u64) -> Connection {
         Builder::handover(handover(HandoverSocket::UnixStream(socket), true))
             .on_runtime(runtime)
@@ -10313,7 +10247,6 @@ mod tests {
     }
 
     /// The count of the [`Counter`] that `conn` serves at `path`.
-    #[cfg(feature = "service")]
     async fn count_at(conn: &Connection, path: &str) -> u64 {
         let counter = conn
             .object_server()
@@ -10326,7 +10259,6 @@ mod tests {
 
     /// The stream of a connection over a channel, which serves `iface` at `PATH`, and its peer,
     /// both on `runtime`.
-    #[cfg(feature = "service")]
     async fn serving<I>(runtime: &Runtime, iface: I) -> (MessageStream, Connection)
     where
         I: crate::object_server::Interface,
@@ -10428,7 +10360,6 @@ mod tests {
     }
 
     /// Poll `handing_over`, a hand-over of `conn`, until it asked the connection to stop reading.
-    #[cfg(feature = "service")]
     async fn until_asked_to_stop<F>(conn: &Connection, mut handing_over: Pin<&mut F>)
     where
         F: Future<Output = Result<Handover>>,
@@ -10445,7 +10376,6 @@ mod tests {
     /// for the peer: to the states of the interfaces. Only then poll `second`, another hand-over
     /// of `conn`, for the first time, which takes it as far, so that `first` saves the states
     /// first.
-    #[cfg(feature = "service")]
     async fn until_waiting_to_save<F>(
         conn: &Connection,
         mut first: Pin<&mut F>,
@@ -10543,10 +10473,8 @@ mod tests {
     }
 
     /// An interface that answers a call with what it was given.
-    #[cfg(all(unix, feature = "service"))]
     struct Echo;
 
-    #[cfg(all(unix, feature = "service"))]
     #[crate::interface(name = "org.zbus.Test")]
     impl Echo {
         fn echo(&self, text: String) -> String {
@@ -10556,11 +10484,9 @@ mod tests {
 
     /// An interface that counts the calls to it, and goes on from the count of the one that was
     /// handed over.
-    #[cfg(all(unix, feature = "service"))]
     #[derive(Default)]
     struct Counter(u64);
 
-    #[cfg(all(unix, feature = "service"))]
     #[crate::interface(name = "org.zbus.Test")]
     impl Counter {
         fn count(&mut self) -> u64 {
@@ -10582,11 +10508,9 @@ mod tests {
 
     /// An interface of the name of a [`Counter`], whose state is of another type, as that of
     /// another version of a program may be.
-    #[cfg(all(unix, feature = "service"))]
     #[derive(Default)]
     struct Tally(u32);
 
-    #[cfg(all(unix, feature = "service"))]
     #[crate::interface(name = "org.zbus.Test")]
     impl Tally {
         #[zbus(save)]
@@ -10603,14 +10527,12 @@ mod tests {
     /// An interface of the name of a [`Counter`], and of the type of its state, which counts the
     /// times that it saves its state and that it goes on from one, in counts that its clones
     /// share, and that outlive it.
-    #[cfg(all(unix, feature = "service"))]
     #[derive(Clone, Default)]
     struct Tracked {
         saves: Arc<AtomicUsize>,
         resumes: Arc<AtomicUsize>,
     }
 
-    #[cfg(all(unix, feature = "service"))]
     #[crate::interface(name = "org.zbus.Test")]
     impl Tracked {
         #[zbus(save)]
@@ -10627,10 +10549,8 @@ mod tests {
     }
 
     /// An interface whose state is a file descriptor, which a hand-over doesn't save.
-    #[cfg(all(unix, feature = "service"))]
     struct Holder(OwnedFd);
 
-    #[cfg(all(unix, feature = "service"))]
     #[crate::interface(name = "org.zbus.Test")]
     impl Holder {
         #[zbus(save)]
@@ -10644,7 +10564,6 @@ mod tests {
 
     /// An interface that answers a call with what it was given, or once it was released, in the
     /// task that takes the calls of its object server.
-    #[cfg(all(unix, feature = "service"))]
     #[derive(Default)]
     struct InlineWaiter {
         /// Open once `wait` started.
@@ -10653,7 +10572,6 @@ mod tests {
         released: Arc<Gate>,
     }
 
-    #[cfg(all(unix, feature = "service"))]
     #[crate::interface(name = "org.zbus.Test", spawn = false)]
     impl InlineWaiter {
         fn echo(&self, text: String) -> String {
@@ -10671,11 +10589,9 @@ mod tests {
 
     /// An interface whose method sends a signal once its reply was sent, and the test released
     /// it.
-    #[cfg(all(unix, feature = "service"))]
     struct Announcer(Arc<Announcement>);
 
     /// What a test knows of the signal that follows a reply of an [`Announcer`].
-    #[cfg(all(unix, feature = "service"))]
     #[derive(Default)]
     struct Announcement {
         /// Open once the method that waits to be let go started.
@@ -10692,7 +10608,6 @@ mod tests {
         sent: std::sync::Mutex<Option<Result<()>>>,
     }
 
-    #[cfg(all(unix, feature = "service"))]
     impl Announcement {
         /// What follows the reply: the signal, once the test released it.
         async fn follow_up(self: Arc<Self>, emitter: SignalEmitter<'static>) {
@@ -10704,7 +10619,6 @@ mod tests {
         }
     }
 
-    #[cfg(all(unix, feature = "service"))]
     #[crate::interface(name = "org.zbus.Test")]
     impl Announcer {
         /// Answers, and sends the signal from a task that waits for the listener of the response.
@@ -10755,7 +10669,6 @@ mod tests {
 
     /// Defines an interface that answers a call with what it was given, or with what the peer of
     /// its connection tells it, in a task for each call or not, as `spawn` says.
-    #[cfg(all(unix, feature = "service"))]
     macro_rules! asker {
         ($name:ident, $spawn:literal) => {
             struct $name;
@@ -10781,9 +10694,7 @@ mod tests {
         };
     }
 
-    #[cfg(all(unix, feature = "service"))]
     asker!(Asker, true);
-    #[cfg(all(unix, feature = "service"))]
     asker!(InlineAsker, false);
 
     const PATH: &str = "/org/zbus/Test";
@@ -10791,7 +10702,6 @@ mod tests {
     #[cfg(feature = "object-manager")]
     const MANAGER_PATH: &str = "/org/zbus";
     /// The path of an object other than that at `PATH`.
-    #[cfg(feature = "service")]
     const OTHER_PATH: &str = "/org/zbus/Test/Other";
     const INTERFACE: &str = "org.zbus.Test";
     /// The unique name that a bus gave a connection that it handed over.

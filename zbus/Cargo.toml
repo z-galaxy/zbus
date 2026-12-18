@@ -124,8 +124,9 @@ p2p = ["comms", "core-p2p"]
 # removes them along with it.
 bus-impl = ["p2p"]
 # Enables API, on Linux, to hand a connection over to systemd's file descriptor store, for the next
-# instance of a service or a bus that restarts to go on with it.
-handover = ["comms", "dep:zoter"]
+# instance of a service or a bus that restarts to go on with it. It turns on `service`, as the
+# interfaces of a service carry their states over with the connection.
+handover = ["service", "dep:zoter"]
 
 [dependencies]
 zbus_macros = { path = "../zbus_macros", version = "6.7.0", default-features = false }

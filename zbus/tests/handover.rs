@@ -6,7 +6,6 @@
 #![cfg(all(
     target_os = "linux",
     feature = "handover",
-    feature = "service",
     any(feature = "default-rt", feature = "tokio")
 ))]
 
