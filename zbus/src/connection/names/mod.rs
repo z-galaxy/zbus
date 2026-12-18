@@ -203,7 +203,8 @@ impl Connection {
 
         // Taken from before the call on, so that the task that watches the name misses none of
         // the signals that come in after the reply.
-        let signals = NameSignals::new(&well_known_name, |rule| self.add_match(rule, None)).await?;
+        let signals =
+            NameSignals::new(&well_known_name, flags, |rule| self.add_match(rule, None)).await?;
         let request = self.bus_call("RequestName", &(well_known_name.clone(), flags))?;
         let requesting = self.register_for_reply(&request)?;
         if had == Some(NameStatus::Requeued) && flags.contains(RequestNameFlags::DO_NOT_QUEUE) {
@@ -520,20 +521,32 @@ pub(super) struct NameSignals {
 }
 
 impl NameSignals {
-    /// The streams for `name` out of those that `stream` gives for the rules of the signals: that
-    /// of the `NameAcquired` signals of the name, and that of its `NameLost` signals.
-    pub(super) async fn new<S, F>(name: &WellKnownName<'_>, stream: S) -> Result<Self>
+    /// The streams for `name`, which the connection requests with `flags`, out of those that
+    /// `stream` gives for the rules of the signals: that of the `NameAcquired` signals of the name,
+    /// unless the connection never waits in the queue of the name
+    /// ([`RequestNameFlags::DO_NOT_QUEUE`]), and that of its `NameLost` signals, where the
+    /// connection lets another connection take the name ([`RequestNameFlags::ALLOW_REPLACEMENT`]).
+    pub(super) async fn new<S, F>(
+        name: &WellKnownName<'_>,
+        flags: RequestNameFlags,
+        stream: S,
+    ) -> Result<Self>
     where
         S: Fn(OwnedMatchRule) -> F,
         F: Future<Output = Result<Receiver<Result<Message>>>>,
     {
-        let acquired = stream(name_signal_rule("NameAcquired", name)?).await?;
-        let lost = stream(name_signal_rule("NameLost", name)?).await?;
+        let acquired = if flags.contains(RequestNameFlags::DO_NOT_QUEUE) {
+            None
+        } else {
+            Some(stream(name_signal_rule("NameAcquired", name)?).await?)
+        };
+        let lost = if flags.contains(RequestNameFlags::ALLOW_REPLACEMENT) {
+            Some(stream(name_signal_rule("NameLost", name)?).await?)
+        } else {
+            None
+        };
 
-        Ok(Self {
-            acquired: Some(acquired),
-            lost: Some(lost),
-        })
+        Ok(Self { acquired, lost })
     }
 }
 

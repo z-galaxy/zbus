@@ -246,11 +246,16 @@ fn a_task_that_watched_a_name_changes_no_registration_that_took_its_place() {
             // The task that watched the name as the connection owned it, under a registration that
             // the registry no longer holds.
             let (signals, _) = join(
-                NameSignals::new(&name, |rule| conn.add_match(rule, None)),
+                NameSignals::new(&name, earlier_flags, |rule| conn.add_match(rule, None)),
                 async {
-                    // Those of the rules of the `NameAcquired` and `NameLost` signals of the name.
-                    answer(&mut bus, "AddMatch").await;
-                    answer(&mut bus, "AddMatch").await;
+                    let num_rules = if earlier_flags.contains(RequestNameFlags::DO_NOT_QUEUE) {
+                        1
+                    } else {
+                        2
+                    };
+                    for _ in 0..num_rules {
+                        answer(&mut bus, "AddMatch").await;
+                    }
                 },
             )
             .await;
