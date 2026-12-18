@@ -37,7 +37,8 @@ use zoter::{
 /// connection reads is answered by the connection that takes over, and so are those that it makes
 /// after that. The interface goes on counting them from the count of the one that was handed over,
 /// and the bus has the same match rules for the connection as before, where it tells them, none of
-/// them for the `NameAcquired` signals of the name, as the build asks not to queue for it.
+/// them for the `NameAcquired` signals of the name, as the build asks not to queue for it: the
+/// connection that takes over removes them, then adds back the one that it needs to watch the name.
 #[test]
 #[timeout(15000)]
 fn a_service_restarts_through_the_store() {
@@ -128,10 +129,10 @@ fn a_service_that_cant_be_taken_over_connects_afresh() {
 }
 
 /// A stream for a match rule, as the stream of the signals of a proxy is, yields the signals that
-/// its connection read, and ends as the connection is handed over. The bus keeps the rule, and the
-/// connection that takes over holds the signals that come in for it, while no connection reads and
-/// after, until a stream of its own for the rule yields them, ahead of those that come in later:
-/// each signal comes once.
+/// its connection read, and ends as the connection is handed over. The connection that takes over
+/// removes the rule from the bus as it first sends, and a stream of its own adds it again: each
+/// signal comes once, but for one that came in while no stream of either connection had the rule,
+/// which is lost.
 #[test]
 #[timeout(15000)]
 fn a_signal_comes_once_to_a_connection_that_took_over() {
@@ -154,18 +155,20 @@ fn a_signal_comes_once_to_a_connection_that_took_over() {
         conn.hand_over(store_of(&manager)).await.unwrap();
 
         assert_eq!(ticked(&mut signals).await, None);
+        // The bus has the rule still, so it sends the signal to the socket, before the connection
+        // that takes over makes a stream for the rule.
         tick(&emitter, 2).await;
+        caught_up(&emitter).await;
         let conn = Builder::session()
             .take_over(taken_over(&manager))
             .build()
             .await
             .unwrap();
-        tick(&emitter, 3).await;
         let mut signals = MessageStream::for_match_rule(rule, &conn, None)
             .await
             .unwrap();
-        tick(&emitter, 4).await;
-        for n in 2..=4 {
+        for n in [3, 4] {
+            tick(&emitter, n).await;
             assert_eq!(ticked(&mut signals).await, Some(n));
         }
     });
@@ -174,10 +177,11 @@ fn a_signal_comes_once_to_a_connection_that_took_over() {
 /// The match rules of a connection don't add up at the bus with each hand-over: those of its name
 /// and of its stream for a match rule are the same after each of two hand-overs as before, with no
 /// copy to spare, and none for the `NameAcquired` signals of its name, which the build asks not to
-/// queue for, once the bus took in what the connection that was handed over left to write
-/// (`caught_up`). The bus tells the rules of each connection, as the reference implementation and
-/// busd do: on one that doesn't, such as dbus-broker, the test only checks that the stream of the
-/// connection that was handed over ends.
+/// queue for, as the connection that takes over removes those of the one that was handed over,
+/// then adds back the one that it needs to watch its name, before its own stream adds its rule.
+/// The bus tells the rules of each connection, as the reference implementation and busd do: on
+/// one that doesn't, such as dbus-broker, the test only checks that the stream of the connection
+/// that was handed over ends.
 #[test]
 #[timeout(15000)]
 fn match_rules_dont_add_up_with_each_hand_over() {
@@ -213,10 +217,6 @@ fn match_rules_dont_add_up_with_each_hand_over() {
             signals = MessageStream::for_match_rule(rule.clone(), &conn, None)
                 .await
                 .unwrap();
-            // The removals of the rules that no stream held are among what the connection that was
-            // handed over left to write, which the connection that took over writes on a task of
-            // its own: the build makes no call to the bus that would wait for them.
-            caught_up(&conn).await;
 
             assert_eq!(rules_of(&client, &unique_name).await, rules);
         }
@@ -277,9 +277,9 @@ async fn rules_of(client: &Connection, name: &OwnedUniqueName) -> Option<Vec<Str
     Some(rules)
 }
 
-/// Wait for the bus to take in what `conn` sent it so far, and what the connection that it took
-/// over left it to write, which it writes first: the bus takes in the messages of a connection in
-/// the order that they come in, so it has taken those in once it answers a call of the connection.
+/// Wait for the bus to take in what `conn` sent it so far: the bus takes in the messages of a
+/// connection in the order that they come in, so it has taken those in once it answers a call of
+/// the connection.
 async fn caught_up(conn: &Connection) {
     conn.call_method(
         Some("org.freedesktop.DBus"),

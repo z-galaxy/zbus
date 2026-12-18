@@ -53,7 +53,7 @@ use super::{
 #[cfg(all(target_os = "linux", feature = "handover"))]
 use super::{
     Handover,
-    handover::{HandoverSocket, HeldName, HeldRule},
+    handover::{HandoverSocket, HeldName},
     socket_write::Unwritten,
 };
 #[cfg(all(target_os = "linux", feature = "handover"))]
@@ -358,14 +358,18 @@ impl<'a> Builder<'a> {
     /// module of the hand-over](crate::connection::handover#the-state-of-the-interfaces) tells
     /// more.
     ///
-    /// A bus has the connection as the one that was handed over, with its well-known names, and
-    /// with the match rules that the streams of the other one held, those of its proxies and of the
-    /// names that it watched included. The connection has those names as the other one had them,
-    /// with no call to the bus, and the build requests only the names of the builder
-    /// (`Builder::name`) that it doesn't have. The connection holds the signals that come in for
-    /// each of those rules until it makes a stream for the same rule, which yields them first, so
-    /// it learns of a name that it lost since the hand-over, which it doesn't request again: [the
-    /// module of the hand-over](crate::connection::handover#what-a-bus-keeps) tells more.
+    /// A bus has the connection as the one that was handed over, with its well-known names. The
+    /// connection has those names as the other one had them, with no call to the bus, and the
+    /// build requests only the names of the builder (`Builder::name`) that it doesn't have. It
+    /// learns of what became of its names since the hand-over from the `NameAcquired` and
+    /// `NameLost` signals of the bus that come in, which the bus sends it regardless of its match
+    /// rules, and which the tasks that watch the names get from the first that the connection
+    /// reads, so it doesn't request again a name that it lost since. The calls that the connection
+    /// writes first remove the match rules that the other one added at the bus, then add back those
+    /// that the connection needs to watch its well-known names. Its streams, and those of its
+    /// proxies, add their own rules once the program creates them, so the signals of those rules
+    /// that come in before then are lost: [the module of the
+    /// hand-over](crate::connection::handover#what-a-bus-keeps) tells more.
     ///
     /// What the connection that was handed over took to send and didn't write, if anything, the
     /// connection writes as soon as it is built, ahead of its own sends, so there is no need to
@@ -917,13 +921,12 @@ impl<'a> Builder<'a> {
             self.resume(states).await?;
         }
         // What is left of a hand-over that the connection takes over, if any: the method calls that
-        // its object server takes first, what it writes first, the match rules that it goes on
-        // with, and the well-known names that it has.
+        // its object server takes first, what it writes first, and the well-known names that it
+        // has.
         #[cfg(all(target_os = "linux", feature = "handover"))]
         let Left {
             calls,
             unwritten,
-            rules,
             names: held_names,
         } = self
             .taken_over
@@ -949,15 +952,12 @@ impl<'a> Builder<'a> {
             self.method_timeout,
         )
         .await?;
-        // Before the reader starts, which broadcasts the signals of the rules from the first.
-        #[cfg(all(target_os = "linux", feature = "handover"))]
-        conn.take_over_rules(rules).await;
         // The connection has the names that it took over already, as the one that handed it over
-        // had them, and the signals that the rules that it took over hold from now on tell it of
-        // what becomes of them: it requests only the others, and not even one of those that it
-        // lost by the time it gets to them, which it waits in the queue of, or doesn't have, as the
-        // bus has it. Before the reader starts too, so that nothing holds the queues of those rules
-        // up, as a reader that waits for room in the queue of a stream does.
+        // had them, and the signals of those names that it reads from now on tell it of what
+        // becomes of them: it requests only the others, and not even one of those that it lost by
+        // the time it gets to them, which it waits in the queue of, or doesn't have, as the bus
+        // has it. Before the reader starts, so that the tasks that watch the names get each of
+        // those signals that it reads (`Connection::take_over_names`).
         #[cfg(all(target_os = "linux", feature = "handover"))]
         {
             for held in &held_names {
@@ -1163,7 +1163,6 @@ impl<'a> Builder<'a> {
             tail,
             tail_fds,
             unwritten,
-            rules,
             states,
             names,
         } = handover;
@@ -1190,7 +1189,6 @@ impl<'a> Builder<'a> {
             left: Left {
                 calls: queued,
                 unwritten,
-                rules,
                 names,
             },
             #[cfg(all(test, feature = "p2p"))]
@@ -1496,8 +1494,6 @@ struct Left {
     calls: Vec<Message>,
     /// What was left unwritten, which the connection writes first.
     unwritten: Unwritten,
-    /// The match rules that the bus has for the connection, which it goes on with.
-    rules: Vec<HeldRule>,
     /// The well-known names of the connection.
     names: Vec<HeldName>,
 }
@@ -1565,7 +1561,6 @@ impl fmt::Debug for TakenOver {
             .field("tail", &self.tail.len())
             .field("tail_fds", &self.tail_fds.len())
             .field("unwritten", &self.left.unwritten.len())
-            .field("rules", &self.left.rules.len())
             .field("names", &self.left.names.len())
             .finish()
     }

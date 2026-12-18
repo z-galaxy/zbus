@@ -13,8 +13,9 @@
 //! [`Builder::take_over`] goes on with it in the next instance, from where it stopped, or
 //! connects as usual where nothing was handed over, as on the first start. The bus has the
 //! connection as the owner of the names of the service throughout, under the same unique name, so
-//! the calls of the clients wait in the bus meanwhile, and nothing that they sent is lost. The
-//! interfaces of the service carry their states over as well, if they have any ([The state of the
+//! the method calls of the clients wait in the bus meanwhile, and none of them is lost: only
+//! signals can be ([What a bus keeps](#what-a-bus-keeps)). The interfaces of the service carry
+//! their states over as well, if they have any ([The state of the
 //! interfaces](#the-state-of-the-interfaces)), as the count of the greetings of this one:
 //!
 //! ```rust,standalone_crate
@@ -160,9 +161,9 @@
 //!    take what was sent to it. What it stores is the socket, the method calls that the object
 //!    server didn't take ([Who gets each message](#who-gets-each-message) tells which), what the
 //!    connection read off the socket after them and made no message of yet, what the connection
-//!    took to send and didn't write, the file descriptors that came with all of those, the match
-//!    rules that its streams hold at a bus, the well-known names that it owns or queues for, the
-//!    states of the interfaces, and what a connection that goes on needs to know of this one.
+//!    took to send and didn't write, the file descriptors that came with all of those, the
+//!    well-known names that it owns or queues for, the states of the interfaces, and what a
+//!    connection that goes on needs to know of this one.
 //! 4. The next instance takes the hand-over out of the store (zoter's `Store::take_over`), and
 //!    builds the connection that goes on with [`Builder::take_over`], with the interfaces
 //!    (`Builder::serve_at`) that the one that was handed over had. Its interfaces go on from the
@@ -170,13 +171,14 @@
 //!    builder (`Builder::name`) that it doesn't have. Its object server takes the method calls of
 //!    the hand-over before any that the connection reads off the socket, from where the other one
 //!    stopped, and the connection writes what the other one left unwritten ahead of anything that
-//!    it sends itself. The first stream that it makes for a match rule of the hand-over, as that of
-//!    a proxy is, yields the signals that came in for the rule since the hand-over before any later
-//!    ones ([What a bus keeps](#what-a-bus-keeps)). It can be handed over in turn.
+//!    it sends itself. It can be handed over in turn.
 //!
 //! Nothing that the peer sent is lost on the way, nor anything that was sent to it, and nothing is
 //! written to the socket from the commit of the hand-over until the connection that goes on writes,
-//! so the peer sees nothing but a pause. A peer that doesn't read holds no hand-over up, unless a
+//! so the peer sees nothing but a pause. The signals of the match rules of the connection are the
+//! exception, but for those of its well-known names: those that come in from the hand-over until
+//! the connection that goes on asks for them again are lost ([What a bus
+//! keeps](#what-a-bus-keeps)). A peer that doesn't read holds no hand-over up, unless a
 //! [`Connection::flush`] to it is under way ([`Connection::hand_over`] tells more): what it doesn't
 //! take goes on with the hand-over. A peer that closed its end of the connection, such as one that
 //! sent a last message and went, is no exception, even once a send to it failed: what it sent goes
@@ -208,7 +210,7 @@
 //! * Everything else gets each message that the connection read until it stopped, and none of those
 //!   is handed over for it. The streams of the connection, those of its proxies included, yield
 //!   what was queued for them, and then end. The signals for their match rules that come in after
-//!   go to the streams for the same rules of the connection that goes on ([What a bus
+//!   are lost, until streams of the connection that goes on ask for them again ([What a bus
 //!   keeps](#what-a-bus-keeps)). A method call that waits for its reply gets it if it came in by
 //!   then, and fails otherwise, so wait for the calls that matter before you hand the connection
 //!   over.
@@ -254,78 +256,53 @@
 //! queues for. The hand-over carries those names over, with the flags that they were requested
 //! with, as the connection has them once it took in each `NameAcquired` and `NameLost` signal of
 //! them that it read, so the connection that goes on has them with no call to the bus. It learns of
-//! what became of them since from the signals that come in for them after the hand-over (below). A
-//! name that it lost meanwhile is as it would be had the connection not been handed over: if
-//! another connection replaced it as the owner, the bus put it back in the queue of the name, where
-//! it waits, unless it requested the name with `DO_NOT_QUEUE`. The build requests the names of the
-//! builder (`Builder::name`) that the connection doesn't have, such as one that it had lost before
-//! the hand-over, with the flags of the builder. A name that the connection has keeps the flags
-//! that it was requested with, and stays the connection's if the builder doesn't name it, until you
-//! release it (`Connection::release_name`). A request for a name that the connection doesn't have,
-//! under way as the connection stops reading, fails, unless the bus answered it first, and the
-//! hand-over holds the name only where the request was over by the time that the hand-over took the
-//! names, as it doesn't wait for a request that waits for the bus to answer, which its program may
-//! not poll before then. The bus may give the connection a name all the same, which the build then
-//! asks for again where the builder names it. A release of a name lets go of it before its call to
-//! the bus goes out, which the hand-over then carries over, if the connection didn't write it. A
-//! release that waits to send its call as the hand-over takes the socket fails, as one does once
-//! the connection stopped reading, and leaves the name to the hand-over: the bus gets either the
-//! call or a connection that has the name, never both. A release whose future is dropped before it
-//! wrote any of its call leaves the name with the bus alone, which a request of the name, as by a
-//! build whose builder names it, gets back. A request of a name that the bus put the connection
-//! back in the queue of, as another connection replaced it as the owner, keeps the name as it is
-//! until the bus answers, unless it asks not to queue (`DO_NOT_QUEUE`), and so leaves it to the
-//! hand-over: the bus keeps the connection in the queue, or gives it the name, which a
-//! `NameAcquired` signal tells the connection that goes on of. One that asks not to queue lets go
-//! of the name as a release does, as the bus then takes the connection out of the queue, unless it
-//! gives the connection the name.
+//! what became of them since from the signals of them that come in after the hand-over, which the
+//! bus sends directly to the connection, regardless of its match rules. A name that it lost
+//! meanwhile is as it would be had the connection not been handed over: if another connection
+//! replaced it as the owner, the bus put it back in the queue of the name, where it waits, unless
+//! it requested the name with `DO_NOT_QUEUE`. The build requests the names of the builder
+//! (`Builder::name`) that the connection doesn't have, such as one that it had lost before the
+//! hand-over, with the flags of the builder. A name that the connection has keeps the flags that it
+//! was requested with, and stays the connection's if the builder doesn't name it, until you release
+//! it (`Connection::release_name`). A request for a name that the connection doesn't have, under
+//! way as the connection stops reading, fails, unless the bus answered it first, and the hand-over
+//! holds the name only where the request was over by the time that the hand-over took the names, as
+//! it doesn't wait for a request that waits for the bus to answer, which its program may not poll
+//! before then. The bus may give the connection a name all the same, which the build then asks for
+//! again where the builder names it. A release of a name lets go of it before its call to the bus
+//! goes out, which the hand-over then carries over, if the connection didn't write it. A release
+//! that waits to send its call as the hand-over takes the socket fails, as one does once the
+//! connection stopped reading, and leaves the name to the hand-over: the bus gets either the call
+//! or a connection that has the name, never both. A release whose future is dropped before it wrote
+//! any of its call leaves the name with the bus alone, which a request of the name, as by a build
+//! whose builder names it, gets back. A request of a name that the bus put the connection back in
+//! the queue of, as another connection replaced it as the owner, keeps the name as it is until the
+//! bus answers, unless it asks not to queue (`DO_NOT_QUEUE`), and so leaves it to the hand-over:
+//! the bus keeps the connection in the queue, or gives it the name, which a `NameAcquired` signal
+//! tells the connection that goes on of. One that asks not to queue lets go of the name as a
+//! release does, as the bus then takes the connection out of the queue, unless it gives the
+//! connection the name.
 //!
-//! The bus keeps the match rules of the connection too, and the hand-over carries those that the
-//! streams of the connection hold over: those of its streams for match rules, those of the streams
-//! of its proxies, and those through which it watches its well-known names, which are the rule of
-//! the `NameAcquired` signals of a name that it waits in the queue for, or that the bus may put it
-//! back in the queue of, and that of the `NameLost` signals of one that it lets another connection
-//! take, as it does unless told otherwise (`Builder::allow_name_replacements`). Those are the
-//! streams that the connection has as it stops reading for a hand-over, or comes to the end of the
-//! input, as it does where the bus closed its end. The connection notes the rules of those streams
-//! first, and only then ends them ([Who gets each message](#who-gets-each-message)), so your
-//! program may drop a stream once it ended: its rule goes over all the same, with the first
-//! hand-over that commits from then on, after any that fail. The connection that goes on holds the
-//! signals that come in for each of those rules, the latest of them, up to as many as the queue of
-//! the streams for the rule had room for, until it makes a stream for the same rule, as the stream
-//! of a proxy for the same signals is, and as the build makes for each name. The first such stream
-//! yields them first, with no call to the bus. Until it has caught up with them, its queue lets go
-//! of the oldest of them once it's full, rather than stop the connection reading, so a call that
-//! the program makes before it reads the stream gets its reply. So a signal for those rules reaches
-//! the streams of the connection that was handed over, if that one read it before it stopped, or
-//! else those of the one that goes on, unless more of them came in than it held. Of those, the
-//! stream of a proxy to a well-known name yields only the signals of the connection that owns the
-//! name as the stream is made, so it leaves out those of an owner that lost the name since the
-//! hand-over. A proxy to a well-known name also lets go of the `NameOwnerChanged` signals of that
-//! name that the connection holds as it makes its first stream of signals or starts to cache
-//! properties. One built with `proxy::CacheProperties::Yes` starts to cache them before it is
-//! handed out, unless it is of a `#[proxy]` type that declares no properties. So a stream of those
-//! signals that the program makes later, as through `Proxy::receive_owner_changed`, misses them:
-//! make it first, before any proxy to the name caches properties or makes another stream of
-//! signals, on a proxy that caches properties lazily, as by default, or not at all. The signals
-//! that the connection that was handed over read go to its own streams, though, and what its
-//! program makes of those after the hand-over saved the states of the interfaces is lost with it.
-//! So a service that keeps track of its clients through their `NameOwnerChanged` signals, such as
-//! to let go of what it holds for them, can miss that of a client that disconnected just before the
-//! hand-over: it checks each client that its state holds with `fdo::DBusProxy::name_has_owner` once
-//! it took over.
-//!
-//! The hand-over removes the other rules that the bus may have for the connection, which no stream
-//! holds: those of the other signals of its names, as of a name that it didn't get or let go of,
-//! which the connection that goes on adds again if it requests the name, those whose addition the
-//! bus had yet to answer, or that was given up on before it answered, and those whose removal the
-//! bus had yet to answer, or answered no to, other than to say that it doesn't have them. It holds
-//! a call that removes each from the bus, which the connection that goes on sends ahead of its own
-//! messages, and so before it adds rules of its own, as any connection does. So the rules don't add
-//! up with each hand-over, towards the limit that a bus sets, 512 by default on the system bus of
-//! the reference implementation. A rule that the connection that goes on took over, and that it
-//! made no stream for, is one of those to the next hand-over of that connection: the bus keeps it
-//! until then, and the connection holds its signals all the same.
+//! The connection that goes on removes the match rules that the one that was handed over added at
+//! the bus before it adds rules of its own, so the signals that those asked for are lost from the
+//! hand-over on, until its own streams ask for them again, as those of its proxies do. The rules
+//! that it removes are those of the streams for match rules of the other one and of the streams of
+//! its proxies, those through which the other one watched its well-known names, and those that the
+//! bus may have for it all the same: those whose addition the bus had yet to answer, or that was
+//! given up on before it answered, and those whose removal the bus had yet to answer, or answered
+//! no to, other than to say that it doesn't have them. The hand-over holds a call that removes each
+//! from the bus, which the connection that goes on sends ahead of its own messages, and after them
+//! one that adds back each rule that the connection that goes on needs to watch the names that it
+//! has: that of the `NameAcquired` signals of a name that it waits in the queue for, or that the
+//! bus may put it back in the queue of, and that of the `NameLost` signals of one that it lets
+//! another connection take, as it does unless told otherwise (`Builder::allow_name_replacements`).
+//! No signal of those names is lost meanwhile, as the bus sends them regardless of the rules. So
+//! the rules don't add up with each hand-over, towards the limit that a bus sets, 512 by default on
+//! the system bus of the reference implementation. If a client disconnects between the hand-over
+//! and the next `AddMatch` of the rule of its `NameOwnerChanged` signals, the service misses that
+//! signal. So a service that keeps track of its clients through those signals, such as to let go
+//! of what it holds for them, checks each client that its state holds with
+//! `fdo::DBusProxy::name_has_owner` once it subscribed to the signals again.
 //!
 //! The rules that you added yourself, through `fdo::DBusProxy::add_match_rule`, stay with the bus:
 //! the connection keeps no track of them, so remove them before the hand-over. A bus removes a rule
@@ -340,12 +317,12 @@
 //! [`Connection::prepare_hand_over`]: crate::Connection::prepare_hand_over
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     fmt,
     future::{Future, poll_fn},
     io, iter, mem,
     net::TcpStream,
-    num::{NonZeroU32, NonZeroUsize},
+    num::NonZeroU32,
     os::{
         fd::{AsFd, BorrowedFd, OwnedFd},
         unix::net::UnixStream,
@@ -364,24 +341,22 @@ use futures_core::Stream;
 use zoter::{Store, Stored};
 use zruntime::{
     Event, EventListener,
-    broadcast::{InactiveReceiver, Receiver, channel},
+    broadcast::{Receiver, channel},
 };
 
 use super::{
-    MsgBroadcaster,
-    names::{NameSignals, NameStatus, RegisteredName, name_signal_rule},
+    DEFAULT_MAX_QUEUED,
+    names::{NameSignals, NameStatus, RegisteredName},
     socket_write::Unwritten,
 };
 use crate::{
-    Connection, Error, Guid, MatchRule, Message, ObjectPath, OwnedGuid, OwnedMatchRule,
-    OwnedObjectPath, Result,
+    Connection, Error, Guid, MatchRule, Message, OwnedGuid, OwnedMatchRule, OwnedObjectPath,
+    Result,
     connection::socket::{BoxedSplit, ReadHalf, Split},
     fdo::RequestNameFlags,
     log::{Instrument, debug, trace_span},
     message::{self, Flags, PrimaryHeader, header::MIN_MESSAGE_SIZE},
-    names::{
-        BusName, InterfaceName, MemberName, OwnedInterfaceName, OwnedUniqueName, WellKnownName,
-    },
+    names::{InterfaceName, OwnedInterfaceName, OwnedUniqueName, WellKnownName},
     runtime::{IoSource, io::fds_dropped_error, locks},
     utils::next,
     wire::{
@@ -464,15 +439,16 @@ impl Connection {
     /// connection took to send and didn't write, which the connection that takes over writes ahead
     /// of its own sends: the rest of a message that a send was dropped, or failed, in the middle of
     /// ([`Connection::send`] tells more), then the messages that sends kept once the hand-over was
-    /// prepared. On a connection to a bus, it holds the match rules that its streams hold at the
-    /// bus too, those of its proxies and of the names that it watches included, for the connection
-    /// that takes over to go on with, and a call that removes each of the other rules that the bus
-    /// may have for the connection, after those messages, which expects no reply: [the module of
-    /// the hand-over](crate::connection::handover#what-a-bus-keeps) tells more. It holds the
-    /// well-known names that the connection owns or queues for as well, with the flags that they
-    /// were requested with, for the connection that takes over to have. It holds the states of the
-    /// interfaces too, the only state of the program that it holds: keep what the next instance is
-    /// to go on from in an interface.
+    /// prepared. On a connection to a bus, those are followed by a call for each match rule that
+    /// the bus may have for the connection, those of its streams and of the streams of its proxies
+    /// included, which removes the rule and expects no reply, and then by one for each rule of the
+    /// signals of the well-known names that the connection watches, which adds the rule back and
+    /// expects no reply either: [the module of the
+    /// hand-over](crate::connection::handover#what-a-bus-keeps) tells why, and which rules stay
+    /// with the bus. It holds the well-known names that the connection owns or queues for as well,
+    /// with the flags that they were requested with, for the connection that takes over to have.
+    /// It holds the states of the interfaces too, the only state of the program that it holds:
+    /// keep what the next instance is to go on from in an interface.
     ///
     /// # The calls under way
     ///
@@ -813,9 +789,9 @@ impl Connection {
         if write.is_shut_down() {
             return Err(not_connected("the connection was closed").into());
         }
-        let (ReaderEnd::Stopped(parts) | ReaderEnd::Ended(parts)) = &*end else {
+        if !matches!(*end, ReaderEnd::Stopped(_) | ReaderEnd::Ended(_)) {
             return Err(not_connected("the connection ended before it stopped reading").into());
-        };
+        }
         if write.is_torn() {
             return Err(torn());
         }
@@ -826,13 +802,16 @@ impl Connection {
         }
         // The match rules that the bus may have for the connection, as it was asked to add them,
         // under the lock of the socket, which a call that asks takes to send, once it counted its
-        // rule. Those that still had subscribers as the connection stopped reading, such as its
-        // streams, go with the hand-over, for the connection that takes over to go on with, and a
-        // call that removes each of the others, for it to send ahead of its own messages, so that
-        // the rules don't add up to those that it adds. A write half of your own that can't resume
-        // writes leaves nothing for it to send, so those rules stay.
-        let (rules, removals) =
-            self.rules_to_hand_over(&parts.watched, inner.can_prepare_hand_over)?;
+        // rule. A call that removes each goes with the hand-over, for the connection that takes
+        // over to send ahead of its own messages, so that the rules don't add up to those that it
+        // adds, and after those, one that adds back each rule that it watches its names through.
+        // A write half of your own that can't resume writes leaves nothing for it to send, so its
+        // rules stay.
+        let rule_calls = if inner.can_prepare_hand_over {
+            self.rule_calls(&names)?
+        } else {
+            Vec::new()
+        };
         // The last step that can fail, so that a failure commits nothing. The messages keep their
         // descriptors, which the hand-over borrows from them, as other streams may hold them too.
         let duplicate = write
@@ -855,7 +834,7 @@ impl Connection {
         let (write_half, writes, mut unwritten) = write
             .take_half()
             .expect("the write half is only taken by a hand-over, which there was none of");
-        unwritten.kept.extend(removals);
+        unwritten.kept.extend(rule_calls);
         inner.socket_status.closed.store(true, Ordering::Release);
         inner.socket_status.closed_event.notify(usize::MAX);
         drop(guard);
@@ -864,7 +843,6 @@ impl Connection {
             half: read_half,
             unread_bytes: tail,
             unread_fds: tail_fds,
-            watched: _,
         } = parts;
         // The object server had every method call that it didn't leave, if it ever took calls.
         let queued = inner
@@ -899,7 +877,6 @@ impl Connection {
             tail,
             tail_fds,
             unwritten,
-            rules,
             states,
             names,
         })
@@ -1063,235 +1040,106 @@ impl Connection {
         }
     }
 
-    /// The match rules that the bus may have for the connection
-    /// ([`ConnectionInner::rules_at_bus`]), for a hand-over: those that the connection has streams
-    /// for, and that are of those `watched` as it stopped reading ([`watched`]), which the
-    /// hand-over carries over, and, where `removing`, a call to the bus that removes each of the
-    /// others, for each time that it may have it, and that expects no reply, as the connection
-    /// takes in none once it is handed over. The bus answers no to one for a rule that it doesn't
+    /// The calls to the bus that a hand-over of the connection holds for its match rules, each of
+    /// which expects no reply, as the connection takes in none once it is handed over: one that
+    /// removes each rule that the bus may have for the connection, for each time that it may have
+    /// it ([`ConnectionInner::rules_at_bus`]), then one that adds back each rule that the
+    /// connection that takes over watches `names` through, the well-known names that it takes over
+    /// ([`Connection::take_over_names`]). The bus answers no to a removal of a rule that it doesn't
     /// have, which is harmless.
     ///
-    /// A rule that the connection counts streams for, but that nothing watched, is one of the
-    /// others, such as a rule of the signals of a name that the connection let go of, whose removal
-    /// the stop came before, or that of the owner of the name of a proxy with no stream. A stream
-    /// that goes once the connection was asked to stop reading, or once its reader came to the end
-    /// of the input, still counts ([`Connection::remove_match`]): the reader noted the rules that
-    /// were `watched` before it ended the streams, and the first hand-over that commits from then
-    /// on, after any that fail, carries those over, whether their streams are gone since or not.
-    ///
-    /// A rule that is carried over is not removed even the times that the bus may have it to
-    /// spare, as the bus removes a rule by what it matches, and a removal of a spare that the bus
-    /// doesn't have removes the one that it has. Its count goes with it, for a later hand-over to
-    /// remove them all once no stream holds the rule.
-    ///
     /// [`ConnectionInner::rules_at_bus`]: super::ConnectionInner::rules_at_bus
-    fn rules_to_hand_over(
-        &self,
-        watched: &HashSet<OwnedMatchRule>,
-        removing: bool,
-    ) -> Result<(Vec<HeldRule>, Vec<Message>)> {
-        let rules = self.rules_at_bus();
-        let mut held = Vec::new();
-        let mut removals = Vec::new();
-        for (rule, at_bus) in rules.iter() {
-            match &at_bus.held {
-                // With as much room as the queue has now, however its streams made it.
-                Some(queue) if watched.contains(rule) => held.push(HeldRule {
-                    rule: rule.clone(),
-                    times: at_bus.times,
-                    capacity: queue.capacity(),
-                }),
-                _ if removing => {
-                    for _ in 0..at_bus.times {
-                        removals.push(self.removal(rule)?);
-                    }
-                }
-                _ => (),
+    fn rule_calls(&self, names: &[HeldName]) -> Result<Vec<Message>> {
+        let mut calls = Vec::new();
+        for (rule, times) in self.rules_at_bus().iter() {
+            for _ in 0..*times {
+                calls.push(self.bus_call("RemoveMatch", Flags::NO_REPLY_EXPECTED, rule)?);
+            }
+        }
+        for held in names.iter().filter(|held| held.is_watched(self.is_bus())) {
+            for rule in NameSignals::rules(&held.name, held.flags)?
+                .into_iter()
+                .flatten()
+            {
+                calls.push(self.bus_call("AddMatch", Flags::NO_REPLY_EXPECTED, &rule)?);
             }
         }
 
-        Ok((held, removals))
-    }
-
-    /// A call to the bus that removes `rule`, and that expects no reply.
-    fn removal(&self, rule: &OwnedMatchRule) -> Result<Message> {
-        self.method_call_builder(
-            Some(BusName::WellKnown(
-                WellKnownName::from_static_str_unchecked("org.freedesktop.DBus"),
-            )),
-            ObjectPath::from_static_str_unchecked("/org/freedesktop/DBus"),
-            Some(InterfaceName::from_static_str_unchecked(
-                "org.freedesktop.DBus",
-            )),
-            MemberName::from_static_str_unchecked("RemoveMatch"),
-            Flags::NO_REPLY_EXPECTED,
-        )
-        .build(rule)
+        Ok(calls)
     }
 
     /// Count `rule` as one that the bus is asked to add, and may add, whether it answers or not.
     pub(super) fn asked_to_add(&self, rule: &OwnedMatchRule) {
-        self.rules_at_bus().entry(rule.clone()).or_default().times += 1;
+        *self.rules_at_bus().entry(rule.clone()).or_default() += 1;
     }
 
     /// Count `rule` as one that the bus answered no to adding, or removed, or answered that it
     /// doesn't have.
     pub(super) fn refused_or_removed(&self, rule: &OwnedMatchRule) {
         let mut rules = self.rules_at_bus();
-        if let Some(at_bus) = rules.get_mut(rule) {
-            at_bus.times -= 1;
-            if at_bus.times == 0 {
+        if let Some(times) = rules.get_mut(rule) {
+            *times -= 1;
+            if *times == 0 {
                 rules.remove(rule);
             }
         }
     }
 
-    /// Note that the connection has streams for `rule`, which share `queue`, if the bus has the
-    /// rule: a hand-over carries it over from then on, with as much room as the queue has then.
-    pub(super) fn holds(&self, rule: &OwnedMatchRule, queue: &InactiveReceiver<Result<Message>>) {
-        if let Some(at_bus) = self.rules_at_bus().get_mut(rule) {
-            at_bus.held = Some(queue.clone());
-        }
-    }
-
-    /// Note that the connection has no more streams for `rule`: a hand-over removes it from then
-    /// on, rather than carry it over.
-    pub(super) fn lets_go_of(&self, rule: &OwnedMatchRule) {
-        if let Some(at_bus) = self.rules_at_bus().get_mut(rule) {
-            at_bus.held = None;
-        }
-    }
-
-    /// Go on with `rules`, which the connection takes over: each with a queue that holds the
-    /// signals that come in for it until the connection has a stream for it. Called before the
-    /// reader starts, which broadcasts to the queues from the first message.
-    pub(super) async fn take_over_rules(&self, rules: Vec<HeldRule>) {
-        let mut senders = self.inner.msg_senders.lock().await;
-        let mut at_bus = self.rules_at_bus();
-        for HeldRule {
-            rule,
-            times,
-            capacity,
-        } in rules
-        {
-            let (sender, mut queue) = channel(capacity);
-            queue.set_await_active(false);
-            // Nothing takes the signals off the queue until a stream for the rule does, which may
-            // be never, so it lets go of the oldest once it is full, rather than hold the reader
-            // up, until the streams for the rule have caught up with it (`MessageStream`). The
-            // connection's own receivers of the signals of its names, which `request_name` and
-            // `take_over_names` take, leave it so for good, as of those signals, the latest is what
-            // counts.
-            queue.set_overflow(true);
-            senders.insert(Some(rule.clone()), sender);
-            at_bus.insert(
-                rule,
-                AtBus {
-                    times,
-                    held: None,
-                    queue: Some(queue),
-                },
-            );
-        }
-    }
-
     /// Go on with `names`, the well-known names of the connection that this one took over, as that
     /// one had them: watch each for the signals that tell how its ownership changes, from the
-    /// first that comes in for it since the hand-over on. A hand-over holds the match rules of
-    /// those signals (`Handover::from_record` checks that it does), which the bus has already, so
-    /// this takes the queues that the connection keeps for them (`take_over_rules`), with no call
-    /// to the bus. Called once those are taken over, and before the reader starts, which then holds
-    /// up nothing that this waits for.
+    /// first that comes in for it since the hand-over on, through the match rules of those signals
+    /// (`Connection::take_over_signals`), with no call to the bus. Called before the reader starts,
+    /// so that the tasks that watch the names get each of those signals that it reads.
     pub(super) async fn take_over_names(&self, names: Vec<HeldName>) -> Result<()> {
         let mut registered = self.inner.registered_names.lock().await;
         // The tasks that watch the names watch each from the first signal that comes in for it.
         let from = message::Sequence::default();
-        for HeldName {
-            name,
-            flags,
-            status,
-        } in names
-        {
-            // A peer-to-peer connection has its names to itself, and no signal changes the status
-            // of a name that the connection owns and lets no other connection take.
-            let watch = if self.is_bus() && status.can_change(flags) {
+        for held in names {
+            let watch = if held.is_watched(self.is_bus()) {
                 let take_over = |rule| self.take_over_signals(rule);
-                let signals = NameSignals::new(self, &name, flags, take_over).await?;
+                let signals = NameSignals::new(self, &held.name, held.flags, take_over).await?;
 
-                self.watch_name(&name, flags, status, signals, from)
+                self.watch_name(&held.name, held.flags, held.status, signals, from)
             } else {
                 None
             };
-            registered.insert(name, RegisteredName::new(flags, status, from, watch));
+            let registered_name = RegisteredName::new(held.flags, held.status, from, watch);
+            registered.insert(held.name, registered_name);
         }
 
         Ok(())
     }
 
     /// A stream of the signals of `rule`, that of the `NameAcquired` or `NameLost` signals of the
-    /// bus of a well-known name, out of the queue that the connection keeps for the rule, which it
-    /// took over. Where the connection has no such queue, which it has for each name of a hand-over
-    /// that `Handover::from_record` gives, this fails, rather than add the rule at the bus, whose
-    /// answer no reader takes in yet.
+    /// bus of a well-known name that the connection took over, from the first that its reader
+    /// reads. The hand-over holds a call that adds the rule back at the bus, after those that
+    /// remove the rules of the connection that was handed over (`Connection::rule_calls`), which
+    /// this one writes first, so this counts the rule as one that the bus was asked to add, and
+    /// makes no call to the bus, whose answer no reader takes in yet.
     async fn take_over_signals(&self, rule: OwnedMatchRule) -> Result<Receiver<Result<Message>>> {
-        let queued = self
-            .rules_at_bus()
-            .get(&rule)
-            .is_some_and(|at_bus| at_bus.queue.is_some());
-        if !queued {
-            return Err(malformed());
-        }
+        let (sender, mut receiver) = channel(DEFAULT_MAX_QUEUED);
+        receiver.set_await_active(false);
+        self.asked_to_add(&rule);
+        self.inner
+            .msg_senders
+            .lock()
+            .await
+            .insert(Some(rule.clone()), sender);
+        self.inner
+            .subscriptions
+            .lock()
+            .await
+            .insert(rule, (1, receiver.clone().deactivate()));
 
-        self.add_match(rule, None).await
+        Ok(receiver)
     }
 
-    /// The queue of `rule`, if the connection took the rule over and has no stream for it yet:
-    /// the bus has the rule already, and the queue holds the signals that came in for it since.
-    pub(super) fn take_queue(&self, rule: &OwnedMatchRule) -> Option<Receiver<Result<Message>>> {
-        self.rules_at_bus().get_mut(rule)?.queue.take()
-    }
-
-    fn rules_at_bus(&self) -> std::sync::MutexGuard<'_, HashMap<OwnedMatchRule, AtBus>> {
+    fn rules_at_bus(&self) -> std::sync::MutexGuard<'_, HashMap<OwnedMatchRule, usize>> {
         self.inner
             .rules_at_bus
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
-}
-
-/// What a connection knows of a match rule that the bus may have for it
-/// ([`ConnectionInner::rules_at_bus`]).
-///
-/// [`ConnectionInner::rules_at_bus`]: super::ConnectionInner::rules_at_bus
-#[derive(Debug, Default)]
-pub(super) struct AtBus {
-    /// How many times the bus may have the rule.
-    times: usize,
-    /// The queue of the streams of the connection for the rule, while it has streams for it, from
-    /// when the bus answered that it added the rule, or from the first stream for a rule that the
-    /// connection took over: a hand-over carries such a rule over to the connection that goes on,
-    /// where the queue still had a subscriber as the connection stopped reading, whether a signal
-    /// came in for it or not, with as much room as the queue has then, and removes the others. A
-    /// stream that goes once the connection was asked to stop reading, or its reader came to the
-    /// end of the input, leaves it to the hand-over ([`Connection::remove_match`]).
-    held: Option<InactiveReceiver<Result<Message>>>,
-    /// The queue of a rule that the connection took over and has no stream for yet, which holds
-    /// the signals that came in for it since, for the first stream for it to yield.
-    queue: Option<Receiver<Result<Message>>>,
-}
-
-/// A match rule that the bus has for a connection that is handed over, and that the connection
-/// has streams for, which the connection that goes on takes over rather than add again ([What a
-/// bus keeps](self#what-a-bus-keeps)).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct HeldRule {
-    pub(super) rule: OwnedMatchRule,
-    /// How many times the bus may have the rule: once for sure, and once more for each addition of
-    /// it that got no answer, and for each removal of it that the bus answered no to otherwise
-    /// than by saying that it doesn't have it.
-    pub(super) times: usize,
-    /// The room in the queue of the streams for the rule.
-    pub(super) capacity: NonZeroUsize,
 }
 
 /// A well-known name that a connection that is handed over owns, or waits in the queue of, once it
@@ -1305,6 +1153,16 @@ pub(crate) struct HeldName {
     pub(super) flags: RequestNameFlags,
     /// Whether the connection owns the name, or how it came to wait in its queue.
     pub(super) status: NameStatus,
+}
+
+impl HeldName {
+    /// Whether the connection that takes the name over watches it for the signals that change its
+    /// status ([`Connection::take_over_names`]), where it is a connection to a bus (`on_a_bus`): a
+    /// peer-to-peer connection has its names to itself, and no signal changes the status of a name
+    /// that the connection owns and lets no other connection take.
+    fn is_watched(&self, on_a_bus: bool) -> bool {
+        on_a_bus && self.status.can_change(self.flags)
+    }
 }
 
 /// A connection taken apart by a hand-over ([`Connection::hand_over`]), or put back together out
@@ -1325,13 +1183,10 @@ pub(crate) struct HeldName {
 /// cut off in the middle of, and the messages that sends kept once the hand-over was prepared
 /// ([`Connection::prepare_hand_over`]), which nothing bounds but how much the peer didn't take,
 /// then, for a connection to a bus, a call that removes each match rule that the bus may have for
-/// the connection and that no stream of it holds, unless the connection runs over a write half of
-/// your own that can't resume writes.
-///
-/// For a connection to a bus, the hand-over also holds the match rules that its streams hold at
-/// the bus, those of its proxies and of the names that it watches included, for the connection
-/// that takes over to go on with ([What a bus keeps](crate::connection::handover#what-a-bus-keeps)
-/// tells more).
+/// the connection, and one that adds back each rule of the signals of the well-known names that
+/// the connection that takes over watches, unless the connection runs over a write half of your
+/// own that can't resume writes ([What a bus
+/// keeps](crate::connection::handover#what-a-bus-keeps) tells more).
 ///
 /// The hand-over also holds the state of each interface of the object server of the connection
 /// that has one, which the interface saves (`#[zbus(save)]`), for the interface at the same path in
@@ -1374,8 +1229,6 @@ pub(crate) struct Handover {
     pub(super) tail_fds: Vec<OwnedFd>,
     /// What the connection took to send and didn't write.
     pub(super) unwritten: Unwritten,
-    /// The match rules that the bus has for the connection and that its streams hold.
-    pub(super) rules: Vec<HeldRule>,
     /// The states of the interfaces of the object server of the connection that have one.
     pub(super) states: Vec<SavedState>,
     /// The well-known names that the connection owns or waits in the queue of.
@@ -1410,7 +1263,7 @@ impl zoter::Save for Handover {
     fn saved_len(&self) -> Option<usize> {
         match self.socket {
             HandoverSocket::Socket(_) => None,
-            _ => Some(self.layout(&self.rule_strings()).len),
+            _ => Some(self.layout().len),
         }
     }
 
@@ -1433,10 +1286,9 @@ impl zoter::Save for Handover {
     /// * [`zoter::Error::Io`] of kind [`io::ErrorKind::Unsupported`] if the connection runs over a
     ///   socket of your own. Such a hand-over can't be saved, and its `saved_len` is `None`.
     /// * [`zoter::Error::Io`] of kind [`io::ErrorKind::InvalidInput`] if `dest` is not `saved_len`
-    ///   bytes long, or if the hand-over has more messages, file descriptors, match rules, states
-    ///   of interfaces or well-known names than a record can count (4 billion), a match rule whose
-    ///   queue has room for more messages than that, or a match rule or a state longer than a
-    ///   record can tell (4 GiB).
+    ///   bytes long, or if the hand-over has more messages, file descriptors, states of interfaces
+    ///   or well-known names than a record can count (4 billion), or a state longer than a record
+    ///   can tell (4 GiB).
     ///
     /// [`Save::saved_len`]: zoter::Save::saved_len
     fn save(&self, dest: &mut [u8]) -> zoter::Result<()> {
@@ -1451,13 +1303,12 @@ impl zoter::Save for Handover {
                 .into());
             }
         };
-        let rules = self.rule_strings();
-        let layout = self.layout(&rules);
+        let layout = self.layout();
         if dest.len() != layout.len {
             return Err(invalid_input("the memory is not as long as the record").into());
         }
         let kept = &self.unwritten.kept;
-        let counts = self.counts(&rules)?;
+        let counts = self.counts()?;
         let name = self.unique_name.as_ref().map_or("", |name| name.as_str());
         let mut flags = 0;
         if self.unix_fd_passing {
@@ -1511,19 +1362,6 @@ impl zoter::Save for Handover {
             record.put(msg.data());
         }
         record.zeros(layout.outbound.next_multiple_of(8) - layout.outbound);
-        if layout.features & RULES != 0 {
-            record.put(&(rules.len() as u32).to_le_bytes());
-            record.zeros(4);
-            for (rule, held) in rules.iter().zip(&self.rules) {
-                for count in [rule.len(), held.times, held.capacity.get()] {
-                    record.put(&(count as u32).to_le_bytes());
-                }
-            }
-            for rule in &rules {
-                record.put(rule.as_bytes());
-            }
-            record.zeros(layout.rules.next_multiple_of(8) - layout.rules);
-        }
         if layout.features & STATES != 0 {
             record.put(&(self.states.len() as u32).to_le_bytes());
             record.zeros(4);
@@ -1672,9 +1510,9 @@ impl Handover {
             }
         };
 
-        // The table, the inbound bytes, the outbound ones, then the match rules, the states of the
-        // interfaces and the well-known names, each if the record has them, in that order, and each
-        // of those padded to a multiple of 8, up to the end of the record.
+        // The table, the inbound bytes, the outbound ones, then the states of the interfaces and
+        // the well-known names, each if the record has them, in that order, and each of those
+        // padded to a multiple of 8, up to the end of the record.
         let table_len = queued
             .checked_add(kept)
             .and_then(|entries| entries.checked_mul(8))
@@ -1682,49 +1520,22 @@ impl Handover {
         let table = bytes(record, header_len, table_len)?;
         let (mut inbound, inbound_end) = section(record, header_len + table_len, inbound)?;
         let (outbound, outbound_end) = section(record, inbound_end, outbound)?;
-        let (rules, rules_end) = match features & RULES {
-            0 => (Vec::new(), outbound_end),
-            _ => rules_at(record, outbound_end)?,
-        };
-        // Only a bus has match rules for a connection.
-        if flags & P2P != 0 && !rules.is_empty() {
-            return Err(malformed());
-        }
         let (states, states_end) = match features & STATES {
-            0 => (Vec::new(), rules_end),
-            _ => states_at(record, rules_end)?,
+            0 => (Vec::new(), outbound_end),
+            _ => states_at(record, outbound_end)?,
         };
         let (names, end) = match features & NAMES {
             0 => (Vec::new(), states_end),
             _ => names_at(record, states_end)?,
         };
-        for held in &names {
-            let never_queues = held.flags.contains(RequestNameFlags::DO_NOT_QUEUE);
-            // A peer-to-peer connection has its names to itself, so it waits in the queue of none,
-            // and no connection waits in the queue of a name that it asked not to queue for.
-            if held.status != NameStatus::Owner && (flags & P2P != 0 || never_queues) {
-                return Err(malformed());
-            }
-            if flags & P2P != 0 || !held.status.can_change(held.flags) {
-                continue;
-            }
-            // A connection to a bus watches a name whose status a signal can change through the
-            // rule of its `NameAcquired` signals, unless it asked not to queue for the name, and
-            // through that of its `NameLost` ones, where it lets another connection take the name
-            // (`NameSignals::new`), which the hand-over carries over with the name, for the
-            // connection that goes on to watch it through, with no call to the bus.
-            let watched = [
-                (!never_queues).then_some("NameAcquired"),
-                held.flags
-                    .contains(RequestNameFlags::ALLOW_REPLACEMENT)
-                    .then_some("NameLost"),
-            ];
-            for member in watched.into_iter().flatten() {
-                let rule = name_signal_rule(member, &held.name)?;
-                if !rules.iter().any(|carried| carried.rule == rule) {
-                    return Err(malformed());
-                }
-            }
+        // A peer-to-peer connection has its names to itself, so it waits in the queue of none, and
+        // no connection waits in the queue of a name that it asked not to queue for.
+        let waits_wrongly = |held: &HeldName| {
+            held.status != NameStatus::Owner
+                && (flags & P2P != 0 || held.flags.contains(RequestNameFlags::DO_NOT_QUEUE))
+        };
+        if names.iter().any(waits_wrongly) {
+            return Err(malformed());
         }
         if end != record.len() {
             return Err(malformed());
@@ -1775,7 +1586,6 @@ impl Handover {
             tail,
             tail_fds,
             unwritten: Unwritten { cut, kept },
-            rules,
             states,
             names,
         })
@@ -1786,11 +1596,9 @@ impl Handover {
     /// the tail, and of the whole messages that were left to write.
     ///
     /// It fails with [`io::ErrorKind::InvalidInput`] where one of those, of the lengths and the
-    /// counts of the messages in its table, of the count of the match rules and the length of
-    /// each of `rules`, their strings, and the times and the room of each, of the count of the
-    /// states of the interfaces and their lengths, or of the count of the well-known names, is
-    /// more than a record can count.
-    fn counts(&self, rules: &[String]) -> io::Result<[usize; 4]> {
+    /// counts of the messages in its table, of the count of the states of the interfaces and their
+    /// lengths, or of the count of the well-known names, is more than a record can count.
+    fn counts(&self) -> io::Result<[usize; 4]> {
         let kept = &self.unwritten.kept;
         let tail_fds = self.tail_fds.len();
         let counts = [
@@ -1815,16 +1623,6 @@ impl Handover {
                 "too many messages or file descriptors for a record",
             ));
         }
-        // So do the count of the match rules, and the length, the times and the room of each.
-        if u32::try_from(self.rules.len()).is_err()
-            || rules
-                .iter()
-                .zip(&self.rules)
-                .flat_map(|(rule, held)| [rule.len(), held.times, held.capacity.get()])
-                .any(|count| u32::try_from(count).is_err())
-        {
-            return Err(invalid_input("too many match rules for a record"));
-        }
         // So do the count of the states of the interfaces and each of their lengths.
         if u32::try_from(self.states.len()).is_err()
             || self
@@ -1845,17 +1643,8 @@ impl Handover {
         Ok(counts)
     }
 
-    /// The match rules of the hand-over, as strings, in their order, which the record holds, for
-    /// what lays the record out, checks it and writes it to share.
-    fn rule_strings(&self) -> Vec<String> {
-        self.rules
-            .iter()
-            .map(|held| held.rule.to_string())
-            .collect()
-    }
-
-    /// How the record of the hand-over is laid out, with `rules`, the strings of its match rules.
-    fn layout(&self, rules: &[String]) -> Layout {
+    /// How the record of the hand-over is laid out.
+    fn layout(&self) -> Layout {
         let name = self
             .unique_name
             .as_ref()
@@ -1865,22 +1654,13 @@ impl Handover {
         let table_len = 8 * (self.queued.len() + kept.len());
         let inbound = len_of(&self.queued) + self.tail.len();
         let outbound = self.unwritten.rest().len() + len_of(kept);
-        // The match rules only take room in a record that has some.
-        let (features, rules) = match self.rules.is_empty() {
-            true => (0, 0),
-            false => {
-                let lens: usize = rules.iter().map(String::len).sum();
-
-                (RULES, 8 + 12 * self.rules.len() + lens)
-            }
-        };
-        // So do the states.
+        // The states only take room in a record that has some.
         let (features, states) = match self.states.is_empty() {
-            true => (features, 0),
+            true => (0, 0),
             false => {
                 let lens: usize = self.states.iter().flat_map(SavedState::lens).sum();
 
-                (features | STATES, 8 + 16 * self.states.len() + lens)
+                (STATES, 8 + 16 * self.states.len() + lens)
             }
         };
         // And so do the names.
@@ -1896,7 +1676,6 @@ impl Handover {
             + table_len
             + inbound.next_multiple_of(8)
             + outbound.next_multiple_of(8)
-            + rules.next_multiple_of(8)
             + states.next_multiple_of(8)
             + names.next_multiple_of(8);
 
@@ -1905,7 +1684,6 @@ impl Handover {
             features,
             inbound,
             outbound,
-            rules,
             states,
             names,
             len,
@@ -1930,7 +1708,6 @@ impl fmt::Debug for Handover {
             )
             .field("unwritten_len", &self.unwritten_len())
             .field("unwritten_fds", &fd_count_of(kept))
-            .field("rules", &self.rules.len())
             .field("states", &self.states.len())
             .field("names", &self.names.len())
             .finish_non_exhaustive()
@@ -2160,14 +1937,11 @@ pub(super) struct ReadParts {
     /// The file descriptors that came in with what was read, and that no message took, in the
     /// order that they came in.
     pub unread_fds: Vec<OwnedFd>,
-    /// The match rules whose queues still had subscribers as the reader closed them ([`watched`]).
-    pub watched: HashSet<OwnedMatchRule>,
 }
 
 impl ReadParts {
     /// What the reader leaves: `half`, with what it read and is yet to return in a message taken
-    /// out of it, after `unread_bytes` and `unread_fds`, which the reader kept for its next read,
-    /// and the match rules that were `watched` as it stopped.
+    /// out of it, after `unread_bytes` and `unread_fds`, which the reader kept for its next read.
     ///
     /// The last call to receive a message is over, or was dropped wherever it waited, so the half
     /// has all that it read in hand.
@@ -2175,7 +1949,6 @@ impl ReadParts {
         mut half: Box<dyn ReadHalf>,
         mut unread_bytes: Vec<u8>,
         mut unread_fds: Vec<OwnedFd>,
-        watched: HashSet<OwnedMatchRule>,
     ) -> Self {
         half.take_unread(&mut unread_bytes, &mut unread_fds);
 
@@ -2183,25 +1956,8 @@ impl ReadParts {
             half,
             unread_bytes,
             unread_fds,
-            watched,
         }
     }
-}
-
-/// The match rules of `senders`, the channels that the reader of a connection broadcasts to,
-/// whose queues have subscribers, as streams are, whether a message came in for them or not, for
-/// the reader to tell as it closes them: a hand-over carries those of them that streams hold at the
-/// bus over ([`Connection::rules_to_hand_over`]). A subscriber may go as its queue ends, as the
-/// task that watches a name does, or a stream that its program drops then, so the hand-over can't
-/// tell that afterwards.
-pub(super) fn watched(
-    senders: &HashMap<Option<OwnedMatchRule>, MsgBroadcaster>,
-) -> HashSet<OwnedMatchRule> {
-    senders
-        .iter()
-        .filter(|(_, sender)| sender.receiver_count() > 0)
-        .filter_map(|(rule, _)| rule.clone())
-        .collect()
 }
 
 /// The tasks that watch the well-known names of a connection for the `NameAcquired` and `NameLost`
@@ -2359,7 +2115,7 @@ fn fds_of<'m>(msgs: impl IntoIterator<Item = &'m Message>) -> impl Iterator<Item
 //     10  2 bytes  how long the header is, a multiple of 8: a later minor version of the format
 //                  adds fields at its end, which an earlier one skips
 //     12  4 bytes  the features of the format that the record needs, as bits, which a version of
-//                  zbus that doesn't know one of refuses: `RULES`, `STATES` and `NAMES`
+//                  zbus that doesn't know one of refuses: `STATES` and `NAMES`
 //     16  8 bytes  how long the record is
 //     24  1 byte   the kind of socket: `UNIX_STREAM` or `TCP_STREAM`
 //     25  1 byte   flags: `FD_PASSING` and `P2P`
@@ -2380,13 +2136,6 @@ fn fds_of<'m>(msgs: impl IntoIterator<Item = &'m Message>) -> impl Iterator<Item
 // Then comes a table, of the length and the number of file descriptors, in 4 bytes each, of each
 // of the `Q` messages, then of each of the `W` ones. Then the inbound bytes, and zeros up to a
 // multiple of 8, then the outbound bytes, and zeros up to a multiple of 8.
-//
-// Then, in a record with the `RULES` feature only, the match rules that the bus has for the
-// connection and that its streams hold (`HeldRule`): how many there are, `R`, which is at least 1,
-// in 4 bytes, then 4 bytes of zeros, then a table of the length of the rule, how many times the
-// bus may have it, which is at least 1, and how many messages the queue of its streams has room
-// for, which is at least 1, in 4 bytes each, for each of the `R` rules. Then the rules, as
-// strings, rule after rule, and zeros up to a multiple of 8.
 //
 // Then, in a record with the `STATES` feature only, the states of the interfaces of the object
 // server of the connection (`SavedState`): how many there are, `S`, which is at least 1, in 4
@@ -2418,9 +2167,6 @@ struct Layout {
     inbound: usize,
     /// How long the bytes left to write are.
     outbound: usize,
-    /// How long the match rules are, with their count and their table: nothing in a record without
-    /// the `RULES` feature.
-    rules: usize,
     /// How long the states of the interfaces are, with their count and their table: nothing in a
     /// record without the `STATES` feature.
     states: usize,
@@ -2448,30 +2194,6 @@ impl Record<'_> {
         head.fill(0);
         self.0 = rest;
     }
-}
-
-/// The match rules that the section of `record` at `at` holds, and where the section ends: a
-/// section of strings ([`strings_at`]), each a rule, with how many times the bus may have it and
-/// the room in the queue of its streams.
-fn rules_at(record: &[u8], at: usize) -> Result<(Vec<HeldRule>, usize)> {
-    let Strings { rows, end } = strings_at(record, at)?;
-    let mut rules: Vec<HeldRule> = Vec::with_capacity(rows.len());
-    for (rule, [times, capacity]) in rows {
-        let rule = MatchRule::try_from(rule).map_err(|_| malformed())?;
-        let times = times as usize;
-        let capacity = NonZeroUsize::new(capacity as usize).ok_or_else(malformed)?;
-        // The bus has each rule at least once, and a rule comes once in a record.
-        if times == 0 || rules.iter().any(|held| held.rule == rule) {
-            return Err(malformed());
-        }
-        rules.push(HeldRule {
-            rule: rule.to_owned().into(),
-            times,
-            capacity,
-        });
-    }
-
-    Ok((rules, end))
 }
 
 /// The states of the interfaces that the section of `record` at `at` holds, and where the section
@@ -2527,13 +2249,37 @@ fn states_at(record: &[u8], at: usize) -> Result<(Vec<SavedState>, usize)> {
     Ok((states, end))
 }
 
-/// The well-known names that the section of `record` at `at` holds, and where the section ends: a
-/// section of strings ([`strings_at`]), each a name, with the flags that it was requested with and
-/// its status ([`NameStatus::record_code`]).
+/// The well-known names that the section of `record` at `at` holds, and where the section ends:
+/// their count, 4 bytes of zeros, then the table of the length of each, the flags that it was
+/// requested with and its status ([`NameStatus::record_code`]), then the names, and zeros up to a
+/// multiple of 8.
 fn names_at(record: &[u8], at: usize) -> Result<(Vec<HeldName>, usize)> {
-    let Strings { rows, end } = strings_at(record, at)?;
-    let mut names: Vec<HeldName> = Vec::with_capacity(rows.len());
-    for (name, [flags, code]) in rows {
+    let count = u32::from_le_bytes(field(record, at)?) as usize;
+    // A record holds names only where there are some.
+    if count == 0 || u32::from_le_bytes(field(record, at + 4)?) != 0 {
+        return Err(malformed());
+    }
+    let table_len = count.checked_mul(12).ok_or_else(malformed)?;
+    let (table, _) = bytes(record, at + 8, table_len)?.as_chunks::<12>();
+    let row = |entry: &[u8; 12]| -> [u32; 3] {
+        let (fields, _) = entry.as_chunks::<4>();
+
+        std::array::from_fn(|i| u32::from_le_bytes(fields[i]))
+    };
+    let len = table
+        .iter()
+        .try_fold(8 + table_len, |len, entry| {
+            len.checked_add(row(entry)[0] as usize)
+        })
+        .ok_or_else(malformed)?;
+    // Padded as a whole, as the table is a multiple of 4 bytes long only.
+    let (section, end) = section(record, at, len)?;
+    let mut all = &section[8 + table_len..];
+    let mut names: Vec<HeldName> = Vec::with_capacity(count);
+    for [len, flags, code] in table.iter().map(row) {
+        let (name, rest) = all.split_at(len as usize);
+        all = rest;
+        let name = str::from_utf8(name).map_err(|_| malformed())?;
         let name = WellKnownName::try_from(name).map_err(|_| malformed())?;
         let flags = RequestNameFlags::from_bits(flags).ok_or_else(malformed)?;
         let status = NameStatus::from_record_code(code).ok_or_else(malformed)?;
@@ -2568,57 +2314,6 @@ impl NameStatus {
             .into_iter()
             .find(|status| status.record_code() == code)
     }
-}
-
-/// The section of `record` at `at` that holds strings, each with two numbers: the count of the
-/// strings, 4 bytes of zeros, then the table of the length of each and its two numbers, then the
-/// strings, and zeros up to a multiple of 8. A record holds such a section only where it has a
-/// string for it.
-fn strings_at(record: &[u8], at: usize) -> Result<Strings<'_>> {
-    let count = u32::from_le_bytes(field(record, at)?) as usize;
-    if count == 0 || u32::from_le_bytes(field(record, at + 4)?) != 0 {
-        return Err(malformed());
-    }
-    let table_len = count.checked_mul(12).ok_or_else(malformed)?;
-    let table: Vec<[u32; 3]> = bytes(record, at + 8, table_len)?
-        .as_chunks::<12>()
-        .0
-        .iter()
-        .map(|entry| {
-            let (fields, _) = entry.as_chunks::<4>();
-
-            std::array::from_fn(|i| u32::from_le_bytes(fields[i]))
-        })
-        .collect();
-    let len = table
-        .iter()
-        .try_fold(8 + table_len, |len, [string, ..]| {
-            len.checked_add(*string as usize)
-        })
-        .ok_or_else(malformed)?;
-    // Padded as a whole, as the table is a multiple of 4 bytes long only.
-    let (section, end) = section(record, at, len)?;
-    let mut all = &section[8 + table_len..];
-    let rows = table
-        .into_iter()
-        .map(|[len, first, second]| {
-            let (string, rest) = all.split_at(len as usize);
-            all = rest;
-            let string = str::from_utf8(string).map_err(|_| malformed())?;
-
-            Ok((string, [first, second]))
-        })
-        .collect::<Result<_>>()?;
-
-    Ok(Strings { rows, end })
-}
-
-/// A section of strings of a record ([`strings_at`]).
-struct Strings<'r> {
-    /// Each string, with its two numbers.
-    rows: Vec<(&'r str, [u32; 2])>,
-    /// Where the section ends.
-    end: usize,
 }
 
 /// The `N` bytes of `record` at `at`.
@@ -2752,16 +2447,11 @@ const MAGIC: &[u8; 8] = b"zbus-hov";
 const MAJOR: u16 = 2;
 /// The features of the format of the record that this version of zbus knows, as the bits of those
 /// that a record needs.
-const KNOWN_FEATURES: u32 = STATES | RULES | NAMES;
+const KNOWN_FEATURES: u32 = STATES | NAMES;
 /// The feature of a record that holds the states of interfaces (`#[zbus(save)]`). A record of a
 /// connection whose interfaces have none does without it, so that a version of zbus that doesn't
 /// know it restores the record, if it knows the other features that the record needs.
 const STATES: u32 = 4;
-/// The feature of a record that holds the match rules that the bus has for a connection and that
-/// its streams hold (`HeldRule`). A record of a connection that holds none does without it, so that
-/// a version of zbus that doesn't know it restores the record, if it knows the other features that
-/// the record needs.
-const RULES: u32 = 8;
 /// The feature of a record that holds the well-known names that a connection owns or waits in the
 /// queue of (`HeldName`). A record of a connection that has none does without it, so that a version
 /// of zbus that doesn't know it restores the record, if it knows the other features that the record
@@ -2801,7 +2491,7 @@ mod tests {
         future::Future,
         io::{self, ErrorKind, IoSlice, Read, Write},
         net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
-        num::{NonZeroU32, NonZeroUsize},
+        num::NonZeroU32,
         os::{
             fd::{AsFd, BorrowedFd, OwnedFd},
             unix::net::{UnixListener, UnixStream},
@@ -2823,19 +2513,19 @@ mod tests {
     use zoter::{Restore, Restored, Save, Store, testing::Manager};
 
     use super::{
-        Handover, HandoverSocket, HeldName, HeldRule, KNOWN_FEATURES, MAJOR, NAME, NAMES,
-        NameWatches, P2P, RULES, ReaderEnd, STATES, SavedState, TCP_STREAM, UNIX_STREAM,
+        Handover, HandoverSocket, HeldName, KNOWN_FEATURES, MAJOR, NAME, NAMES, NameWatches, P2P,
+        ReaderEnd, STATES, SavedState, TCP_STREAM, UNIX_STREAM,
     };
     use crate::{
         Address, AsyncDrop, Connection, Error, Guid, MatchRule, Message, MessageStream,
         OwnedMatchRule, Result,
         address::transport::{Transport, Unix, UnixSocket},
         connection::{
-            AuthMechanism, Builder, DEFAULT_MAX_QUEUED,
+            AuthMechanism, Builder,
             names::{NameSignals, NameStatus, RegisteredName},
             socket::{BoxedSplit, Channel, ReadHalf, RecvmsgResult, Split, WriteHalf},
             socket_write::Unwritten,
-            test_utils::{ping, taken_in},
+            test_utils::ping,
         },
         fdo::{ReleaseNameReply, RequestNameFlags, RequestNameReply},
         message::{Flags, Sequence, Type, header::next_serial},
@@ -3003,12 +2693,12 @@ mod tests {
     }
 
     /// A connection whose bus closed its end, once it sent a last message, is handed over with its
-    /// names and the rules of their signals, though the streams of those signals ended along with
-    /// the input, and the removals of their rules that they queue as they go may run before the
-    /// hand-over: a removal of a rule once the input ended leaves the rule to the hand-over, as one
-    /// once the connection was asked to stop reading does. The stream of the connection yields the
-    /// message, then ends on the end of the input, and a connection that takes over through the
-    /// record of the hand-over, which holds no name without those rules, comes to the same end.
+    /// names, though the streams of their signals ended along with the input, and the removals of
+    /// their rules that they queue as they go may run before the hand-over: a removal of a rule
+    /// once the input ended leaves the rule to the hand-over, as one once the connection was asked
+    /// to stop reading does, and the hand-over removes it, then adds it back for the name. The
+    /// stream of the connection yields the message, then ends on the end of the input, and a
+    /// connection that takes over through the record of the hand-over comes to the same end.
     #[test]
     #[timeout(15000)]
     fn a_connection_whose_bus_closed_its_end_is_handed_over_with_its_names() {
@@ -3020,9 +2710,9 @@ mod tests {
                 flags: RequestNameFlags::default(),
                 status: NameStatus::Owner,
             };
+            let lost = name_rule("NameLost", &held.name);
             let mut handover = handover(HandoverSocket::UnixStream(ours), false);
             handover.names = vec![held.clone()];
-            handover.rules = rules_of(&handover.names);
             let mut stream = Builder::handover(handover)
                 .on_runtime(&runtime)
                 .build_message_stream()
@@ -3036,12 +2726,13 @@ mod tests {
             conn.closed().await;
             // As the removal that the stream of the `NameLost` signals of the name queues as it
             // goes, before the hand-over.
-            let _ = conn.remove_match(name_rule("NameLost", &held.name)).await;
+            let _ = conn.remove_match(lost.clone()).await;
             let handover = conn.take_handover().await.unwrap();
 
             assert_ends_with(&mut stream, &last).await;
             assert_eq!(handover.names, [held]);
-            assert_eq!(handover.rules, rules_of(&handover.names));
+            let lost = vec![lost.to_string()];
+            assert_eq!(rule_calls(&handover), (lost.clone(), lost));
             let handover = through_a_record(handover, 5);
             let mut stream = Builder::handover(handover)
                 .on_runtime(&runtime)
@@ -4106,77 +3797,77 @@ mod tests {
         });
     }
 
-    /// A connection to a bus that is handed over carries over the rule of signals that its stream
-    /// holds at the bus, and leaves no call that removes it: the
-    /// connection that takes over goes on with the rule, with no call that adds it again, and its
-    /// first stream for the rule yields the signals that came in for it since the hand-over, then
-    /// those after, and the hand-over of that connection carries the rule over in turn. The rule of
-    /// method calls of the connection, which the bus never had, is neither carried over nor
-    /// removed.
+    /// A connection to a bus that is handed over leaves a call that removes the rule of signals
+    /// that its stream added at the bus, and that expects no reply, which the connection that takes
+    /// over sends ahead of its own messages, and so before the call that adds the rule again for a
+    /// stream of its own. The rule of method calls of the connection, which the bus never had, is
+    /// not removed.
     #[test]
     #[timeout(15000)]
-    fn a_bus_connection_goes_on_with_the_match_rules_of_its_streams() {
+    fn a_bus_connection_leaves_calls_that_remove_its_match_rules() {
         under_every_runtime(|runtime| async move {
-            {
-                // A peer-to-peer connection plays the bus.
-                let (mut bus, ours) = over_a_socket_pair(&runtime).await;
-                let bus_conn = Connection::from(&bus);
-                let conn = Builder::handover(handover(HandoverSocket::UnixStream(ours), false))
-                    .on_runtime(&runtime)
-                    .build()
-                    .await
-                    .unwrap();
-                let (signals_stream, _) = futures_util::future::join(
-                    MessageStream::for_match_rule(signals(), &conn, None),
-                    answer(&mut bus, "AddMatch"),
-                )
-                .await;
-                let _signals_stream = signals_stream.unwrap();
-                let _calls_stream = MessageStream::for_match_rule(calls(), &conn, None)
-                    .await
-                    .unwrap();
+            // A peer-to-peer connection plays the bus.
+            let (mut bus, ours) = over_a_socket_pair(&runtime).await;
+            let conn = Builder::handover(handover(HandoverSocket::UnixStream(ours), false))
+                .on_runtime(&runtime)
+                .build()
+                .await
+                .unwrap();
+            let (signals_stream, added) = futures_util::future::join(
+                MessageStream::for_match_rule(signals(), &conn, None),
+                answer(&mut bus, "AddMatch"),
+            )
+            .await;
+            let _signals_stream = signals_stream.unwrap();
+            let _calls_stream = MessageStream::for_match_rule(calls(), &conn, None)
+                .await
+                .unwrap();
 
-                let mut handover = conn.take_handover().await.unwrap();
+            let handover = conn.take_handover().await.unwrap();
 
-                let held = HeldRule {
-                    rule: signals().into(),
-                    times: 1,
-                    capacity: DEFAULT_MAX_QUEUED,
-                };
-                for n in [0, 10] {
-                    assert_eq!(handover.unwritten_len(), 0);
-                    assert_eq!(handover.rules, std::slice::from_ref(&held));
-                    bus_conn.send(&signal(n + 1)).await.unwrap();
-                    let conn = Builder::handover(handover)
-                        .on_runtime(&runtime)
-                        .build()
-                        .await
-                        .unwrap();
-                    bus_conn.send(&signal(n + 2)).await.unwrap();
-                    let mut signals_stream = MessageStream::for_match_rule(signals(), &conn, None)
-                        .await
-                        .unwrap();
-                    bus_conn.send(&signal(n + 3)).await.unwrap();
-                    for expected in n + 1..=n + 3 {
-                        let received = signals_stream.next().await.unwrap().unwrap();
-                        assert_eq!(received.body().deserialize::<u32>().unwrap(), expected);
-                    }
-                    // The first message that the bus gets from the connection that took over is
-                    // this one, not a call that adds the rule.
-                    conn.send(&signal(99)).await.unwrap();
-                    let sent = bus.next().await.unwrap().unwrap();
-                    assert_eq!(sent.header().member().unwrap(), "Test");
+            let kept: Vec<Message> = handover.unwritten.kept.iter().cloned().collect();
+            let [removal] = &kept[..] else {
+                panic!("{} messages left to send", kept.len());
+            };
+            let header = removal.header();
+            assert_eq!(removal.message_type(), Type::MethodCall);
+            assert_eq!(header.destination().unwrap(), "org.freedesktop.DBus");
+            assert_eq!(header.path().unwrap(), "/org/freedesktop/DBus");
+            assert_eq!(header.interface().unwrap(), "org.freedesktop.DBus");
+            assert_eq!(header.member().unwrap(), "RemoveMatch");
+            assert!(
+                removal
+                    .primary_header()
+                    .flags()
+                    .contains(Flags::NO_REPLY_EXPECTED)
+            );
+            let rule = added.body().deserialize::<String>().unwrap();
+            assert_eq!(removal.body().deserialize::<String>().unwrap(), rule);
 
-                    handover = conn.take_handover().await.unwrap();
-                }
-            }
+            let conn = Builder::handover(handover)
+                .on_runtime(&runtime)
+                .build()
+                .await
+                .unwrap();
+            let (signals_stream, (removed, added)) = futures_util::future::join(
+                MessageStream::for_match_rule(signals(), &conn, None),
+                async {
+                    let removed = bus.next().await.unwrap().unwrap();
+
+                    (removed, answer(&mut bus, "AddMatch").await)
+                },
+            )
+            .await;
+            let _signals_stream = signals_stream.unwrap();
+            assert_eq!(&removed.data()[..], &removal.data()[..]);
+            assert_eq!(added.body().deserialize::<String>().unwrap(), rule);
         });
     }
 
     /// A stream that goes once a hand-over asked the connection to stop reading leaves its match
-    /// rule to the hand-over: one that was there as the connection stopped, as one is that its
-    /// program drops as the stop ends it, has its rule carried over, and one that went before the
-    /// connection stopped has its rule removed, once.
+    /// rule to the hand-over, which removes it once, as it removes that of a stream that was there
+    /// as the connection stopped, as one is that its program drops as the stop ends it: neither
+    /// stream asks the bus to remove its rule itself.
     #[test]
     #[timeout(15000)]
     fn a_stream_that_goes_during_the_hand_over_leaves_its_rule_to_it() {
@@ -4230,29 +3921,27 @@ mod tests {
             .await;
 
             let handover = handover.unwrap();
-            let held = HeldRule {
-                rule: signals().into(),
-                times: 1,
-                capacity: DEFAULT_MAX_QUEUED,
-            };
-            assert_eq!(handover.rules, [held]);
-            let kept: Vec<Message> = handover.unwritten.kept.iter().cloned().collect();
-            let [removal] = &kept[..] else {
-                panic!("{} messages left to send", kept.len());
-            };
-            assert_eq!(removal.header().member().unwrap(), "RemoveMatch");
-            assert_eq!(
-                removal.body().deserialize::<String>().unwrap(),
-                tests.to_string()
-            );
+            let mut removed: Vec<String> = handover
+                .unwritten
+                .kept
+                .iter()
+                .map(|removal| {
+                    assert_eq!(removal.header().member().unwrap(), "RemoveMatch");
+
+                    removal.body().deserialize().unwrap()
+                })
+                .collect();
+            removed.sort();
+            let mut rules = [signals().to_string(), tests.to_string()];
+            rules.sort();
+            assert_eq!(removed, rules);
         });
     }
 
     /// A stream that goes as the connection stops reading, once the bus took the call that removes
-    /// its match rule, has the rule removed rather than carried over, though the stream still had
-    /// its queue as the connection stopped: the bus may have removed the rule already, so the
-    /// hand-over leaves a call that removes it, as for any other removal that the bus is yet to
-    /// answer.
+    /// its match rule, and before the bus answered it, leaves the rule to the hand-over, which
+    /// fails the call: the bus may have removed the rule already, or not, so the hand-over leaves a
+    /// call that removes it, as for any other removal that the bus is yet to answer.
     #[test]
     #[timeout(15000)]
     fn a_rule_that_its_stream_was_removing_as_the_connection_stopped_is_removed() {
@@ -4283,7 +3972,6 @@ mod tests {
                 futures_util::future::join(conn.clone().take_handover(), dropping).await;
 
             let handover = handover.unwrap();
-            assert!(handover.rules.is_empty(), "{:?}", handover.rules);
             let kept: Vec<Message> = handover.unwritten.kept.iter().cloned().collect();
             let [removal] = &kept[..] else {
                 panic!("{} messages left to send", kept.len());
@@ -4297,9 +3985,9 @@ mod tests {
     }
 
     /// A connection to a bus over a write half of your own that can't resume writes leaves
-    /// nothing to send with its hand-over, so it leaves the match rules that it doesn't carry over
-    /// with the bus, such as one whose addition was given up on, and a peer-to-peer connection,
-    /// which adds none at a bus, neither carries any over nor leaves any.
+    /// nothing to send with its hand-over, so it leaves the match rules that the bus may have for
+    /// it with the bus, such as one whose addition was given up on, and a peer-to-peer connection,
+    /// which adds none at a bus, leaves no call that removes one.
     #[test]
     #[timeout(15000)]
     fn some_connections_leave_no_calls_that_remove_their_match_rules() {
@@ -4333,7 +4021,6 @@ mod tests {
             let handed_over = conn.take_handover().await.unwrap();
 
             assert_eq!(handed_over.unwritten_len(), 0);
-            assert!(handed_over.rules.is_empty());
 
             let (_peer, ours) = over_a_socket_pair(&runtime).await;
             let conn = Builder::handover(handover(HandoverSocket::UnixStream(ours), true))
@@ -4348,7 +4035,6 @@ mod tests {
             let handed_over = conn.take_handover().await.unwrap();
 
             assert_eq!(handed_over.unwritten_len(), 0);
-            assert!(handed_over.rules.is_empty());
         });
     }
 
@@ -4436,8 +4122,8 @@ mod tests {
         });
     }
 
-    /// A rule whose addition the bus refused is not with the bus, so the hand-over neither carries
-    /// it over nor leaves a call that removes it.
+    /// A rule whose addition the bus refused is not with the bus, so the hand-over leaves no call
+    /// that removes it.
     #[test]
     #[timeout(15000)]
     fn a_rule_whose_addition_was_refused_is_not_removed() {
@@ -4471,7 +4157,6 @@ mod tests {
 
             let handover = conn.take_handover().await.unwrap();
 
-            assert!(handover.rules.is_empty(), "{:?}", handover.rules);
             assert_eq!(handover.unwritten.kept.len(), 0);
         });
     }
@@ -4524,8 +4209,8 @@ mod tests {
     }
 
     /// A rule whose removal failed, and that a stream is made for again, is added at the bus
-    /// again, as the bus may not have it, and a hand-over carries it over, with each time that the
-    /// bus may have it.
+    /// again, as the bus may not have it, and a hand-over removes it as many times as the bus may
+    /// have it.
     #[test]
     #[timeout(15000)]
     fn a_rule_whose_removal_failed_is_added_again_for_a_new_stream() {
@@ -4564,443 +4249,24 @@ mod tests {
                 let _stream = stream.unwrap();
                 let handover = conn.take_handover().await.unwrap();
 
-                let [held] = &handover.rules[..] else {
-                    panic!("{error}: {} rules carried over", handover.rules.len());
-                };
-                assert_eq!(held.rule, OwnedMatchRule::from(signals()), "{error}");
-                assert_eq!(held.times, times, "{error}");
-                assert_eq!(handover.unwritten.kept.len(), 0, "{error}");
+                let kept: Vec<Message> = handover.unwritten.kept.iter().cloned().collect();
+                assert_eq!(kept.len(), times, "{error}");
+                for removal in &kept {
+                    assert_eq!(removal.header().member().unwrap(), "RemoveMatch", "{error}");
+                    assert_eq!(
+                        removal.body().deserialize::<String>().unwrap(),
+                        signals().to_string(),
+                        "{error}"
+                    );
+                }
             }
         });
     }
 
-    /// A rule that the connection took over, and that no stream took, is removed by the next
-    /// hand-over, as many times as the bus may have it, rather than carried over again.
-    #[test]
-    #[timeout(15000)]
-    fn a_rule_that_no_stream_took_over_is_removed_by_the_next_hand_over() {
-        under_every_runtime(|runtime| async move {
-            let (_bus, ours) = over_a_socket_pair(&runtime).await;
-            let mut handover = handover(HandoverSocket::UnixStream(ours), false);
-            handover.rules = vec![HeldRule {
-                rule: signals().into(),
-                times: 2,
-                capacity: DEFAULT_MAX_QUEUED,
-            }];
-            let conn = Builder::handover(handover)
-                .on_runtime(&runtime)
-                .build()
-                .await
-                .unwrap();
-
-            let handover = conn.take_handover().await.unwrap();
-
-            assert!(handover.rules.is_empty());
-            let kept: Vec<Message> = handover.unwritten.kept.iter().cloned().collect();
-            assert_eq!(kept.len(), 2);
-            for removal in &kept {
-                let header = removal.header();
-                assert_eq!(removal.message_type(), Type::MethodCall);
-                assert_eq!(header.destination().unwrap(), "org.freedesktop.DBus");
-                assert_eq!(header.path().unwrap(), "/org/freedesktop/DBus");
-                assert_eq!(header.interface().unwrap(), "org.freedesktop.DBus");
-                assert_eq!(header.member().unwrap(), "RemoveMatch");
-                assert!(
-                    removal
-                        .primary_header()
-                        .flags()
-                        .contains(Flags::NO_REPLY_EXPECTED)
-                );
-                assert_eq!(
-                    removal.body().deserialize::<String>().unwrap(),
-                    signals().to_string()
-                );
-            }
-        });
-    }
-
-    /// The queue of a rule that the connection took over holds the latest of the signals for it,
-    /// as many as it has room for, until a stream for the rule takes them, and doesn't hold the
-    /// reader up meanwhile, so the connection reads on.
-    #[test]
-    #[timeout(15000)]
-    fn the_queue_of_a_rule_taken_over_holds_its_latest_signals() {
-        under_every_runtime(|runtime| async move {
-            let (mut bus, ours) = over_a_socket_pair(&runtime).await;
-            let bus_conn = Connection::from(&bus);
-            let mut handover = handover(HandoverSocket::UnixStream(ours), false);
-            handover.rules = vec![HeldRule {
-                rule: signals().into(),
-                times: 1,
-                capacity: NonZeroUsize::new(2).unwrap(),
-            }];
-            let conn = Builder::handover(handover)
-                .on_runtime(&runtime)
-                .build()
-                .await
-                .unwrap();
-            for n in 1..=5 {
-                bus_conn.send(&signal(n)).await.unwrap();
-            }
-            // The reply comes in after the signals.
-            ping(&conn, &mut bus, answer).await;
-
-            let mut signals_stream = MessageStream::for_match_rule(signals(), &conn, None)
-                .await
-                .unwrap();
-            let received = signals_stream.next().await.unwrap().unwrap();
-            assert_eq!(received.body().deserialize::<u32>().unwrap(), 4);
-            bus_conn.send(&signal(6)).await.unwrap();
-
-            for expected in 5..=6 {
-                let received = signals_stream.next().await.unwrap().unwrap();
-                assert_eq!(received.body().deserialize::<u32>().unwrap(), expected);
-            }
-        });
-    }
-
-    /// The stream that takes the queue of a rule that the connection took over doesn't hold the
-    /// reader up before it has caught up with the signals held for it: the queue lets go of the
-    /// oldest of them once it's full, so a call made before the stream is read gets its reply.
-    /// Once it has caught up, the queue holds the reader up when it's full, as any other does.
-    #[test]
-    #[timeout(15000)]
-    fn a_stream_lets_the_oldest_signals_held_for_it_go_until_it_caught_up() {
-        under_every_runtime(|runtime| async move {
-            let (mut bus, ours) = over_a_socket_pair(&runtime).await;
-            let bus_conn = Connection::from(&bus);
-            let mut handover = handover(HandoverSocket::UnixStream(ours), false);
-            handover.rules = vec![HeldRule {
-                rule: signals().into(),
-                times: 1,
-                capacity: NonZeroUsize::new(2).unwrap(),
-            }];
-            let conn = Builder::handover(handover)
-                .on_runtime(&runtime)
-                .build()
-                .await
-                .unwrap();
-            for n in 1..=2 {
-                bus_conn.send(&signal(n)).await.unwrap();
-            }
-            // The reply comes in after the signals.
-            ping(&conn, &mut bus, answer).await;
-            let mut signals_stream = MessageStream::for_match_rule(signals(), &conn, None)
-                .await
-                .unwrap();
-
-            // A signal comes in for the full queue, and the program calls the bus before it reads
-            // the stream.
-            bus_conn.send(&signal(3)).await.unwrap();
-            ping(&conn, &mut bus, answer).await;
-
-            for expected in 2..=3 {
-                let received = signals_stream.next().await.unwrap().unwrap();
-                assert_eq!(received.body().deserialize::<u32>().unwrap(), expected);
-            }
-            // The stream caught up with the queue as it took the last signal off it.
-            let lets_go = conn.inner.subscriptions.lock().await[&OwnedMatchRule::from(signals())]
-                .1
-                .overflow();
-            assert!(!lets_go, "the queue still lets go of its oldest signals");
-            let next = futures_lite::future::poll_once(signals_stream.next()).await;
-            assert!(next.is_none(), "{next:?}");
-        });
-    }
-
-    /// A stream that takes the queue of a rule that the connection took over, and finds no signal
-    /// held for it there, has caught up with the queue at once: from then on, the queue holds the
-    /// reader up when it's full, as any other does.
-    #[test]
-    #[timeout(15000)]
-    fn a_stream_that_finds_no_signal_held_for_it_has_caught_up() {
-        under_every_runtime(|runtime| async move {
-            // The bus's end of the socket, which the connection reads from as long as it's open.
-            let (_bus, ours) = over_a_socket_pair(&runtime).await;
-            let mut handover = handover(HandoverSocket::UnixStream(ours), false);
-            handover.rules = vec![HeldRule {
-                rule: signals().into(),
-                times: 1,
-                capacity: NonZeroUsize::new(2).unwrap(),
-            }];
-            let conn = Builder::handover(handover)
-                .on_runtime(&runtime)
-                .build()
-                .await
-                .unwrap();
-            let mut signals_stream = MessageStream::for_match_rule(signals(), &conn, None)
-                .await
-                .unwrap();
-
-            let next = futures_lite::future::poll_once(signals_stream.next()).await;
-            assert!(next.is_none(), "{next:?}");
-            let lets_go = conn.inner.subscriptions.lock().await[&OwnedMatchRule::from(signals())]
-                .1
-                .overflow();
-            assert!(!lets_go, "the queue still lets go of its oldest signals");
-        });
-    }
-
-    /// A stream that goes takes the signals that only it had yet to take with it, which can leave
-    /// the other streams for a rule that the connection took over caught up with its queue: from
-    /// then on, the queue holds the reader up when it's full, as any other does.
-    #[test]
-    #[timeout(15000)]
-    fn a_stream_that_goes_leaves_the_others_caught_up() {
-        under_every_runtime(|runtime| async move {
-            let (mut bus, ours) = over_a_socket_pair(&runtime).await;
-            let bus_conn = Connection::from(&bus);
-            let mut handover = handover(HandoverSocket::UnixStream(ours), false);
-            handover.rules = vec![HeldRule {
-                rule: signals().into(),
-                times: 1,
-                capacity: NonZeroUsize::new(2).unwrap(),
-            }];
-            let conn = Builder::handover(handover)
-                .on_runtime(&runtime)
-                .build()
-                .await
-                .unwrap();
-            bus_conn.send(&signal(1)).await.unwrap();
-            // The reply comes in after the signal.
-            ping(&conn, &mut bus, answer).await;
-            // The first stream takes the queue, with the signal held for it, and the second one
-            // gets only the signals after it.
-            let first = MessageStream::for_match_rule(signals(), &conn, None)
-                .await
-                .unwrap();
-            let mut second = MessageStream::for_match_rule(signals(), &conn, None)
-                .await
-                .unwrap();
-            bus_conn.send(&signal(2)).await.unwrap();
-
-            let received = second.next().await.unwrap().unwrap();
-            assert_eq!(received.body().deserialize::<u32>().unwrap(), 2);
-            first.async_drop().await;
-            let lets_go = conn.inner.subscriptions.lock().await[&OwnedMatchRule::from(signals())]
-                .1
-                .overflow();
-            assert!(!lets_go, "the queue still lets go of its oldest signals");
-        });
-    }
-
-    /// The signal stream of a proxy to a well-known name whose rules the connection took over
-    /// yields the signals held for it of the connection that owns the name as the stream is made,
-    /// and leaves out those of an owner that lost the name since the hand-over.
-    #[cfg(feature = "proxy")]
-    #[test]
-    #[timeout(15000)]
-    fn a_proxy_yields_the_held_signals_of_the_owner_of_its_name() {
-        under_every_runtime(|runtime| async move {
-            let (mut bus, ours) = over_a_socket_pair(&runtime).await;
-            let bus_conn = Connection::from(&bus);
-            let name = WellKnownName::from_static_str_unchecked("org.zbus.Owned");
-            // The rules of the stream of the proxy for its signal, and of its watch of the owner of
-            // its name.
-            let signal_rule: OwnedMatchRule = MatchRule::builder()
-                .msg_type(Type::Signal)
-                .sender(name.as_str())
-                .path(PATH)
-                .interface(INTERFACE)
-                .member("Test")
-                .build()
-                .unwrap()
-                .to_owned()
-                .into();
-            let owner_rule: OwnedMatchRule = MatchRule::builder()
-                .msg_type(Type::Signal)
-                .sender("org.freedesktop.DBus")
-                .path("/org/freedesktop/DBus")
-                .interface("org.freedesktop.DBus")
-                .member("NameOwnerChanged")
-                .arg(0, name.as_str())
-                .build()
-                .unwrap()
-                .to_owned()
-                .into();
-            let mut handover = handover(HandoverSocket::UnixStream(ours), false);
-            handover.rules = [signal_rule, owner_rule]
-                .into_iter()
-                .map(|rule| HeldRule {
-                    rule,
-                    times: 1,
-                    capacity: DEFAULT_MAX_QUEUED,
-                })
-                .collect();
-            let conn = Builder::handover(handover)
-                .on_runtime(&runtime)
-                .build()
-                .await
-                .unwrap();
-            let signal_from = |sender: &str, n: u32| {
-                Message::signal(PATH, INTERFACE, "Test")
-                    .sender(sender)
-                    .build(&n)
-                    .unwrap()
-            };
-            // The owner of the name sent a signal, then lost the name to another, which sent one
-            // too.
-            bus_conn.send(&signal_from(":1.1", 1)).await.unwrap();
-            let owner_changed = Message::signal(
-                "/org/freedesktop/DBus",
-                "org.freedesktop.DBus",
-                "NameOwnerChanged",
-            )
-            .sender("org.freedesktop.DBus")
-            .build(&(name.as_str(), ":1.1", ":1.2"))
-            .unwrap();
-            bus_conn.send(&owner_changed).await.unwrap();
-            bus_conn.send(&signal_from(":1.2", 2)).await.unwrap();
-            // The reply comes in after the signals.
-            ping(&conn, &mut bus, answer).await;
-
-            let proxy = crate::Proxy::new(&conn, name.as_str(), PATH, INTERFACE)
-                .await
-                .unwrap();
-            // The bus has both rules already, so the one call is that for the owner of the name.
-            let (stream, _) = futures_util::future::join(proxy.receive_signal("Test"), async {
-                let call = bus.next().await.unwrap().unwrap();
-                assert_eq!(call.header().member().unwrap(), "GetNameOwner");
-                bus_conn.reply(&call.header(), &":1.2").await.unwrap();
-            })
-            .await;
-            let mut stream = stream.unwrap();
-            bus_conn.send(&signal_from(":1.2", 3)).await.unwrap();
-
-            for expected in 2..=3 {
-                let received = stream.next().await.unwrap();
-                assert_eq!(received.body().deserialize::<u32>().unwrap(), expected);
-            }
-        });
-    }
-
-    /// A rule goes on with as much room as the queue of its streams has at the hand-over, as a
-    /// stream of its own made it too, so the queue of the connection that takes over holds as many
-    /// signals.
-    #[test]
-    #[timeout(15000)]
-    fn a_rule_goes_on_with_the_room_that_its_streams_made() {
-        under_every_runtime(|runtime| async move {
-            let (mut bus, ours) = over_a_socket_pair(&runtime).await;
-            let bus_conn = Connection::from(&bus);
-            let conn = Builder::handover(handover(HandoverSocket::UnixStream(ours), false))
-                .on_runtime(&runtime)
-                .build()
-                .await
-                .unwrap();
-            let (stream, _) = futures_util::future::join(
-                MessageStream::for_match_rule(signals(), &conn, Some(NonZeroUsize::MIN)),
-                answer(&mut bus, "AddMatch"),
-            )
-            .await;
-            let mut stream = stream.unwrap();
-            let two = NonZeroUsize::new(2).unwrap();
-            stream.set_max_queued(two);
-
-            let handover = conn.take_handover().await.unwrap();
-            assert_eq!(handover.rules[0].capacity, two);
-            for n in 1..=2 {
-                bus_conn.send(&signal(n)).await.unwrap();
-            }
-            let conn = Builder::handover(handover)
-                .on_runtime(&runtime)
-                .build()
-                .await
-                .unwrap();
-            // The reply comes in after the signals.
-            ping(&conn, &mut bus, answer).await;
-            let mut signals_stream = MessageStream::for_match_rule(signals(), &conn, None)
-                .await
-                .unwrap();
-
-            for expected in 1..=2 {
-                let received = signals_stream.next().await.unwrap().unwrap();
-                assert_eq!(received.body().deserialize::<u32>().unwrap(), expected);
-            }
-        });
-    }
-
-    /// A stream that takes the queue of a rule that the connection took over gets the room that it
-    /// asks for, where that is more than the queue had, and the queue keeps its room otherwise.
-    #[test]
-    #[timeout(15000)]
-    fn a_stream_that_takes_a_queue_over_gets_the_room_that_it_asks_for() {
-        under_every_runtime(|runtime| async move {
-            let two = NonZeroUsize::new(2).unwrap();
-            let four = NonZeroUsize::new(4).unwrap();
-            for (asked, room) in [
-                (None, two),
-                (Some(NonZeroUsize::MIN), two),
-                (Some(four), four),
-            ] {
-                let (_bus, ours) = over_a_socket_pair(&runtime).await;
-                let mut handover = handover(HandoverSocket::UnixStream(ours), false);
-                handover.rules = vec![HeldRule {
-                    rule: signals().into(),
-                    times: 1,
-                    capacity: two,
-                }];
-                let conn = Builder::handover(handover)
-                    .on_runtime(&runtime)
-                    .build()
-                    .await
-                    .unwrap();
-
-                let stream = MessageStream::for_match_rule(signals(), &conn, asked)
-                    .await
-                    .unwrap();
-
-                assert_eq!(stream.max_queued(), room, "{asked:?}");
-            }
-        });
-    }
-
-    /// A rule that the bus may have more than once goes on all the same, and is removed once as
-    /// its stream lets go of it, while the next hand-over removes it as many times as the bus may
-    /// still have it.
-    #[test]
-    #[timeout(15000)]
-    fn a_rule_taken_over_with_spares_is_removed_as_often_once_let_go_of() {
-        under_every_runtime(|runtime| async move {
-            let (mut bus, ours) = over_a_socket_pair(&runtime).await;
-            let bus_conn = Connection::from(&bus);
-            let mut handover = handover(HandoverSocket::UnixStream(ours), false);
-            handover.rules = vec![HeldRule {
-                rule: signals().into(),
-                times: 2,
-                capacity: DEFAULT_MAX_QUEUED,
-            }];
-            let conn = Builder::handover(handover)
-                .on_runtime(&runtime)
-                .build()
-                .await
-                .unwrap();
-            let mut signals_stream = MessageStream::for_match_rule(signals(), &conn, None)
-                .await
-                .unwrap();
-            bus_conn.send(&signal(1)).await.unwrap();
-            let received = signals_stream.next().await.unwrap().unwrap();
-            assert_eq!(received.body().deserialize::<u32>().unwrap(), 1);
-
-            futures_util::future::join(
-                signals_stream.async_drop(),
-                answer(&mut bus, "RemoveMatch"),
-            )
-            .await;
-            let handover = conn.take_handover().await.unwrap();
-
-            assert!(handover.rules.is_empty());
-            let kept: Vec<Message> = handover.unwritten.kept.iter().cloned().collect();
-            let [removal] = &kept[..] else {
-                panic!("{} messages left to send", kept.len());
-            };
-            assert_eq!(removal.header().member().unwrap(), "RemoveMatch");
-        });
-    }
-
-    /// When a connection takes over the match rule of the `NameLost` signals of a name, the reply
-    /// to its request for the name supersedes such a signal that came in before it, so the
-    /// connection keeps the name, until a later one.
+    /// The reply to a request for a name supersedes a `NameLost` signal of the name that came in
+    /// before it, so the connection keeps the name, until a later one. A hand-over, which waits for
+    /// the task that watches the name to take the signal in, holds the name as owned, and the
+    /// connection that takes over lets go of it on the later one.
     #[test]
     #[timeout(15000)]
     fn a_name_lost_before_the_reply_to_its_request_is_kept() {
@@ -5008,30 +4274,25 @@ mod tests {
             let (mut bus, ours) = over_a_socket_pair(&runtime).await;
             let bus_conn = Connection::from(&bus);
             let name = WellKnownName::from_static_str_unchecked("org.zbus.Kept");
-            let lost = name_rule("NameLost", &name);
-            let mut handover = handover(HandoverSocket::UnixStream(ours), false);
-            handover.rules = vec![HeldRule {
-                rule: lost.clone(),
-                times: 1,
-                capacity: DEFAULT_MAX_QUEUED,
-            }];
-            // The bus told the connection that was handed over that it lost the name.
-            bus_conn
-                .send(&name_signal("NameLost", &name))
-                .await
-                .unwrap();
 
             let (conn, _) = futures_util::future::join(
-                Builder::handover(handover)
+                Builder::handover(handover(HandoverSocket::UnixStream(ours), false))
                     .on_runtime(&runtime)
                     .name(name.clone())
                     .allow_name_replacements(true)
                     .build(),
                 async {
                     // The build asks not to queue for the name, so it watches it through the rule
-                    // of its `NameLost` signals alone, which it took over.
-                    let request = bus.next().await.unwrap().unwrap();
+                    // of its `NameLost` signals alone.
+                    answer(&mut bus, "AddMatch").await;
+                    let request = next_call(&mut bus).await;
                     assert_eq!(request.header().member().unwrap(), "RequestName");
+                    // The bus tells the connection that it lost the name, as of an ownership that
+                    // the reply supersedes.
+                    bus_conn
+                        .send(&name_signal("NameLost", &name))
+                        .await
+                        .unwrap();
                     bus_conn
                         .reply(&request.header(), &(RequestNameReply::AlreadyOwner as u32))
                         .await
@@ -5039,14 +4300,19 @@ mod tests {
                 },
             )
             .await;
-            let conn = conn.unwrap();
-            taken_in(&conn, &mut bus, &lost, answer).await;
-            assert_eq!(
-                conn.name_status(&name).await,
-                Some(NameStatus::Owner),
-                "the name was let go of"
-            );
+            let handover = conn.unwrap().take_handover().await.unwrap();
+            let held = HeldName {
+                name: name.clone(),
+                flags: RequestNameFlags::default(),
+                status: NameStatus::Owner,
+            };
+            assert_eq!(handover.names, [held], "the name was let go of");
 
+            let conn = Builder::handover(handover)
+                .on_runtime(&runtime)
+                .build()
+                .await
+                .unwrap();
             bus_conn
                 .send(&name_signal("NameLost", &name))
                 .await
@@ -5059,9 +4325,11 @@ mod tests {
         });
     }
 
-    /// When a connection takes over the match rule of the `NameAcquired` signals of a name, the
-    /// reply to its request for the name supersedes such a signal that came in before it, so the
-    /// connection stays in the queue for the name, until a later one.
+    /// The reply to a request for a name supersedes a `NameAcquired` signal of the name that came
+    /// in before it, so the connection stays in the queue for the name, until a later one. A
+    /// hand-over, which waits for the task that watches the name to take the signal in, holds the
+    /// name as one that the connection waits in the queue of, and the connection that takes over
+    /// owns it on the later one.
     #[test]
     #[timeout(15000)]
     fn a_name_acquired_before_the_reply_to_its_request_is_left_out() {
@@ -5069,19 +4337,7 @@ mod tests {
             let (mut bus, ours) = over_a_socket_pair(&runtime).await;
             let bus_conn = Connection::from(&bus);
             let name = WellKnownName::from_static_str_unchecked("org.zbus.Queued");
-            let acquired = name_rule("NameAcquired", &name);
-            let mut handover = handover(HandoverSocket::UnixStream(ours), false);
-            handover.rules = vec![HeldRule {
-                rule: acquired.clone(),
-                times: 1,
-                capacity: DEFAULT_MAX_QUEUED,
-            }];
-            // The bus told the connection that was handed over that it acquired the name.
-            bus_conn
-                .send(&name_signal("NameAcquired", &name))
-                .await
-                .unwrap();
-            let conn = Builder::handover(handover)
+            let conn = Builder::handover(handover(HandoverSocket::UnixStream(ours), false))
                 .on_runtime(&runtime)
                 .build()
                 .await
@@ -5089,12 +4345,19 @@ mod tests {
 
             // A request that may wait in the queue for the name, which that of a build never does,
             // and that lets no other connection take the name, so the connection watches it
-            // through the rule of its `NameAcquired` signals alone, which it took over.
+            // through the rule of its `NameAcquired` signals alone.
             let (requested, _) = futures_util::future::join(
                 conn.request_name_with_flags(name.clone(), RequestNameFlags::empty()),
                 async {
-                    let request = bus.next().await.unwrap().unwrap();
+                    answer(&mut bus, "AddMatch").await;
+                    let request = next_call(&mut bus).await;
                     assert_eq!(request.header().member().unwrap(), "RequestName");
+                    // The bus tells the connection that it acquired the name, as of an ownership
+                    // that the reply supersedes.
+                    bus_conn
+                        .send(&name_signal("NameAcquired", &name))
+                        .await
+                        .unwrap();
                     bus_conn
                         .reply(&request.header(), &(RequestNameReply::InQueue as u32))
                         .await
@@ -5103,13 +4366,19 @@ mod tests {
             )
             .await;
             assert_eq!(requested.unwrap(), RequestNameReply::InQueue);
-            taken_in(&conn, &mut bus, &acquired, answer).await;
-            assert_eq!(
-                conn.name_status(&name).await,
-                Some(NameStatus::Queued),
-                "the name was taken for acquired"
-            );
+            let handover = conn.take_handover().await.unwrap();
+            let held = HeldName {
+                name: name.clone(),
+                flags: RequestNameFlags::empty(),
+                status: NameStatus::Queued,
+            };
+            assert_eq!(handover.names, [held], "the name was taken for acquired");
 
+            let conn = Builder::handover(handover)
+                .on_runtime(&runtime)
+                .build()
+                .await
+                .unwrap();
             bus_conn
                 .send(&name_signal("NameAcquired", &name))
                 .await
@@ -5117,73 +4386,6 @@ mod tests {
 
             // The task takes this one in, and the connection owns the name.
             while conn.name_status(&name).await != Some(NameStatus::Owner) {
-                ping(&conn, &mut bus, answer).await;
-            }
-        });
-    }
-
-    /// The queues of the signals of a name that the connection took over, with room for one signal
-    /// each and full, hold up no reply to the request for the name, though the bus sends another
-    /// `NameAcquired` just before it. The connection owns the name once the reply comes in, and
-    /// goes by the signals that come in after it.
-    #[test]
-    #[timeout(15000)]
-    fn full_queues_of_the_signals_of_a_name_hold_up_no_request_for_it() {
-        under_every_runtime(|runtime| async move {
-            let (mut bus, ours) = over_a_socket_pair(&runtime).await;
-            let bus_conn = Connection::from(&bus);
-            let name = WellKnownName::from_static_str_unchecked("org.zbus.Regained");
-            let lost = name_rule("NameLost", &name);
-            let mut handover = handover(HandoverSocket::UnixStream(ours), false);
-            handover.rules = [name_rule("NameAcquired", &name), lost.clone()]
-                .into_iter()
-                .map(|rule| HeldRule {
-                    rule,
-                    times: 1,
-                    capacity: NonZeroUsize::MIN,
-                })
-                .collect();
-            // The connection that was handed over acquired the name since, and lost it again.
-            for member in ["NameAcquired", "NameLost"] {
-                bus_conn.send(&name_signal(member, &name)).await.unwrap();
-            }
-
-            let (conn, _) = futures_util::future::join(
-                Builder::handover(handover)
-                    .on_runtime(&runtime)
-                    .name(name.clone())
-                    .allow_name_replacements(true)
-                    .build(),
-                async {
-                    // The bus has both rules already, so the connection only requests the name.
-                    let request = bus.next().await.unwrap().unwrap();
-                    assert_eq!(request.header().member().unwrap(), "RequestName");
-                    bus_conn
-                        .send(&name_signal("NameAcquired", &name))
-                        .await
-                        .unwrap();
-                    bus_conn
-                        .reply(&request.header(), &(RequestNameReply::PrimaryOwner as u32))
-                        .await
-                        .unwrap();
-                },
-            )
-            .await;
-            let conn = conn.unwrap();
-            taken_in(&conn, &mut bus, &lost, answer).await;
-            assert_eq!(
-                conn.name_status(&name).await,
-                Some(NameStatus::Owner),
-                "the name was let go of"
-            );
-
-            bus_conn
-                .send(&name_signal("NameLost", &name))
-                .await
-                .unwrap();
-
-            // The task takes this one in, and lets go of the name.
-            while conn.inner.registered_names.lock().await.contains_key(&name) {
                 ping(&conn, &mut bus, answer).await;
             }
         });
@@ -5253,7 +4455,6 @@ mod tests {
                 flags: RequestNameFlags::default(),
                 status: NameStatus::Owner,
             }];
-            handover.rules = rules_of(&handover.names);
 
             let conn = Builder::handover(handover)
                 .on_runtime(&runtime)
@@ -5304,10 +4505,98 @@ mod tests {
         });
     }
 
+    /// A connection that took over a name counts the match rules that it watches the name through
+    /// as ones that the bus has, which the hand-over that it took over added back, so a hand-over
+    /// of it removes them in turn, then adds them back, as that one did.
+    #[test]
+    #[timeout(15000)]
+    fn a_name_taken_over_has_its_rules_removed_and_added_back_by_the_next_hand_over() {
+        under_every_runtime(|runtime| async move {
+            let (_bus, ours) = over_a_socket_pair(&runtime).await;
+            let name = WellKnownName::from_static_str_unchecked("org.zbus.Kept");
+            // Watched through the rules of both its `NameAcquired` and its `NameLost` signals.
+            let held = HeldName {
+                name: name.clone(),
+                flags: RequestNameFlags::ALLOW_REPLACEMENT,
+                status: NameStatus::Owner,
+            };
+            let mut handover = handover(HandoverSocket::UnixStream(ours), false);
+            handover.names = vec![held.clone()];
+            let conn = Builder::handover(handover)
+                .on_runtime(&runtime)
+                .build()
+                .await
+                .unwrap();
+
+            let handover = conn.take_handover().await.unwrap();
+
+            let mut rules =
+                ["NameAcquired", "NameLost"].map(|member| name_rule(member, &name).to_string());
+            rules.sort();
+            let rules = rules.to_vec();
+            assert_eq!(rule_calls(&handover), (rules.clone(), rules));
+            assert_eq!(handover.names, [held]);
+        });
+    }
+
+    /// A connection that took over a name, and that loses it, removes the match rule that it
+    /// watched the name through, as it does that of a name that it requested, and waits for the
+    /// bus to answer, so a hand-over of it then has no rule to remove, nor any to add back.
+    #[test]
+    #[timeout(15000)]
+    fn a_name_taken_over_and_lost_has_its_rule_removed() {
+        under_every_runtime(|runtime| async move {
+            let (mut bus, ours) = over_a_socket_pair(&runtime).await;
+            let bus_conn = Connection::from(&bus);
+            let name = WellKnownName::from_static_str_unchecked("org.zbus.Lost");
+            let lost = name_rule("NameLost", &name);
+            let mut handover = handover(HandoverSocket::UnixStream(ours), false);
+            handover.names = vec![HeldName {
+                name: name.clone(),
+                flags: RequestNameFlags::default(),
+                status: NameStatus::Owner,
+            }];
+            let conn = Builder::handover(handover)
+                .on_runtime(&runtime)
+                .build()
+                .await
+                .unwrap();
+
+            // Another connection replaced it.
+            bus_conn
+                .send(&name_signal("NameLost", &name))
+                .await
+                .unwrap();
+
+            // The first call that the bus gets is the one that removes the rule, which expects a
+            // reply.
+            let removal = bus.next().await.unwrap().unwrap();
+            assert_eq!(removal.header().member().unwrap(), "RemoveMatch");
+            assert!(
+                !removal
+                    .primary_header()
+                    .flags()
+                    .contains(Flags::NO_REPLY_EXPECTED)
+            );
+            assert_eq!(
+                removal.body().deserialize::<String>().unwrap(),
+                lost.to_string()
+            );
+            bus_conn.reply(&removal.header(), &()).await.unwrap();
+            // The removal holds the lock until the reply is taken in.
+            assert!(!conn.inner.subscriptions.lock().await.contains_key(&lost));
+
+            let handover = conn.take_handover().await.unwrap();
+
+            assert_eq!(rule_calls(&handover), (vec![], vec![]));
+            assert_eq!(handover.names, []);
+        });
+    }
+
     /// A name that the connection that was handed over owned, that it requested with
     /// `DO_NOT_QUEUE`, as a build does, and that it lost since the hand-over, stays lost: the
-    /// connection that takes over goes by the `NameLost` signal that the rule that it took over
-    /// held, and doesn't request the name again, though its builder names it.
+    /// connection that takes over goes by the `NameLost` signal of the name that comes in, and
+    /// doesn't request the name again, though its builder names it.
     #[test]
     #[timeout(15000)]
     fn a_name_lost_since_the_hand_over_stays_lost() {
@@ -5321,7 +4610,6 @@ mod tests {
                 flags: RequestNameFlags::default(),
                 status: NameStatus::Owner,
             }];
-            handover.rules = rules_of(&handover.names);
             // Another connection replaced it.
             bus_conn
                 .send(&name_signal("NameLost", &name))
@@ -5345,8 +4633,8 @@ mod tests {
     /// A name that the connection that was handed over owned, that it requested without
     /// `DO_NOT_QUEUE`, and that it lost since the hand-over, is one that the connection that takes
     /// over waits in the queue of, as the bus put it back there, and that it owns again once the
-    /// bus gives it back: it goes by the signals that the rules that it took over held. The build
-    /// doesn't request the name, though its builder names it.
+    /// bus gives it back: it goes by the signals of the name that come in. The build doesn't
+    /// request the name, though its builder names it.
     #[test]
     #[timeout(15000)]
     fn a_name_lost_since_the_hand_over_without_do_not_queue_waits_in_its_queue() {
@@ -5360,7 +4648,6 @@ mod tests {
                 flags: RequestNameFlags::ALLOW_REPLACEMENT,
                 status: NameStatus::Owner,
             }];
-            handover.rules = rules_of(&handover.names);
             // Another connection replaced it.
             bus_conn
                 .send(&name_signal("NameLost", &name))
@@ -5393,9 +4680,9 @@ mod tests {
 
     /// A name that the connection that was handed over waited in the queue of, and that it
     /// acquired since the hand-over, is owned by the connection that takes over, which goes by the
-    /// `NameAcquired` signal that the rule that it took over held, and by the signals that come in
-    /// after it: a `NameLost` one puts it back in the queue of the name, which it was requested
-    /// into, and a `NameAcquired` one gives it the name again.
+    /// `NameAcquired` signal of the name that comes in, and by those that come in after it: a
+    /// `NameLost` one puts it back in the queue of the name, which it was requested into, and a
+    /// `NameAcquired` one gives it the name again.
     #[test]
     #[timeout(15000)]
     fn a_name_acquired_since_the_hand_over_is_owned() {
@@ -5409,14 +4696,6 @@ mod tests {
                 flags: RequestNameFlags::ALLOW_REPLACEMENT,
                 status: NameStatus::Queued,
             }];
-            handover.rules = ["NameAcquired", "NameLost"]
-                .into_iter()
-                .map(|member| HeldRule {
-                    rule: name_rule(member, &name),
-                    times: 1,
-                    capacity: DEFAULT_MAX_QUEUED,
-                })
-                .collect();
             // The connection got to the head of the queue.
             bus_conn
                 .send(&name_signal("NameAcquired", &name))
@@ -5467,7 +4746,6 @@ mod tests {
                 flags,
                 status: NameStatus::Requeued,
             }];
-            handover.rules = rules_of(&handover.names);
 
             let conn = Builder::handover(handover)
                 .on_runtime(&runtime)
@@ -5477,7 +4755,8 @@ mod tests {
 
             assert_eq!(conn.name_status(&name).await, Some(NameStatus::Requeued));
             let replacing = flags | RequestNameFlags::REPLACE_EXISTING;
-            // The bus has the rules of the name already, so it gets the request alone.
+            // The connection watches the name through the rules of its signals already, so the
+            // bus gets the request alone.
             let (requested, _) = futures_util::future::join(
                 conn.request_name_with_flags(name.clone(), replacing),
                 answer_request(&mut bus, RequestNameReply::PrimaryOwner),
@@ -5541,13 +4820,13 @@ mod tests {
             flags: queueing,
             status: NameStatus::Requeued,
         }];
-        handover.rules = rules_of(&handover.names);
         let conn = Builder::handover(handover)
             .on_runtime(&runtime)
             .build()
             .await
             .unwrap();
-        // The bus has the rules of the name already, so it gets the request alone.
+        // The connection watches the name through the rules of its signals already, so the bus
+        // gets the request alone.
         let mut requesting = Box::pin(conn.request_name_with_flags(name.clone(), flags));
         let futures_util::future::Either::Right((request, _)) =
             futures_util::future::select(requesting.as_mut(), bus.next()).await
@@ -5578,7 +4857,12 @@ mod tests {
                         .await
                         .unwrap()
                 },
-                answer_request(&mut bus, RequestNameReply::PrimaryOwner),
+                async {
+                    // The build watches the name through the rule of its `NameLost` signals,
+                    // which it adds afresh, as it requests a name that it doesn't have.
+                    answer(&mut bus, "AddMatch").await;
+                    answer_request(&mut bus, RequestNameReply::PrimaryOwner).await;
+                },
             )
             .await;
             assert_eq!(next.name_status(&name).await, Some(NameStatus::Owner));
@@ -5603,33 +4887,6 @@ mod tests {
             requesting.await.is_err(),
             "the request of the name succeeded"
         );
-    }
-
-    /// A build that takes over a name fails where the hand-over doesn't hold the rule of a signal
-    /// that the name is watched through, as no record of one does, rather than add the rule at the
-    /// bus and wait for an answer that no reader takes in yet.
-    #[test]
-    #[timeout(15000)]
-    fn a_name_taken_over_without_its_rule_fails_the_build() {
-        under_every_runtime(|runtime| async move {
-            let (_bus, ours) = over_a_socket_pair(&runtime).await;
-            let mut handover = handover(HandoverSocket::UnixStream(ours), false);
-            handover.names = vec![HeldName {
-                name: WellKnownName::from_static_str_unchecked("org.zbus.Unwatched"),
-                flags: RequestNameFlags::default(),
-                status: NameStatus::Owner,
-            }];
-
-            let built = Builder::handover(handover)
-                .on_runtime(&runtime)
-                .build()
-                .await;
-
-            let Err(Error::InputOutput(e)) = &built else {
-                panic!("a name was taken over without its rule: {built:?}");
-            };
-            assert_eq!(e.kind(), ErrorKind::InvalidData, "{e}");
-        });
     }
 
     /// A hand-over waits for no request for a name that waits for the bus to answer, which its
@@ -5892,14 +5149,15 @@ mod tests {
         });
     }
 
-    /// The hand-over carries the match rules of the signals of a name over while the connection
-    /// watches them, as it stops reading: that of the `NameAcquired` signals while it waits in the
-    /// queue for the name, or may be put back there, and that of the `NameLost` signals while it
-    /// lets another connection take the name from it. A request adds the rule of the `NameAcquired`
-    /// signals unless it asks not to queue, and that of the `NameLost` ones where it lets another
-    /// connection take the name, and the connection removes those of them that it doesn't watch
-    /// the name through, such as those of a name that it didn't get, or let go of, or that nothing
-    /// can take from it, so the hand-over has none of them to remove.
+    /// The hand-over removes the match rules of the signals of a name, as any others, and adds back
+    /// those that the connection watches the name through as it stops reading, for the connection
+    /// that takes over to watch it through: that of the `NameAcquired` signals while it waits in
+    /// the queue for the name, or may be put back there, and that of the `NameLost` signals while
+    /// it lets another connection take the name from it. A request adds the rule of the
+    /// `NameAcquired` signals unless it asks not to queue, and that of the `NameLost` ones where it
+    /// lets another connection take the name, and the connection removes those of them that it
+    /// doesn't watch the name through, such as those of a name that it didn't get, or let go of, or
+    /// that nothing can take from it, so the hand-over has none of them to remove, or to add back.
     #[test]
     #[timeout(15000)]
     fn the_rules_of_a_name_go_on_while_the_connection_watches_it() {
@@ -6005,19 +5263,11 @@ mod tests {
 
                 let handover = conn.take_handover().await.unwrap();
 
-                let kept = &handover.unwritten.kept;
-                assert!(kept.is_empty(), "{case}: {} rules removed", kept.len());
-                let mut held: Vec<String> = handover
-                    .rules
-                    .iter()
-                    .map(|held| {
-                        assert_eq!(held.times, 1, "{case}");
-                        held.rule.to_string()
-                    })
-                    .collect();
-                held.sort();
-                assert_eq!(held, kept_on, "{case}");
-                // So does the name, as the connection has it.
+                // The hand-over removes each rule that the bus has for the connection, those that
+                // it watches the name through among them, then adds back those.
+                kept_on.sort();
+                assert_eq!(rule_calls(&handover), (kept_on.clone(), kept_on), "{case}");
+                // It holds the name, as the connection has it.
                 let has = (!released && reply != taken).then(|| HeldName {
                     name: name.clone(),
                     flags,
@@ -6033,11 +5283,11 @@ mod tests {
     }
 
     /// A stream for the match rule of the `NameLost` signals of a name, made apart from the request
-    /// for the name, has the hand-over carry the rule over, though the connection didn't get the
-    /// name.
+    /// for the name, which the connection didn't get, has the hand-over remove the rule, as it
+    /// removes any other, and add nothing back, as the connection has no name to watch through it.
     #[test]
     #[timeout(15000)]
-    fn a_stream_for_a_rule_of_a_name_has_it_carried_over_without_the_name() {
+    fn a_stream_for_a_rule_of_a_name_has_it_removed_without_the_name() {
         under_every_runtime(|runtime| async move {
             let (mut bus, ours) = over_a_socket_pair(&runtime).await;
             let conn = Builder::handover(handover(HandoverSocket::UnixStream(ours), false))
@@ -6064,12 +5314,69 @@ mod tests {
 
             let handover = conn.take_handover().await.unwrap();
 
-            let [held] = &handover.rules[..] else {
-                panic!("{} rules carried over", handover.rules.len());
+            assert_eq!(rule_calls(&handover), (vec![lost.to_string()], vec![]));
+            assert_eq!(handover.names, []);
+        });
+    }
+
+    /// A signal of a name that comes in during a restart reaches the task that watches the name in
+    /// the connection that takes over, which watches the name through the match rule of the signal
+    /// from the first message that it reads: the hand-over holds a call that removes the rule, as
+    /// any other, then one that adds it back, which the connection that takes over writes ahead of
+    /// anything else, and the bus sends the signal regardless of the rule.
+    #[test]
+    #[timeout(15000)]
+    fn a_signal_of_a_name_during_a_hand_over_reaches_its_watch() {
+        under_every_runtime(|runtime| async move {
+            let (mut bus, ours) = over_a_socket_pair(&runtime).await;
+            let bus_conn = Connection::from(&bus);
+            let conn = Builder::handover(handover(HandoverSocket::UnixStream(ours), false))
+                .on_runtime(&runtime)
+                .build()
+                .await
+                .unwrap();
+            let name = WellKnownName::from_static_str_unchecked("org.zbus.Replaced");
+            let lost = name_rule("NameLost", &name);
+            let (requested, _) =
+                futures_util::future::join(conn.request_name(name.clone()), async {
+                    answer(&mut bus, "AddMatch").await;
+                    answer_request(&mut bus, RequestNameReply::PrimaryOwner).await;
+                })
+                .await;
+            requested.unwrap();
+
+            let handover = conn.take_handover().await.unwrap();
+
+            let rules = vec![lost.to_string()];
+            assert_eq!(rule_calls(&handover), (rules.clone(), rules));
+            let held = HeldName {
+                name: name.clone(),
+                flags: RequestNameFlags::default(),
+                status: NameStatus::Owner,
             };
-            assert_eq!(held.rule, lost);
-            assert_eq!(held.times, 1);
-            assert!(handover.unwritten.kept.is_empty(), "a rule was removed");
+            assert_eq!(handover.names, [held]);
+            let kept: Vec<Message> = handover.unwritten.kept.iter().cloned().collect();
+            // Another connection replaced it.
+            bus_conn
+                .send(&name_signal("NameLost", &name))
+                .await
+                .unwrap();
+            let conn = Builder::handover(handover)
+                .on_runtime(&runtime)
+                .build()
+                .await
+                .unwrap();
+            // What was left to write goes out ahead of anything else.
+            conn.flush().await.unwrap();
+            for call in &kept {
+                let written = bus.next().await.unwrap().unwrap();
+                assert_eq!(&written.data()[..], &call.data()[..]);
+            }
+
+            // The task that watches the name takes the signal in, and lets go of the name.
+            while conn.inner.registered_names.lock().await.contains_key(&name) {
+                ping(&conn, &mut bus, answer).await;
+            }
         });
     }
 
@@ -7655,120 +6962,25 @@ mod tests {
         refused("feature, as not needed", &without_feature);
     }
 
-    /// The record of a hand-over of a connection to a bus holds the match rules that its streams
-    /// hold, after what was left to write, and the hand-over that it restores has them as they
-    /// were, whatever they hold: arguments out of order, values with an apostrophe or a comma in
-    /// them, and every kind of condition. The record of a connection that holds none is as it was
-    /// before rules: here, it needs no feature of the format, and is as long. A record whose rules
-    /// are not as `save` copies them is not one, and neither is that of a peer-to-peer connection
-    /// with rules.
-    #[test]
-    fn a_record_holds_the_match_rules_of_the_streams() {
-        let (mut handover, _peer) = every_part();
-        handover.p2p = false;
-        let (plain, _) = saved(&handover);
-        assert_eq!(plain[12..16], [0; 4], "the record needs a feature");
-        handover.rules = held_rules();
-
-        let (record, fds) = saved(&handover);
-
-        assert_eq!(record[12..16], RULES.to_le_bytes());
-        let strings: Vec<String> = handover.rules.iter().map(|r| r.rule.to_string()).collect();
-        let lens: usize = strings.iter().map(String::len).sum();
-        // The count of the two rules, the table of their lengths, times and room, the rules, and
-        // zeros up to a multiple of 8.
-        assert_eq!(
-            record.len(),
-            plain.len() + (8 + 2 * 12 + lens).next_multiple_of(8)
-        );
-        let restored = Handover::restore(&record, fds).unwrap();
-        assert_eq!(restored.rules, handover.rules);
-        assert_eq!(saved(&restored).0, record);
-        // So does one with an odd count of rules, whose table is no multiple of 8 bytes long.
-        let both = std::mem::take(&mut handover.rules);
-        for held in &both {
-            handover.rules = vec![held.clone()];
-            let (record, fds) = saved(&handover);
-            assert_eq!(
-                Handover::restore(&record, fds).unwrap().rules,
-                handover.rules
-            );
-        }
-        handover.rules = both;
-
-        // The record of the same hand-over, with a rule that comes twice.
-        let twice = {
-            let (mut twice, _peer) = every_part();
-            twice.p2p = false;
-            twice.rules = held_rules();
-            let mut again = twice.rules[0].clone();
-            again.times = 1;
-            twice.rules.push(again);
-
-            saved(&twice).0
-        };
-        let refused = |what: &str, record: &[u8]| {
-            let restored = Handover::restore(record, duplicates(&handover));
-
-            let Err(Error::InputOutput(e)) = &restored else {
-                panic!("a record with a wrong {what} was restored: {restored:?}");
-            };
-            assert_eq!(e.kind(), ErrorKind::InvalidData, "{what}: {e}");
-        };
-        // The rules come where the record would end without them, and their strings after their
-        // count and their table.
-        let at = plain.len();
-        let rules = at + 8 + 2 * 12;
-        let fields: [(&str, usize, &[u8]); 9] = [
-            ("count, as none", at, &0u32.to_le_bytes()),
-            ("count, as fewer", at, &1u32.to_le_bytes()),
-            ("count, as more", at, &3u32.to_le_bytes()),
-            ("reserved field", at + 4, &1u32.to_le_bytes()),
-            ("length of a rule", at + 8, &u32::MAX.to_le_bytes()),
-            ("times", at + 8 + 4, &0u32.to_le_bytes()),
-            ("room", at + 8 + 8, &0u32.to_le_bytes()),
-            ("rule", rules, b"x"),
-            ("rule, as UTF-8", rules, &[0xff]),
-        ];
-        for (what, at, value) in fields {
-            let mut record = record.clone();
-            record[at..at + value.len()].copy_from_slice(value);
-            refused(what, &record);
-        }
-        // A record that needs the feature, with no rules, and one with rules that doesn't.
-        let mut without_rules = plain.clone();
-        without_rules[12..16].copy_from_slice(&RULES.to_le_bytes());
-        refused("feature, as needed", &without_rules);
-        let mut without_feature = record.clone();
-        without_feature[12..16].copy_from_slice(&[0; 4]);
-        refused("feature, as not needed", &without_feature);
-        // The flags of the record.
-        let mut p2p = record.clone();
-        p2p[25] |= P2P;
-        refused("kind of connection", &p2p);
-        refused("rule, as twice", &twice);
-    }
-
     /// The record of a hand-over holds the well-known names of its connection, after all else, and
     /// the hand-over that it restores has them as they were, with their flags, and the status of
     /// each. The record of a connection that has none is as it was before names: here, it needs no
-    /// feature of the format but that of the rules, and is as long. A record whose names are not as
-    /// `save` copies them is not one, and neither is that of a connection to a bus that lacks a
-    /// rule that one of its names is watched through, nor that of a connection that waits in the
+    /// feature of the format but that of the states, and is as long. A record whose names are not
+    /// as `save` copies them is not one, and neither is that of a connection that waits in the
     /// queue of a name that it asked not to queue for, nor that of a peer-to-peer connection that
     /// waits in the queue of a name, which such a connection has to itself.
     #[test]
     fn a_record_holds_the_well_known_names() {
         let (mut handover, _peer) = every_part();
         handover.p2p = false;
-        handover.rules = rules_of(&held_names());
+        handover.states = states();
         let (plain, _) = saved(&handover);
-        assert_eq!(plain[12..16], RULES.to_le_bytes());
+        assert_eq!(plain[12..16], STATES.to_le_bytes());
         handover.names = held_names();
 
         let (record, fds) = saved(&handover);
 
-        assert_eq!(record[12..16], (RULES | NAMES).to_le_bytes());
+        assert_eq!(record[12..16], (STATES | NAMES).to_le_bytes());
         // The count of the two names, the table of their lengths, flags and statuses, the 14 and
         // 15 bytes of the names, and zeros up to a multiple of 8.
         assert_eq!(record.len(), plain.len() + 64);
@@ -7782,23 +6994,9 @@ mod tests {
             requeued.p2p = false;
             requeued.names = held_names();
             requeued.names[0].status = NameStatus::Requeued;
-            requeued.rules = rules_of(&requeued.names);
             let (record, fds) = saved(&requeued);
             let restored = Handover::restore(&record, fds).unwrap();
             assert_eq!(restored.names, requeued.names);
-        }
-        // A name that the connection owns and lets no other connection take, which it watches
-        // through no rule, though it requested the name without `DO_NOT_QUEUE`.
-        {
-            let (mut kept, _peer) = every_part();
-            kept.p2p = false;
-            kept.names = vec![HeldName {
-                name: WellKnownName::from_static_str_unchecked("org.zbus.Kept"),
-                flags: RequestNameFlags::empty(),
-                status: NameStatus::Owner,
-            }];
-            let (record, fds) = saved(&kept);
-            assert_eq!(Handover::restore(&record, fds).unwrap().names, kept.names);
         }
         // A peer-to-peer connection owns its names, which it watches through no rule.
         {
@@ -7809,21 +7007,18 @@ mod tests {
             assert_eq!(Handover::restore(&record, fds).unwrap().names, p2p.names);
         }
 
-        // Records of the same hand-over, with a name that comes twice, and with a rule that a name
-        // is watched through left out.
+        // Records of the same hand-over, with a name that comes twice, and with one that the
+        // connection waits in the queue of, though it asked not to queue for it.
         let with = |change: fn(&mut Handover)| {
             let (mut with, _peer) = every_part();
             with.p2p = false;
-            with.rules = rules_of(&held_names());
+            with.states = states();
             with.names = held_names();
             change(&mut with);
 
             saved(&with).0
         };
         let twice = with(|handover| handover.names.push(handover.names[0].clone()));
-        let unwatched = with(|handover| {
-            handover.rules.pop();
-        });
         let queued_without_queueing = with(|handover| {
             handover.names[1].flags |= RequestNameFlags::DO_NOT_QUEUE;
         });
@@ -7858,19 +7053,18 @@ mod tests {
         }
         // A record that needs the feature, with no names, and one with names that doesn't.
         let mut without_names = plain.clone();
-        without_names[12..16].copy_from_slice(&(RULES | NAMES).to_le_bytes());
+        without_names[12..16].copy_from_slice(&(STATES | NAMES).to_le_bytes());
         refused("feature, as needed", &without_names);
         let mut without_feature = record.clone();
-        without_feature[12..16].copy_from_slice(&RULES.to_le_bytes());
+        without_feature[12..16].copy_from_slice(&STATES.to_le_bytes());
         refused("feature, as not needed", &without_feature);
         refused("name, as twice", &twice);
-        refused("rules, as without one of a name", &unwatched);
         refused(
             "status, as queued without queueing",
             &queued_without_queueing,
         );
-        // The flags of the record, which a record of a peer-to-peer connection with rules fails on
-        // first, and one without them on the name that it waits in the queue of.
+        // A peer-to-peer connection that waits in the queue of a name: the record of a connection
+        // to a bus whose flags were changed to say that it is one, and one that was saved so.
         let mut p2p = record.clone();
         p2p[25] |= P2P;
         refused("kind of connection", &p2p);
@@ -8230,7 +7424,6 @@ mod tests {
             tail: vec![],
             tail_fds: vec![],
             unwritten: Unwritten::default(),
-            rules: vec![],
             states: vec![],
             names: vec![],
         }
@@ -8280,66 +7473,6 @@ mod tests {
                 data: data([&2u32.to_le_bytes()[..], b"hi\0"].concat()),
             },
         ]
-    }
-
-    /// Two match rules that the streams of a connection to a bus hold, with all sorts of
-    /// conditions and values in them.
-    fn held_rules() -> Vec<HeldRule> {
-        let rule = MatchRule::builder()
-            .msg_type(Type::Signal)
-            .sender(":1.7")
-            .interface("org.zbus.Test")
-            .member("Test")
-            .path_namespace("/org/zbus")
-            .arg(2, "it's, as it is")
-            .arg(0, "'")
-            .arg_path(1, "/org")
-            .build()
-            .unwrap();
-        let other = MatchRule::builder()
-            .arg0ns("org.zbus")
-            .destination(UNIQUE_NAME)
-            .eavesdrop(true)
-            .build()
-            .unwrap();
-
-        vec![
-            HeldRule {
-                rule: rule.into(),
-                times: 2,
-                capacity: NonZeroUsize::new(8).unwrap(),
-            },
-            HeldRule {
-                rule: other.into(),
-                times: 1,
-                capacity: DEFAULT_MAX_QUEUED,
-            },
-        ]
-    }
-
-    /// The match rules that a connection to a bus watches `names` through: those of each whose
-    /// status a signal can change, that of its `NameAcquired` signals, unless the connection asked
-    /// not to queue for it, and that of its `NameLost` signals, where the connection lets another
-    /// connection take it.
-    fn rules_of(names: &[HeldName]) -> Vec<HeldRule> {
-        names
-            .iter()
-            .filter(|held| held.status.can_change(held.flags))
-            .flat_map(|held| {
-                let acquired = (!held.flags.contains(RequestNameFlags::DO_NOT_QUEUE))
-                    .then_some("NameAcquired");
-                let lost = held
-                    .flags
-                    .contains(RequestNameFlags::ALLOW_REPLACEMENT)
-                    .then_some("NameLost");
-
-                acquired.into_iter().chain(lost).map(|member| HeldRule {
-                    rule: name_rule(member, &held.name),
-                    times: 1,
-                    capacity: DEFAULT_MAX_QUEUED,
-                })
-            })
-            .collect()
     }
 
     /// Two well-known names that a connection to a bus has: one that it owns, and lets another
@@ -8930,30 +8063,75 @@ mod tests {
     }
 
     /// The next call that the bus that `bus` plays gets, but for those that remove the rule of the
-    /// `NameAcquired` or `NameLost` signals of a name, which it answers on the way: a connection
+    /// `NameAcquired` or `NameLost` signals of a name, which it answers on the way where they
+    /// expect a reply, as a bus does, and those that add one back, which expect none: a connection
     /// removes those as a name goes, or as nothing can change it any more, once the task that
-    /// watched the name goes, which may be later.
+    /// watched the name goes, which may be later, and one that takes over removes those of the
+    /// connection that was handed over, then adds back those that it watches its names through,
+    /// ahead of its own calls, with calls that expect no reply.
     async fn next_call(bus: &mut MessageStream) -> Message {
         loop {
             let call = bus.next().await.unwrap().unwrap();
-            if !removes_a_name_rule(&call) {
+            let no_reply = call
+                .primary_header()
+                .flags()
+                .contains(Flags::NO_REPLY_EXPECTED);
+            let passed_over = is_a_name_rule_call(&call, "RemoveMatch")
+                || (no_reply && is_a_name_rule_call(&call, "AddMatch"));
+            if !passed_over {
                 return call;
             }
-            Connection::from(&*bus)
-                .reply(&call.header(), &())
-                .await
-                .unwrap();
+            if !no_reply {
+                Connection::from(&*bus)
+                    .reply(&call.header(), &())
+                    .await
+                    .unwrap();
+            }
         }
     }
 
-    /// Whether `call` removes the rule of the `NameAcquired` or `NameLost` signals of a name.
-    fn removes_a_name_rule(call: &Message) -> bool {
-        call.header().member().is_some_and(|m| m == "RemoveMatch")
+    /// Whether `call` is a call to `member` of the bus, `AddMatch` or `RemoveMatch`, for the rule
+    /// of the `NameAcquired` or `NameLost` signals of a name.
+    fn is_a_name_rule_call(call: &Message, member: &str) -> bool {
+        call.header().member().is_some_and(|m| m == member)
             && call.body().deserialize::<&str>().is_ok_and(|rule| {
                 ["NameAcquired", "NameLost"]
                     .iter()
                     .any(|member| rule.contains(&format!("member='{member}'")))
             })
+    }
+
+    /// The match rules of the calls that `handover` holds for the connection to send ahead of its
+    /// own messages, each a call to the bus that expects no reply: those of the calls that remove
+    /// a rule, and those of the calls that add one back, which come after all of the others, each
+    /// sorted.
+    fn rule_calls(handover: &Handover) -> (Vec<String>, Vec<String>) {
+        let (mut removed, mut added) = (Vec::new(), Vec::new());
+        for call in &handover.unwritten.kept {
+            let header = call.header();
+            assert_eq!(header.destination().unwrap(), "org.freedesktop.DBus");
+            assert!(
+                call.primary_header()
+                    .flags()
+                    .contains(Flags::NO_REPLY_EXPECTED)
+            );
+            let rule = call.body().deserialize::<String>().unwrap();
+            match header.member().unwrap().as_str() {
+                "RemoveMatch" => {
+                    assert!(
+                        added.is_empty(),
+                        "{rule} is removed after a rule is added back"
+                    );
+                    removed.push(rule);
+                }
+                "AddMatch" => added.push(rule),
+                member => panic!("a call to {member} is left to send"),
+            }
+        }
+        removed.sort();
+        added.sort();
+
+        (removed, added)
     }
 
     /// The match rule of the signal `member` of the bus about `name`.
@@ -9283,7 +8461,6 @@ mod tests_without_p2p {
             tail: vec![1, 2, 3],
             tail_fds: vec![],
             unwritten: Unwritten::default(),
-            rules: vec![],
             states: vec![],
             names: vec![],
         }

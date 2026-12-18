@@ -142,18 +142,16 @@ pub(crate) struct ConnectionInner {
     pending_method_calls: PendingMethodCalls,
 
     subscriptions: Mutex<Subscriptions>,
-    /// The match rules that the bus may have for the connection, each with how many times, and
-    /// whether the connection has streams for it ([`handover::AtBus`]), for a hand-over to carry
-    /// over to the connection that goes on, or else to remove from the bus: those that the
-    /// connection asked the bus to add (`AddMatch`), or took over, less those that the bus
-    /// answered no to, and those that it removed (`RemoveMatch`), or answered that it doesn't
-    /// have. The bus may have added a rule whose addition got no answer, as the call was given up
-    /// on, or the reader stopped for the hand-over, and may still have one whose removal it
-    /// answered no to otherwise, as dbus-daemon does where it runs out of memory. Unlike that of
-    /// `subscriptions`, which a call to the bus holds until the bus answers, its lock is held
-    /// across no wait.
+    /// The match rules that the bus may have for the connection, each with how many times, for a
+    /// hand-over to remove from the bus: those that the connection asked the bus to add
+    /// (`AddMatch`), less those that the bus answered no to, and those that it removed
+    /// (`RemoveMatch`), or answered that it doesn't have. The bus may have added a rule whose
+    /// addition got no answer, as the call was given up on, or the reader stopped for the
+    /// hand-over, and may still have one whose removal it answered no to otherwise, as dbus-daemon
+    /// does where it runs out of memory. Unlike that of `subscriptions`, which a call to the bus
+    /// holds until the bus answers, its lock is held across no wait.
     #[cfg(all(target_os = "linux", feature = "handover"))]
-    rules_at_bus: std::sync::Mutex<HashMap<OwnedMatchRule, handover::AtBus>>,
+    rules_at_bus: std::sync::Mutex<HashMap<OwnedMatchRule, usize>>,
 
     #[cfg(feature = "service")]
     object_server: OnceLock<ObjectServer>,
@@ -1089,8 +1087,8 @@ impl Connection {
         let entry = match subscriptions.entry(rule.clone()) {
             // The bus may or may not have a rule whose streams are all gone, but whose removal it
             // answered no to, or that was given up on. Such a rule is added afresh, so that the bus
-            // has it for sure, and so that a hand-over carries it over, counting each time that the
-            // bus may have it.
+            // has it for sure, and a hand-over counts each time that the bus may have it, to remove
+            // it as many times.
             Entry::Occupied(e) if e.get().0 == 0 => {
                 e.remove();
                 self.inner
@@ -1105,39 +1103,6 @@ impl Connection {
         };
         match entry {
             Entry::Vacant(e) => {
-                // A rule that the connection took over is at the bus already, and its queue holds
-                // the signals that came in for it since, which the stream yields first. The queue
-                // goes on letting go of its oldest signals once it's full, rather than hold the
-                // reader up, until its streams have caught up with it (`MessageStream`), so that
-                // the signals held for a stream that its program is yet to read, as while it waits
-                // for the reply to a call first, can't hold that reply up.
-                #[cfg(all(target_os = "linux", feature = "handover"))]
-                {
-                    // Taken once the lock is held, so that a caller that gives up while it waits
-                    // for the lock leaves the queue in place.
-                    let senders = self.inner.msg_senders.lock().await;
-                    if let Some(mut receiver) = self.take_queue(e.key()) {
-                        // As below.
-                        if senders.is_empty() {
-                            return Err(self.reader_ended_error());
-                        }
-                        // The queue keeps the room that it had in the connection that handed it
-                        // over, unless the stream asks for more.
-                        if let Some(max_queued) = max_queued
-                            && max_queued > receiver.capacity()
-                        {
-                            receiver.set_capacity(max_queued);
-                        }
-                        // Made at the tail of the queue, as an inactive handle takes no messages,
-                        // rather than from a clone of the receiver, which would walk over the
-                        // signals held for the stream.
-                        let queue = receiver.new_receiver().deactivate();
-                        self.holds(e.key(), &queue);
-                        e.insert((1, queue));
-
-                        return Ok(receiver);
-                    }
-                }
                 let max_queued = max_queued.unwrap_or(DEFAULT_MAX_QUEUED);
                 let (sender, mut receiver) = channel(max_queued);
                 receiver.set_await_active(false);
@@ -1164,20 +1129,15 @@ impl Connection {
                     added?;
                 }
                 // The reader may have ended or stopped in the meantime, and closed the channels of
-                // the others. The subscription is only recorded once its channel is in place, and
-                // a hand-over, which waits for the reader to stop, carries its rule over from then
-                // on.
-                let queue = receiver.clone().deactivate();
+                // the others. The subscription is only recorded once its channel is in place.
                 {
                     let mut senders = self.inner.msg_senders.lock().await;
                     if senders.is_empty() {
                         return Err(self.reader_ended_error());
                     }
                     senders.insert(Some(rule), sender);
-                    #[cfg(all(target_os = "linux", feature = "handover"))]
-                    self.holds(e.key(), &queue);
                 }
-                e.insert((1, queue));
+                e.insert((1, receiver.clone().deactivate()));
 
                 Ok(receiver)
             }
@@ -1213,9 +1173,9 @@ impl Connection {
         use std::collections::hash_map::Entry;
         // The rules of a connection that a hand-over asked to stop reading, or whose reader came
         // to the end of the input, as where its peer closed its end, or that was handed over, are
-        // the hand-over's to carry over or remove, by the streams that the connection had as its
-        // reader ended: a stream that the stop or the end of the input ends, and that its program
-        // or the task that watched a name then drops, is one of those. Nor does this wait for the
+        // the hand-over's to remove, as the connection reads no answer from the bus any more: a
+        // stream that the stop or the end of the input ends, and that its program or the task that
+        // watched a name then drops, leaves its rule to the hand-over. Nor does this wait for the
         // lock, which a call that adds a rule and that was given up on may hold for good.
         #[cfg(all(target_os = "linux", feature = "handover"))]
         {
@@ -1233,10 +1193,6 @@ impl Connection {
                 let rule = e.key().inner().clone();
                 e.get_mut().0 -= 1;
                 if e.get().0 == 0 {
-                    // Before the bus is asked to remove the rule, so that a hand-over from then on
-                    // removes it too, rather than carry it over.
-                    #[cfg(all(target_os = "linux", feature = "handover"))]
-                    self.lets_go_of(e.key());
                     if self.adds_at_bus(&rule) {
                         let removed = self
                             .call_method(
