@@ -316,9 +316,10 @@ impl PrimaryHeader {
     }
 }
 
-/// The message header, containing all the metadata about the message.
+/// The message header, containing the metadata about the message.
 ///
-/// This includes both the [`PrimaryHeader`] and the dynamic fields.
+/// `Header` contains the [`PrimaryHeader`] and the dynamic fields that zbus recognizes. Decoding
+/// skips fields with unknown codes, so serializing the resulting `Header` omits them too.
 ///
 /// [`PrimaryHeader`]: struct.PrimaryHeader.html
 #[derive(Debug, Clone, Serialize, Deserialize, VariantType)]
