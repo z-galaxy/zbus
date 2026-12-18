@@ -460,7 +460,7 @@ impl Counter {
     }
 }
 
-/// The well-known name of the service, and the name of its interface.
+/// The name of the interface of the service.
 const NAME: &str = "org.zbus.HandoverTest";
 const PATH: &str = "/org/zbus/HandoverTest";
 /// The well-known name of the connection whose match rules are counted, which no other test owns.
