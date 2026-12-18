@@ -100,9 +100,10 @@ tokio = ["comms", "dep:tokio"]
 # With the `tokio` feature, `zbus::block_on` runs the future on a single-threaded Tokio runtime of
 # its own. This makes that runtime a multi-threaded one instead (enables `tokio`).
 tokio-multithread = ["tokio", "tokio/rt-multi-thread"]
-# Logging through `tracing` (default). With this off, zbus emits no log events or spans, and
-# `tokio`'s own `tracing` feature is not enabled either.
-tracing = ["dep:tracing", "tokio?/tracing", "zruntime?/tracing"]
+# Logging through `tracing` (default). With this off, zbus emits no log events or spans, and the
+# `tracing` features of `tokio`, zruntime and zoter, which hands connections over, are not enabled
+# either.
+tracing = ["dep:tracing", "tokio?/tracing", "zruntime?/tracing", "zoter?/tracing"]
 # The client-side (proxy) API (default).
 proxy = ["comms", "zbus_macros/proxy"]
 # The service-side (object server) API (default).

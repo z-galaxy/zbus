@@ -2290,6 +2290,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f443372a23cd604c033c0ada0ac496fab76f72d77bc994ab6a25b71a293bb71b"
 dependencies = [
  "libc",
+ "tracing",
  "zocket",
 ]
 
