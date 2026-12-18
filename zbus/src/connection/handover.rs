@@ -7,20 +7,21 @@
 //! # A service that restarts
 //!
 //! A D-Bus service that systemd runs can restart without its clients seeing more than a pause: it
-//! hands its connection to the bus over to its next instance through the file descriptor store
-//! that systemd keeps for the service across its restarts, which [zoter](https://docs.rs/zoter)
-//! reaches. [`Connection::hand_over`] hands the connection over to the store, and
-//! [`Builder::take_over`] goes on with it in the next instance, from where it stopped, or
-//! connects as usual where nothing was handed over, as on the first start. The bus has the
-//! connection as the owner of the names of the service throughout, under the same unique name, so
-//! the method calls of the clients wait in the bus meanwhile, and none of them is lost: only
-//! signals can be ([What a bus keeps](#what-a-bus-keeps)). The interfaces of the service carry
-//! their states over as well, if they have any ([The state of the
+//! hands its connection to the bus over to its next instance through the file descriptor store that
+//! systemd keeps for the service across its restarts ([`Store`]). [`Connection::hand_over`] hands
+//! the connection over to the store, and [`Builder::take_over`] goes on with it in the next
+//! instance, from where it stopped, or connects as usual where nothing was handed over, as on the
+//! first start. The bus has the connection as the owner of the names of the service throughout,
+//! under the same unique name, so the method calls of the clients wait in the bus meanwhile, and
+//! none of them is lost: only signals can be ([What a bus keeps](#what-a-bus-keeps)). The
+//! interfaces of the service carry their states over as well, if they have any ([The state of the
 //! interfaces](#the-state-of-the-interfaces)), as the count of the greetings of this one:
 //!
 //! ```rust,standalone_crate
-//! use zbus::{connection::Builder, interface};
-//! use zoter::{Error, Passed, Store};
+//! use zbus::{
+//!     connection::{Builder, handover::Store},
+//!     interface,
+//! };
 //!
 //! #[derive(Default)]
 //! struct Greeter {
@@ -49,20 +50,12 @@
 //! }
 //!
 //! fn main() -> zbus::Result<()> {
-//!     // The next instance takes the file descriptors of a hand-over out of the store under this
-//!     // limit, and connects afresh if they don't fit.
-//!     zoter::raise_fd_limit()?;
+//!     // The store that systemd keeps for the service, with what the previous instance handed over
+//!     // to it, if anything. Without systemd there is none, and the service goes on without it, as
+//!     // here when run as an example.
 //!     // SAFETY: No other thread runs yet, so none reads or writes the environment meanwhile, and
 //!     // nothing took the file descriptors that systemd passed.
-//!     let mut passed = unsafe { Passed::from_env() }?;
-//!     // The store that systemd keeps for the service, which has no socket of its own: its
-//!     // clients wait in the bus. Without systemd there is none, and the service goes on without
-//!     // it, as here when run as an example.
-//!     let mut store = match Store::from_env("greeter", None) {
-//!         Ok(store) => Some(store),
-//!         Err(Error::NoManager) => None,
-//!         Err(e) => return Err(e.into()),
-//!     };
+//!     let mut store = unsafe { Store::from_env("greeter") }?;
 //!
 //!     zbus::block_on(async {
 //!         // Listen for the `SIGTERM` that systemd stops the service with before taking over,
@@ -70,19 +63,12 @@
 //!         // connection is built then waits for the build, rather than end the process and lose
 //!         // the connection.
 //!         let sigterm = sigterm();
-//!         // What the previous instance handed over, if anything. systemd takes the service for
-//!         // started from here on, whatever comes of it. A hand-over that can't be taken over, as
-//!         // one whose file descriptors don't fit, is let go of, and the service connects afresh.
-//!         let restored = match &mut store {
-//!             Some(store) => store.take_over(&mut passed).unwrap_or_else(|e| {
-//!                 eprintln!("Failed to take over from the previous instance: {e}");
-//!
-//!                 None
-//!             }),
-//!             None => None,
-//!         };
+//!         // Go on with the connection that the previous instance handed over, if any. systemd
+//!         // takes the service for started from here on, whatever comes of it. A hand-over that
+//!         // can't be taken over, as one whose file descriptors don't fit, is let go of, and the
+//!         // service connects afresh.
 //!         let conn = Builder::session()
-//!             .take_over(restored)
+//!             .take_over(store.as_mut())
 //!             .name("org.zbus.Greeter")
 //!             .serve_at("/org/zbus/Greeter", Greeter::default())
 //!             .build()
@@ -101,7 +87,7 @@
 //! /// Listen for the `SIGTERM` that systemd stops the service with, from now on, and give a future
 //! /// that waits for it, through the signal handling of your async runtime, such as
 //! /// `zruntime::signal::Signals` or `tokio::signal::unix::signal`. Tokio's has to be called
-//! /// within a Tokio runtime, and `Passed::from_env` before the runtime starts its threads: build
+//! /// within a Tokio runtime, and `Store::from_env` before the runtime starts its threads: build
 //! /// the runtime yourself after it, rather than with `#[tokio::main]`, and take over within the
 //! /// runtime, as here. This one gives a future that is ready at once, for the example to end.
 //! fn sigterm() -> impl Future<Output = ()> {
@@ -109,11 +95,11 @@
 //! }
 //! ```
 //!
-//! zoter tells systemd that the service has started as the service takes over, which on a start
-//! afresh is before the service has its name. So the bus has to be able to start the service
-//! through systemd, for the calls that come in before then to wait in the bus rather than fail, but
-//! for those that ask the bus not to start a service (`NO_AUTO_START`, as `busctl --auto-start=no`
-//! sends), which fail meanwhile. The files of a service that restarts so, on the session bus, are:
+//! [`Builder::take_over`] tells systemd that the service has started, which on a start afresh is
+//! before the service has its name. So the bus has to be able to start the service through systemd,
+//! for the calls that come in before then to wait in the bus rather than fail, but for those that
+//! ask the bus not to start a service (`NO_AUTO_START`, as `busctl --auto-start=no` sends), which
+//! fail meanwhile. The files of a service that restarts so, on the session bus, are:
 //!
 //! ```ini
 //! # /usr/share/dbus-1/services/org.zbus.Greeter.service
@@ -131,7 +117,8 @@
 //! # the store makes it do.
 //! Type=notify
 //! ExecStart=/usr/bin/greeter
-//! # The memfd of the hand-over, and a socket that holds its file descriptors.
+//! # The memfd of the hand-over, and a socket that holds its file descriptors, on top of any that
+//! # the service stores itself.
 //! FileDescriptorStoreMax=2
 //! ```
 //!
@@ -164,14 +151,14 @@
 //!    took to send and didn't write, the file descriptors that came with all of those, the
 //!    well-known names that it owns or queues for, the states of the interfaces, and what a
 //!    connection that goes on needs to know of this one.
-//! 4. The next instance takes the hand-over out of the store (zoter's `Store::take_over`), and
-//!    builds the connection that goes on with [`Builder::take_over`], with the interfaces
-//!    (`Builder::serve_at`) that the one that was handed over had. Its interfaces go on from the
-//!    states of those. It has the well-known names of the other one, and requests only those of the
-//!    builder (`Builder::name`) that it doesn't have. Its object server takes the method calls of
-//!    the hand-over before any that the connection reads off the socket, from where the other one
-//!    stopped, and the connection writes what the other one left unwritten ahead of anything that
-//!    it sends itself. It can be handed over in turn.
+//! 4. The next instance builds the connection that goes on with [`Builder::take_over`], which takes
+//!    the hand-over out of the store, with the interfaces (`Builder::serve_at`) that the one that
+//!    was handed over had. Its interfaces go on from the states of those. It has the well-known
+//!    names of the other one, and requests only those of the builder (`Builder::name`) that it
+//!    doesn't have. Its object server takes the method calls of the hand-over before any that the
+//!    connection reads off the socket, from where the other one stopped, and the connection writes
+//!    what the other one left unwritten ahead of anything that it sends itself. It can be handed
+//!    over in turn.
 //!
 //! Nothing that the peer sent is lost on the way, nor anything that was sent to it, and nothing is
 //! written to the socket from the commit of the hand-over until the connection that goes on writes,
@@ -338,7 +325,6 @@ use std::{
 };
 
 use futures_core::Stream;
-use zoter::{Store, Stored};
 use zruntime::{
     Event, EventListener,
     broadcast::{Receiver, channel},
@@ -366,9 +352,12 @@ use crate::{
     },
 };
 
+mod store;
+pub use store::Store;
+
 impl Connection {
     /// Hand this connection over to the next instance of the program through `store`, the file
-    /// descriptor store of systemd, and return what was stored.
+    /// descriptor store of systemd.
     ///
     /// The next instance goes on with the connection from where it stopped, through
     /// [`Builder::take_over`], while the clients of a service wait in the bus, which has the
@@ -382,7 +371,9 @@ impl Connection {
     /// This consumes the connection, as [`Connection::close`] does, and the connection is closed
     /// once it is handed over, whichever clone of it you look at. Where the hand-over fails before
     /// then, or is given up on, the connection lives on for as long as a clone of it does, as any
-    /// connection: keep one to go on with it, or to hand it over again.
+    /// connection: keep one to go on with it, or to hand it over again. This consumes `store` too,
+    /// whatever comes of it, so a hand-over again takes another one, such as the one that
+    /// [`Store::from_passed`] gives for no file descriptors.
     ///
     /// This method is only available on Linux, with the `handover` feature.
     ///
@@ -429,9 +420,9 @@ impl Connection {
     ///    clone of it: sends and flushes fail, and [`Connection::close`] does nothing to the
     ///    socket. The connection is closed, as [`Connection::is_closed`] and [`Connection::closed`]
     ///    tell. The socket is neither shut down nor closed, so the peer sees nothing but a pause.
-    /// 9. It stores the hand-over ([`Store::hand_over`]), and waits up to 5 s for systemd to take
-    ///    it, on the pool of threads that the runtime of the connection keeps for blocking work.
-    ///    This process closes its descriptor of the socket then, whatever came of that.
+    /// 9. It stores the hand-over in `store`, and waits up to 5 s for systemd to take it, on the
+    ///    pool of threads that the runtime of the connection keeps for blocking work. This process
+    ///    closes its descriptor of the socket then, whatever came of that.
     ///
     /// The hand-over holds the socket, the method calls that the object server didn't take, oldest
     /// first, as they are, then what the connection read off the socket after them and made no
@@ -555,31 +546,36 @@ impl Connection {
     ///   hand-over is then prepared, the object server takes no more method calls, and the
     ///   connection has stopped reading: let go of the interface (`ObjectServer::remove`), or have
     ///   it save a state that it can, and hand the connection over again.
-    /// * [`Error::Handover`] as [`Store::hand_over`] fails, once the connection is handed over and
-    ///   its socket closed in this process. The store may have taken all of the hand-over all the
-    ///   same, as where systemd only took too long to say so, or part of it, so the next instance
-    ///   takes over as usual ([`Store::take_over`]): it goes on with the connection where the store
-    ///   has all of it, and removes what there is of it otherwise, in which case the clients of a
-    ///   service see it restart, as without a hand-over.
+    /// * [`Error::Handover`] as the store fails to take the hand-over, once the connection is
+    ///   handed over and its socket closed in this process, with an I/O error of kind
+    ///   [`StorageFull`](std::io::ErrorKind::StorageFull) where its file descriptors need more room
+    ///   than `FileDescriptorStoreMax=` of the service makes,
+    ///   [`TimedOut`](std::io::ErrorKind::TimedOut) where systemd takes more than 5 s to take it,
+    ///   or of the kind of the I/O error that storing it failed on. The store may have taken all of
+    ///   the hand-over all the same, as where systemd only took too long to say so, or part of it,
+    ///   so the next instance takes over as usual ([`Builder::take_over`]): it goes on with the
+    ///   connection where the store has all of it, and removes what there is of it otherwise, in
+    ///   which case the clients of a service see it restart, as without a hand-over.
+    ///
+    ///   The hand-over counts on all of the room that `FileDescriptorStoreMax=` makes, so a service
+    ///   that keeps file descriptors of its own in the store makes room for those on top: systemd
+    ///   closes those of the hand-over that don't fit, with no error, and the next instance then
+    ///   connects afresh.
     ///
     /// [`Builder::take_over`]: super::Builder::take_over
     /// [`MessageStream::for_match_rule`]: crate::MessageStream::for_match_rule
-    /// [`Store::hand_over`]: zoter::Store::hand_over
-    /// [`Store::take_over`]: zoter::Store::take_over
-    pub async fn hand_over(self, store: Store) -> Result<Stored> {
+    pub async fn hand_over(self, store: Store) -> Result<()> {
         // Once the connection is handed over, a hand-over that the store can't take would cost it
         // for nothing.
         if !self.inner.savable {
             return Err(Error::Unsupported);
         }
         let handover = self.handover().await?;
-        let stored = self
-            .inner
-            .runtime
-            .spawn_blocking(move || store.hand_over(&[][..], [(0, handover)]))
-            .await?;
 
-        Ok(stored)
+        self.inner
+            .runtime
+            .spawn_blocking(move || store.hand_over(handover))
+            .await
     }
 
     /// Hand this connection over, as [`Connection::hand_over`] does, but for the store, for a
@@ -2510,11 +2506,11 @@ mod tests {
     use test_log::test;
     use zruntime::Event;
 
-    use zoter::{Restore, Restored, Save, Store, testing::Manager};
+    use zoter::{Restore, Restored, Save, testing::Manager};
 
     use super::{
         Handover, HandoverSocket, HeldName, KNOWN_FEATURES, MAJOR, NAME, NAMES, NameWatches, P2P,
-        ReaderEnd, STATES, SavedState, TCP_STREAM, UNIX_STREAM,
+        ReaderEnd, STATES, SavedState, Store, TCP_STREAM, UNIX_STREAM,
     };
     use crate::{
         Address, AsyncDrop, Connection, Error, Guid, MatchRule, Message, MessageStream,
@@ -6042,9 +6038,10 @@ mod tests {
         });
     }
 
-    /// A connection handed over to the store (`Connection::hand_over`) is the one item of the
-    /// hand-over, which has no state, and the connection that goes on from it
-    /// (`Builder::take_over`) answers the method call that the peer made meanwhile.
+    /// A connection handed over to the store (`Connection::hand_over`) is stored with the file
+    /// descriptor of its socket, and the connection that goes on from it (`Builder::take_over`)
+    /// answers the method call that the peer made meanwhile, and takes the hand-over out of the
+    /// store.
     #[test]
     #[timeout(15000)]
     fn a_connection_goes_on_from_its_hand_over_to_the_store() {
@@ -6052,14 +6049,15 @@ mod tests {
             let (conn, peer, _probe) = served(&runtime).await;
             let manager = Manager::new().unwrap();
 
-            let stored = conn.hand_over(store_of(&manager)).await.unwrap();
+            conn.hand_over(store_of(&manager)).await.unwrap();
 
-            assert_eq!(stored.items(), 1);
-            let restored = taken_over(&manager);
-            assert!(restored.as_ref().unwrap().state().is_empty());
+            assert_eq!(manager.stored_names(), ["test/state", "test/fds"]);
+            // The socket, the one file descriptor of the hand-over.
+            assert_eq!(manager.stored_fds("test").unwrap(), 1);
             let meanwhile = echo("meanwhile");
             (&peer).write_all(&meanwhile.data()[..]).unwrap();
-            let _conn = next_instance(restored)
+            let mut store = store_of(&manager);
+            let _conn = next_instance_from(Some(&mut store))
                 .on_runtime(&runtime)
                 .serve_at(PATH, Echo)
                 .build()
@@ -6075,6 +6073,9 @@ mod tests {
                 Some(meanwhile.primary_header().serial_num()),
             );
             assert_eq!(reply.body().deserialize::<&str>().unwrap(), "meanwhile");
+            manager.barrier(Duration::from_secs(5)).unwrap();
+            assert!(manager.stored_names().is_empty());
+            assert_eq!(manager.take_removed(), ["test/fds", "test/state"]);
         });
     }
 
@@ -6103,31 +6104,44 @@ mod tests {
     }
 
     /// A builder that goes on from the store connects as it was made to where nothing was handed
-    /// over, where the item of the hand-over can't be read, as a record that a later version of
-    /// zbus saved may not be, and where it is the hand-over of a connection to a bus, and the
-    /// builder that of a peer-to-peer one. The socket of the hand-over, if any, is closed, so its
-    /// peer sees the connection end.
+    /// over, where what was handed over can't be taken out of the store, as a state that isn't one
+    /// of a hand-over, where the item of the hand-over can't be read, as a record that a later
+    /// version of zbus saved may not be, and where it is the hand-over of a connection to a bus,
+    /// and the builder that of a peer-to-peer one. The socket of the hand-over, if any, is closed,
+    /// so its peer sees the connection end.
     #[test]
     #[timeout(15000)]
     fn a_connection_that_cant_be_taken_over_from_the_store_is_made_afresh() {
         under_every_runtime(|runtime| async move {
-            // What the next instance takes over of a socket of the previous one, in each case. No
-            // record of a hand-over is empty, as that of a file descriptor alone is.
-            let cases: [fn(UnixStream) -> Option<Restored>; 3] = [
-                |_| None,
-                |ours| through_the_store([(0, OwnedFd::from(ours))]),
-                |ours| through_the_store([(0, handover(HandoverSocket::UnixStream(ours), false))]),
+            // What the previous instance hands over to the store with a socket of its own, in each
+            // case. No record of a hand-over is empty, as that of a file descriptor alone is.
+            let cases: [fn(&Manager, UnixStream); 4] = [
+                |_, _| {},
+                |manager, ours| manager.replace_store(vec![("test/state".into(), ours.into())]),
+                |manager, ours| {
+                    zoter_store(manager)
+                        .hand_over(&[][..], [(0, OwnedFd::from(ours))])
+                        .unwrap();
+                },
+                |manager, ours| {
+                    let handover = handover(HandoverSocket::UnixStream(ours), false);
+                    zoter_store(manager)
+                        .hand_over(&[][..], [(0, handover)])
+                        .unwrap();
+                },
             ];
-            for (case, restored) in cases.into_iter().enumerate() {
+            for (case, hand_over) in cases.into_iter().enumerate() {
+                let manager = Manager::new().unwrap();
                 let (ours, theirs) = UnixStream::pair().unwrap();
-                let restored = restored(ours);
+                hand_over(&manager, ours);
+                let mut store = store_of(&manager);
                 let (peer, afresh) = UnixStream::pair().unwrap();
                 let socket = registered(&runtime, afresh, UnixOps).unwrap();
 
                 let conn = Builder::authenticated_socket(socket, Guid::generate())
                     .on_runtime(&runtime)
                     .p2p()
-                    .take_over(restored)
+                    .take_over(Some(&mut store))
                     .build()
                     .await
                     .unwrap();
@@ -6168,7 +6182,7 @@ mod tests {
 
             let building = Builder::authenticated_socket(socket, Guid::generate())
                 .on_runtime(&runtime)
-                .take_over(restored)
+                .take_over_restored(restored)
                 .name("org.zbus.Test.Name")
                 .build();
             // The bus answers that the name has another owner, which keeps it, and every other
@@ -6243,7 +6257,7 @@ mod tests {
 
         let building = Builder::authenticated_socket(socket, Guid::generate())
             .on_runtime(&runtime)
-            .take_over(restored)
+            .take_over_restored(restored)
             .name("org.zbus.Test.Name")
             .name("org.zbus.Test.Other")
             .build();
@@ -6302,7 +6316,7 @@ mod tests {
 
             let building = Builder::authenticated_socket(socket, Guid::generate())
                 .on_runtime(&runtime)
-                .take_over(restored)
+                .take_over_restored(restored)
                 .name("org.zbus.Test.Name")
                 .build();
             // The bus answers every call, and gives the name as it is asked for it again, as its
@@ -6364,7 +6378,7 @@ mod tests {
 
             let building = Builder::authenticated_socket(socket, Guid::generate())
                 .on_runtime(&runtime)
-                .take_over(restored)
+                .take_over_restored(restored)
                 .name("org.zbus.Test.Name")
                 .build();
             // The bus answers every call, and gives the name at once.
@@ -6457,7 +6471,7 @@ mod tests {
                 let builder = if store {
                     conn.hand_over(store_of(&manager)).await.unwrap();
 
-                    next_instance(taken_over(&manager))
+                    next_instance_from(Some(&mut store_of(&manager)))
                 } else {
                     let handover = conn.take_handover().await.unwrap();
                     assert_eq!(handover.states.len(), 1);
@@ -6517,7 +6531,7 @@ mod tests {
             let conn = Builder::authenticated_socket(socket, Guid::generate())
                 .on_runtime(&runtime)
                 .p2p()
-                .take_over(taken_over(&manager))
+                .take_over(Some(&mut store_of(&manager)))
                 .serve_at(PATH, Tally(7))
                 .build()
                 .await
@@ -7518,7 +7532,7 @@ mod tests {
         T: Save,
     {
         let manager = Manager::new().unwrap();
-        store_of(&manager).hand_over(&[][..], items).unwrap();
+        zoter_store(&manager).hand_over(&[][..], items).unwrap();
 
         taken_over(&manager)
     }
@@ -7528,11 +7542,17 @@ mod tests {
     fn taken_over(manager: &Manager) -> Option<Restored> {
         let mut passed = manager.passed().unwrap();
 
-        store_of(manager).take_over(&mut passed).unwrap()
+        zoter_store(manager).take_over(&mut passed).unwrap()
     }
 
-    /// The store of the service that `manager` runs, under the key of the tests.
+    /// The store of the service that `manager` runs, under the key of the tests, with what the
+    /// manager would pass the next instance of the service, as `Store::from_env` gives it there.
     fn store_of(manager: &Manager) -> Store {
+        Store::new(zoter_store(manager), manager.passed().unwrap())
+    }
+
+    /// The store of the service that `manager` runs, under the key of the tests, as zoter has it.
+    fn zoter_store(manager: &Manager) -> zoter::Store {
         zoter::testing::store(manager.notify_socket(), "test", manager.store_max()).unwrap()
     }
 
@@ -7541,7 +7561,17 @@ mod tests {
     fn next_instance(restored: Option<Restored>) -> Builder<'static> {
         let (gone, _) = UnixStream::pair().unwrap();
 
-        Builder::unix_stream(gone).p2p().take_over(restored)
+        Builder::unix_stream(gone)
+            .p2p()
+            .take_over_restored(restored)
+    }
+
+    /// The builder of the next instance of a peer-to-peer service, which goes on from what `store`
+    /// holds, if anything, as `next_instance` does.
+    fn next_instance_from(store: Option<&mut Store>) -> Builder<'static> {
+        let (gone, _) = UnixStream::pair().unwrap();
+
+        Builder::unix_stream(gone).p2p().take_over(store)
     }
 
     /// The record of `handover`, and duplicates of its file descriptors.
@@ -7748,23 +7778,27 @@ mod tests {
     }
 
     /// A builder of `Builder::take_over` builds no connection along with a stream of every message
-    /// (`Builder::build_message_stream`), whether or not there is anything to take over, as the
-    /// connection hands the method calls of a hand-over to its object server alone.
+    /// (`Builder::build_message_stream`), whether or not there is anything to take over, or a
+    /// store to take it out of, as the connection hands the method calls of a hand-over to its
+    /// object server alone.
     #[test]
     fn a_build_that_takes_over_builds_no_message_stream() {
         let (ours, _peer) = UnixStream::pair().unwrap();
-        let handed_over =
-            through_the_store([(0, handover(HandoverSocket::UnixStream(ours), true))]);
-        assert!(handed_over.is_some());
-        for restored in [None, handed_over] {
-            let taken_over = restored.is_some();
-
-            let built =
-                futures_lite::future::block_on(next_instance(restored).build_message_stream());
+        let handover = handover(HandoverSocket::UnixStream(ours), true);
+        let handed_over = Manager::new().unwrap();
+        zoter_store(&handed_over)
+            .hand_over(&[][..], [(0, handover)])
+            .unwrap();
+        let nothing = Manager::new().unwrap();
+        let stores = [None, Some(store_of(&nothing)), Some(store_of(&handed_over))];
+        for (case, mut store) in stores.into_iter().enumerate() {
+            let built = futures_lite::future::block_on(
+                next_instance_from(store.as_mut()).build_message_stream(),
+            );
 
             assert!(
                 matches!(built, Err(Error::Unsupported)),
-                "taken over: {taken_over}: {built:?}"
+                "case {case}: {built:?}"
             );
         }
     }
@@ -8485,4 +8519,191 @@ mod tests_without_p2p {
             .unwrap()
             .into()
     }
+}
+
+/// Hand-overs of connections to the session bus through the store of a fake service manager, in
+/// the test process, for the tests to look at the streams of the connections.
+#[cfg(all(test, any(feature = "default-rt", feature = "tokio")))]
+mod tests_on_the_session_bus {
+    use std::collections::HashMap;
+
+    use futures_util::StreamExt;
+    use ntest::timeout;
+    use test_log::test;
+    use zoter::testing::Manager;
+
+    use super::Store;
+    use crate::{
+        Connection, Error, MatchRule, MessageStream, block_on, connection::Builder, message::Type,
+        names::OwnedUniqueName,
+    };
+
+    /// A stream for a match rule, as the stream of the signals of a proxy is, yields the signals
+    /// that its connection read, and ends as the connection is handed over. The connection that
+    /// takes over removes the rule from the bus as it first sends, and a stream of its own adds it
+    /// again: each signal comes once, but for one that came in while no stream of either
+    /// connection had the rule, which is lost.
+    #[test]
+    #[timeout(15000)]
+    fn a_signal_comes_once_to_a_connection_that_took_over() {
+        block_on(async {
+            let manager = Manager::new().unwrap();
+            let conn = Connection::session().await.unwrap();
+            let emitter = Connection::session().await.unwrap();
+            let rule = MatchRule::builder()
+                .msg_type(Type::Signal)
+                .sender(emitter.unique_name().unwrap())
+                .interface(NAME)
+                .build()
+                .unwrap();
+            let mut signals = MessageStream::for_match_rule(rule.clone(), &conn, None)
+                .await
+                .unwrap();
+            tick(&emitter, 1).await;
+            assert_eq!(ticked(&mut signals).await, Some(1));
+
+            conn.hand_over(store_of(&manager)).await.unwrap();
+
+            assert_eq!(ticked(&mut signals).await, None);
+            // The bus has the rule still, so it sends the signal to the socket, before the
+            // connection that takes over makes a stream for the rule.
+            tick(&emitter, 2).await;
+            caught_up(&emitter).await;
+            let conn = Builder::session()
+                .take_over(Some(&mut store_of(&manager)))
+                .build()
+                .await
+                .unwrap();
+            let mut signals = MessageStream::for_match_rule(rule, &conn, None)
+                .await
+                .unwrap();
+            for n in [3, 4] {
+                tick(&emitter, n).await;
+                assert_eq!(ticked(&mut signals).await, Some(n));
+            }
+        });
+    }
+
+    /// The match rules of a connection don't add up at the bus with each hand-over: those of its
+    /// name and of its stream for a match rule are the same after each of two hand-overs as before,
+    /// with no copy to spare, and none for the `NameAcquired` signals of its name, which the build
+    /// asks not to queue for, as the connection that takes over removes those of the one that was
+    /// handed over, then adds back the one that it needs to watch its name, before its own stream
+    /// adds its rule. The bus tells the rules of each connection, as the reference implementation
+    /// and busd do: on one that doesn't, such as dbus-broker, the test only checks that the stream
+    /// of the connection that was handed over ends.
+    #[test]
+    #[timeout(15000)]
+    fn match_rules_dont_add_up_with_each_hand_over() {
+        block_on(async {
+            let manager = Manager::new().unwrap();
+            let client = Connection::session().await.unwrap();
+            let rule = MatchRule::builder()
+                .msg_type(Type::Signal)
+                .interface(RULES_NAME)
+                .build()
+                .unwrap();
+            let mut conn = Builder::session().name(RULES_NAME).build().await.unwrap();
+            let mut signals = MessageStream::for_match_rule(rule.clone(), &conn, None)
+                .await
+                .unwrap();
+            let unique_name = conn.unique_name().unwrap().clone();
+            let rules = rules_of(&client, &unique_name).await;
+            assert!(rules.as_ref().is_none_or(|rules| !rules.is_empty()));
+            let acquired = rules
+                .iter()
+                .flatten()
+                .find(|rule| rule.contains("member='NameAcquired'"));
+            assert!(acquired.is_none(), "{acquired:?}");
+
+            for _ in 0..2 {
+                conn.hand_over(store_of(&manager)).await.unwrap();
+                assert!(
+                    signals.next().await.is_none(),
+                    "a stream outlived the hand-over"
+                );
+                conn = Builder::session()
+                    .take_over(Some(&mut store_of(&manager)))
+                    .name(RULES_NAME)
+                    .build()
+                    .await
+                    .unwrap();
+                signals = MessageStream::for_match_rule(rule.clone(), &conn, None)
+                    .await
+                    .unwrap();
+
+                assert_eq!(rules_of(&client, &unique_name).await, rules);
+            }
+        });
+    }
+
+    /// The store of the service that `manager` runs, with what the manager would pass the next
+    /// instance of the service.
+    fn store_of(manager: &Manager) -> Store {
+        let store = zoter::testing::store(manager.notify_socket(), "test", manager.store_max());
+
+        Store::new(store.unwrap(), manager.passed().unwrap())
+    }
+
+    /// The match rules that the bus has for the connection of `name`, sorted, as it tells them
+    /// (`GetAllMatchRules` of `org.freedesktop.DBus.Debug.Stats`), if it does: dbus-broker, for
+    /// one, has the method, but answers it with an error.
+    async fn rules_of(client: &Connection, name: &OwnedUniqueName) -> Option<Vec<String>> {
+        let called = client
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus.Debug.Stats"),
+                "GetAllMatchRules",
+                &(),
+            )
+            .await;
+        let reply = match called {
+            Ok(reply) => reply,
+            Err(Error::MethodError(..) | Error::FDO(_)) => return None,
+            Err(e) => panic!("Failed to ask the bus for the match rules: {e}"),
+        };
+        let mut all: HashMap<String, Vec<String>> = reply.body().deserialize().unwrap();
+        let mut rules = all.remove(name.as_str()).unwrap_or_default();
+        rules.sort();
+
+        Some(rules)
+    }
+
+    /// Wait for the bus to take in what `conn` sent it so far: the bus takes in the messages of a
+    /// connection in the order that they come in, so it has taken those in once it answers a call
+    /// of the connection.
+    async fn caught_up(conn: &Connection) {
+        conn.call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "GetId",
+            &(),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Has `emitter` emit a signal that carries `n`.
+    async fn tick(emitter: &Connection, n: u32) {
+        emitter
+            .emit_signal(None::<()>, PATH, NAME, "Tick", &n)
+            .await
+            .unwrap();
+    }
+
+    /// What the next signal of `signals` carries, if it yields one more.
+    async fn ticked(signals: &mut MessageStream) -> Option<u32> {
+        let signal = signals.next().await?.unwrap();
+
+        Some(signal.body().deserialize().unwrap())
+    }
+
+    /// The name of the interface of the signals.
+    const NAME: &str = "org.zbus.HandoverTest";
+    const PATH: &str = "/org/zbus/HandoverTest";
+    /// The well-known name of the connection whose match rules are counted, which no other test
+    /// owns.
+    const RULES_NAME: &str = "org.zbus.HandoverTest.Rules";
 }

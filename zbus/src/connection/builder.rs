@@ -53,7 +53,7 @@ use super::{
 #[cfg(all(target_os = "linux", feature = "handover"))]
 use super::{
     Handover,
-    handover::{HandoverSocket, HeldName},
+    handover::{HandoverSocket, HeldName, Store},
     socket_write::Unwritten,
 };
 #[cfg(all(target_os = "linux", feature = "handover"))]
@@ -318,13 +318,17 @@ impl<'a> Builder<'a> {
         builder
     }
 
-    /// Go on with the connection that the previous instance of the program handed over to the file
-    /// descriptor store of systemd ([`Connection::hand_over`]), if it did, rather than connect
-    /// as the builder was made to.
+    /// Go on with the connection that the previous instance of the program handed over to `store`,
+    /// the file descriptor store of systemd ([`Connection::hand_over`]), if it did, rather than
+    /// connect as the builder was made to.
     ///
-    /// `restored` is what [`Store::take_over`] gave, which is `None` where nothing was handed over:
-    /// the builder connects as it was made to then. Otherwise, the connection goes on from the
-    /// first item of `restored`, and the other items, if any, are closed.
+    /// This takes the hand-over out of the store, which also tells systemd that the service has
+    /// started, whatever comes of it: systemd may stop the service from then on, as it does to
+    /// restart it. So a service that has a store calls this on every start, whether or not anything
+    /// was handed over, and only once it listens for the `SIGTERM` that systemd stops it with.
+    /// Where nothing was handed over, or `store` is `None`, as [`Store::from_env`] gives where
+    /// systemd doesn't run the program, the builder connects as it was made to. A later call of
+    /// this method takes the place of an earlier one, whose hand-over is closed.
     ///
     /// This method is only available on Linux, with the `handover` feature.
     ///
@@ -399,10 +403,14 @@ impl<'a> Builder<'a> {
     /// Where the hand-over can't be taken over, the builder logs a warning and connects as it was
     /// made to, as with nothing handed over. That is where:
     ///
-    /// - the record of the item can't be read, as one that another version of zbus saved may not
-    ///   be, such as zbus 6.7 or earlier;
-    /// - the item is the hand-over of the other kind of connection than the builder's, peer-to-peer
-    ///   or to a bus (`Builder::p2p`);
+    /// - the hand-over can't be taken out of the store, as where its file descriptors don't fit
+    ///   under the limit of the file descriptors that the process may have open, which
+    ///   [`Store::from_env`] raises as far as the service lets it, or where systemd passed only
+    ///   part of it; its file descriptors are closed then;
+    /// - the hand-over holds no connection, or its record can't be read, as one that another
+    ///   version of zbus saved may not be, such as zbus 6.7 or earlier;
+    /// - it is the hand-over of the other kind of connection than the builder's, peer-to-peer or to
+    ///   a bus (`Builder::p2p`);
     /// - an interface of the builder can't read the state that the one at its path, and of its
     ///   name, saved, as one of another type than it takes, which another version of the program
     ///   may have saved.
@@ -418,9 +426,29 @@ impl<'a> Builder<'a> {
     /// [`Connection::hand_over`]: crate::Connection::hand_over
     /// [`Connection::prepare_hand_over`]: crate::Connection::prepare_hand_over
     /// [`Connection::unwritten_len`]: crate::Connection::unwritten_len
-    /// [`Store::take_over`]: zoter::Store::take_over
+    /// [`Store::from_env`]: crate::connection::handover::Store::from_env
     #[cfg(all(target_os = "linux", feature = "handover"))]
-    pub fn take_over(mut self, restored: Option<Restored>) -> Self {
+    pub fn take_over(mut self, store: Option<&mut Store>) -> Self {
+        let Some(store) = store else {
+            self.from_store = Some(FromStore::Empty);
+
+            return self;
+        };
+        match store.take_over() {
+            Ok(restored) => self.take_over_restored(restored),
+            Err(e) => {
+                warn!("Connecting afresh, as the hand-over can't be taken out of the store: {e}");
+                self.from_store = Some(FromStore::Lost);
+
+                self
+            }
+        }
+    }
+
+    /// Go on with the connection of the first item of `restored`, what the store gave, if
+    /// anything, as [`Builder::take_over`] does, and close the other items, if any.
+    #[cfg(all(target_os = "linux", feature = "handover"))]
+    pub(crate) fn take_over_restored(mut self, restored: Option<Restored>) -> Self {
         // Whatever an earlier call gave, the builder goes on from what this one does.
         self.from_store = Some(FromStore::Empty);
         let Some(mut restored) = restored else {
@@ -428,6 +456,9 @@ impl<'a> Builder<'a> {
         };
         let mut items = restored.take_items();
         let Some(item) = items.next() else {
+            warn!("Connecting afresh, as the hand-over holds no connection");
+            self.from_store = Some(FromStore::Lost);
+
             return self;
         };
         let id = item.id;
