@@ -255,20 +255,22 @@ impl<'de, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> de::Deserializer<'de>
         #[cfg(feature = "option-as-array")]
         {
             // This takes care of parsing all the padding and getting the byte length.
-            let ad = ArrayDeserializer::new(self)?;
-            let len = ad.len;
-            let array_signature = ad.array_signature;
-            let container_depths = ad.container_depths;
+            let mut ad = ArrayDeserializer::new(self)?;
 
-            let v = if len == 0 {
+            let v = if ad.len == 0 {
                 visitor.visit_none()
             } else {
-                visitor.visit_some(&mut *self)
+                visitor.visit_some(&mut *ad.de)
             };
-            self.0.container_depths = container_depths;
-            self.0.signature = array_signature;
+            ad.end();
 
-            v
+            let v = v?;
+            ad.check_overrun()?;
+            if !ad.done() {
+                return Err(Error::ExcessData);
+            }
+
+            Ok(v)
         }
 
         #[cfg(not(feature = "option-as-array"))]
@@ -472,7 +474,12 @@ impl<'d, 'de, 'sig, 'f, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F>
         T: DeserializeSeed<'de>,
     {
         let v = seed.deserialize(&mut *self.de);
+        self.check_overrun()?;
 
+        v
+    }
+
+    fn check_overrun(&self) -> Result<()> {
         if self.de.0.pos > self.start + self.len {
             return Err(serde::de::Error::invalid_length(
                 self.len,
@@ -480,7 +487,7 @@ impl<'d, 'de, 'sig, 'f, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F>
             ));
         }
 
-        v
+        Ok(())
     }
 
     fn next_element<T>(&mut self, seed: T) -> Result<Option<T::Value>>
@@ -746,5 +753,46 @@ impl<'de, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> EnumAccess<'de>
         V: DeserializeSeed<'de>,
     {
         seed.deserialize(&mut *self.de).map(|v| (v, self))
+    }
+}
+
+#[cfg(all(test, feature = "option-as-array"))]
+mod tests {
+    use crate::{
+        Error,
+        wire::{BE, LE, serialized::Context, to_bytes},
+    };
+
+    #[test]
+    fn option_as_array_rejects_extra_elements() {
+        for endian in [LE, BE] {
+            let ctxt = Context::new(endian, 0);
+
+            let empty = to_bytes(ctxt, &(Vec::<u32>::new(), 0u32, 42u64)).unwrap();
+            assert_eq!(
+                empty.deserialize::<(Option<u32>, u32, u64)>().unwrap().0,
+                (None, 0, 42)
+            );
+
+            let one = to_bytes(ctxt, &(vec![7u32], 0u32, 42u64)).unwrap();
+            assert_eq!(
+                one.deserialize::<(Option<u32>, u32, u64)>().unwrap().0,
+                (Some(7), 0, 42)
+            );
+
+            let nested_extra = to_bytes(ctxt, &(vec![7u32, 9u32], 0u32, 42u64)).unwrap();
+            assert_eq!(
+                nested_extra
+                    .deserialize::<(Option<u32>, u32, u64)>()
+                    .unwrap_err(),
+                Error::ExcessData
+            );
+
+            let standalone_extra = to_bytes(ctxt, &vec![7u32, 9u32]).unwrap();
+            assert_eq!(
+                standalone_extra.deserialize::<Option<u32>>().unwrap_err(),
+                Error::ExcessData
+            );
+        }
     }
 }
