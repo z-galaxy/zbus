@@ -388,7 +388,8 @@ use zruntime::{
 };
 
 use super::{
-    ConnectionInner, MsgBroadcaster, NameStatus, RegisteredName, name_signal_rule,
+    ConnectionInner, MsgBroadcaster,
+    names::{NameStatus, RegisteredName, name_signal_rule},
     socket_write::Unwritten,
 };
 #[cfg(feature = "service")]
@@ -3363,7 +3364,8 @@ mod tests {
         OwnedMatchRule, Result,
         address::transport::{Transport, Unix, UnixSocket},
         connection::{
-            AuthMechanism, Builder, DEFAULT_MAX_QUEUED, NameStatus, RegisteredName,
+            AuthMechanism, Builder, DEFAULT_MAX_QUEUED,
+            names::{NameStatus, RegisteredName},
             socket::{BoxedSplit, Channel, ReadHalf, RecvmsgResult, Split, WriteHalf},
             socket_write::Unwritten,
         },
