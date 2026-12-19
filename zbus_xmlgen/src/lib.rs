@@ -11,18 +11,20 @@ use zbus_xml::{
     telepathy::{self, TypeDef},
 };
 
+mod names;
+
 /// Write a doc header, listing the included Interfaces and how the
 /// code was generated.
 fn write_doc_header<W: std::fmt::Write>(
     w: &mut W,
-    interfaces: &[Interface<'_>],
+    interfaces: &[(&Interface<'_>, String)],
     standard_interfaces: &[Interface<'_>],
     node_types: &[TypeDef<'_>],
     input_src: &str,
     cargo_bin_name: &str,
     cargo_bin_version: &str,
 ) -> std::fmt::Result {
-    if let Some((first_iface, following_ifaces)) = interfaces.split_first() {
+    if let Some(((first_iface, _), following_ifaces)) = interfaces.split_first() {
         if following_ifaces.is_empty() {
             writeln!(
                 w,
@@ -35,7 +37,7 @@ fn write_doc_header<W: std::fmt::Write>(
                 "//! # D-Bus interface proxies for: `{}`",
                 first_iface.name()
             )?;
-            for iface in following_ifaces {
+            for (iface, _) in following_ifaces {
                 write!(w, ", `{}`", iface.name())?;
             }
             writeln!(w)?;
@@ -77,7 +79,7 @@ fn write_doc_header<W: std::fmt::Write>(
 
     let emitted_types: Vec<_> = interfaces
         .iter()
-        .flat_map(|interface| Types::new(interface, node_types).emit)
+        .flat_map(|(interface, name)| Types::new(interface, name, node_types).emit)
         .collect();
     if !emitted_types.is_empty() {
         let serde_repr = emitted_types.iter().any(
@@ -187,7 +189,12 @@ impl<'i> CodeGenerator<'i> {
     /// Telepathy type definitions it carries or references.
     pub fn interface_code(&self, interface: &Interface<'_>) -> Result<String, std::fmt::Error> {
         let mut code = String::new();
-        self.write_interface(&mut code, interface, &mut HashSet::new())?;
+        self.write_interface(
+            &mut code,
+            interface,
+            names::short_name(&interface.name()),
+            &mut HashSet::new(),
+        )?;
 
         Ok(format_if(self.format, code))
     }
@@ -205,10 +212,16 @@ impl<'i> CodeGenerator<'i> {
         cargo_bin_name: &str,
         cargo_bin_version: &str,
     ) -> Result<String, std::fmt::Error> {
+        let trait_names = names::allocate(
+            interfaces
+                .iter()
+                .map(|iface| names::short_name(&iface.name()).to_owned()),
+        );
+        let interfaces: Vec<_> = interfaces.iter().zip(trait_names).collect();
         let mut code = String::new();
         write_doc_header(
             &mut code,
-            interfaces,
+            &interfaces,
             standard_interfaces,
             self.node_types,
             input_src,
@@ -218,8 +231,8 @@ impl<'i> CodeGenerator<'i> {
         // Interfaces in one file may reference the same node-level type definitions; each
         // Rust definition is written only once.
         let mut emitted = HashSet::new();
-        for interface in interfaces {
-            self.write_interface(&mut code, interface, &mut emitted)?;
+        for (interface, name) in interfaces {
+            self.write_interface(&mut code, interface, &name, &mut emitted)?;
         }
 
         Ok(format_if(self.format, code))
@@ -229,12 +242,10 @@ impl<'i> CodeGenerator<'i> {
         &self,
         w: &mut W,
         iface: &Interface<'_>,
+        name: &str,
         emitted: &mut HashSet<String>,
     ) -> std::fmt::Result {
-        let idx = iface.name().rfind('.').unwrap() + 1;
-        let name = &iface.name()[idx..];
-
-        let types = Types::new(iface, self.node_types);
+        let types = Types::new(iface, name, self.node_types);
         write_type_defs(w, &types, emitted)?;
 
         if let Some(docstring) = iface.docstring() {
@@ -244,8 +255,13 @@ impl<'i> CodeGenerator<'i> {
         if let Some(service) = self.service {
             write!(w, ", default_service = \"{service}\"")?;
         }
+        let interface = iface.name();
+        let short = names::short_name(&interface);
         if let Some(path) = self.path {
             write!(w, ", default_path = \"{path}\"")?;
+        } else if name != short {
+            // The proxy macro derives its default path from the Rust trait name.
+            write!(w, ", default_path = \"/org/freedesktop/{short}\"")?;
         }
         if self.path.is_none() || self.service.is_none() {
             write!(w, ", assume_defaults = true")?;
@@ -557,7 +573,7 @@ struct Types<'i> {
 }
 
 impl<'i> Types<'i> {
-    fn new(interface: &'i Interface<'i>, node_types: &'i [TypeDef<'i>]) -> Self {
+    fn new(interface: &'i Interface<'i>, trait_name: &str, node_types: &'i [TypeDef<'i>]) -> Self {
         // All definitions in scope, the interface's own shadowing same-named node-level ones.
         let mut by_name = HashMap::new();
         for def in node_types.iter().chain(interface.telepathy_types()) {
@@ -593,8 +609,6 @@ impl<'i> Types<'i> {
         // the first taker, in priority order: the interface's own definitions, then the
         // referenced node-level ones. Losers are not generated, so references to them fall
         // back to the structural type.
-        let idx = interface.name().rfind('.').unwrap() + 1;
-        let trait_name = &interface.name()[idx..];
         let mut taken: HashSet<String> = ["Proxy"]
             .iter()
             .map(|suffix| format!("{trait_name}{suffix}"))
