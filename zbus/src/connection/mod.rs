@@ -2072,3 +2072,6 @@ mod tests;
 #[cfg(feature = "p2p")]
 #[cfg(all(test, any(feature = "default-rt", feature = "tokio")))]
 mod p2p_tests;
+
+#[cfg(all(test, unix, feature = "p2p"))]
+mod test_utils;

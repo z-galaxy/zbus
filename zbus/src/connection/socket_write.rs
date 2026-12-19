@@ -1023,7 +1023,7 @@ mod tests {
         pin::pin,
         sync::{
             Arc,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
+            atomic::{AtomicUsize, Ordering},
         },
         thread::{self, JoinHandle},
         time::Duration,
@@ -1033,7 +1033,7 @@ mod tests {
     use std::{
         collections::VecDeque,
         future::Future,
-        sync::Mutex,
+        sync::{Mutex, atomic::AtomicBool},
         task::{Context, Poll, Wake, Waker},
     };
 
@@ -1054,17 +1054,18 @@ mod tests {
         address::transport::{Transport, Unixexec},
     };
     use crate::{
-        Connection, Error, Fd, Guid, Message, Result,
+        Connection, Error, Fd, Guid, Message,
         connection::{
             Builder, NameStatus, RegisteredName,
-            socket::{BoxedSplit, Channel, ReadHalf, Socket, Split, WriteHalf},
+            socket::{Channel, ReadHalf, Socket, Split, WriteHalf},
+            test_utils::{BIG_CAP, CAP, over_a_half_of_your_own, to_a_bus_over_a_half_of_your_own},
         },
         fdo::RequestNameFlags,
         names::WellKnownName,
         runtime::{
             IoSource, Runtime,
             io::{
-                Reader, Recv, RegisteredIo, SocketOps, UnixOps, registered,
+                Reader, Recv, SocketOps, UnixOps, registered,
                 tests::{Recording, stuck},
             },
             test_runtime::under_every_runtime,
@@ -1072,7 +1073,7 @@ mod tests {
     };
     #[cfg(all(target_os = "linux", feature = "handover"))]
     use crate::{
-        MessageStream,
+        MessageStream, Result,
         connection::{handover::StopStatus, socket::Writes, socket_reader::SocketStatus},
         runtime::io::PollSend,
     };
@@ -2137,69 +2138,6 @@ mod tests {
         }
     }
 
-    /// A peer-to-peer connection over one end of a unix socket pair, on `runtime`, through a write
-    /// half of your own, and the other end of the pair. The half can resume writes if `cap` is
-    /// some, and then takes at most that many bytes in each call to `sendmsg`. It fails the call
-    /// numbered `fail_at`, if any.
-    async fn over_a_half_of_your_own(
-        runtime: &Runtime,
-        cap: Option<usize>,
-        fail_at: Option<usize>,
-    ) -> (Connection, UnixStream, Arc<Counts>) {
-        let (split, theirs, counts) = halves_of_your_own(runtime, cap, fail_at);
-        let conn = Builder::authenticated_socket(split, Guid::generate())
-            .on_runtime(runtime)
-            .p2p()
-            .build()
-            .await
-            .unwrap();
-
-        (conn, theirs, counts)
-    }
-
-    /// As `over_a_half_of_your_own`, but a connection to a bus, which the test plays through the
-    /// other end of the pair, with no handshake and no call to the bus.
-    async fn to_a_bus_over_a_half_of_your_own(
-        runtime: &Runtime,
-        cap: Option<usize>,
-        fail_at: Option<usize>,
-    ) -> (Connection, UnixStream, Arc<Counts>) {
-        let (split, theirs, counts) = halves_of_your_own(runtime, cap, fail_at);
-        let conn = Builder::authenticated_socket(split, Guid::generate())
-            .on_runtime(runtime)
-            .build()
-            .await
-            .unwrap();
-        assert!(conn.is_bus());
-
-        (conn, theirs, counts)
-    }
-
-    /// The halves of one end of a unix socket pair, on `runtime`, whose write half is of your own,
-    /// as `over_a_half_of_your_own` takes them, and the other end of the pair.
-    fn halves_of_your_own(
-        runtime: &Runtime,
-        cap: Option<usize>,
-        fail_at: Option<usize>,
-    ) -> (BoxedSplit, UnixStream, Arc<Counts>) {
-        let (ours, theirs) = UnixStream::pair().unwrap();
-        let socket = Arc::new(registered(runtime, ours, UnixOps).unwrap());
-        let counts = Arc::new(Counts::default());
-        let half = OfYourOwn {
-            socket: socket.clone(),
-            cap,
-            calls: 0,
-            fail_at,
-            counts: counts.clone(),
-        };
-        let split = Split::new(
-            Box::new(Reader::new(socket)) as Box<dyn ReadHalf>,
-            Box::new(half) as Box<dyn WriteHalf>,
-        );
-
-        (split, theirs, counts)
-    }
-
     /// The well-known name that the connection to a bus `conn` owns, as the test notes it, with no
     /// call to the bus.
     async fn owned(conn: &Connection) -> WellKnownName<'static> {
@@ -2230,86 +2168,6 @@ mod tests {
         let call = call.unwrap();
         assert_eq!(call.header().member().unwrap(), "ReleaseName");
         assert_eq!(call.body().deserialize::<&str>().unwrap(), name.as_str());
-    }
-
-    /// A write half of your own, over a unix socket that zbus drives.
-    #[derive(Debug)]
-    struct OfYourOwn {
-        socket: Arc<RegisteredIo<UnixOps>>,
-        /// The most that it takes in each call to `sendmsg`, if it can resume writes, which has it
-        /// fail if it is handed a whole message.
-        cap: Option<usize>,
-        /// How many calls to `sendmsg` were made.
-        calls: usize,
-        /// The call to `sendmsg` that fails, if any.
-        fail_at: Option<usize>,
-        counts: Arc<Counts>,
-    }
-
-    /// What was asked of an [`OfYourOwn`], and whether its flushes wait.
-    #[derive(Debug, Default)]
-    struct Counts {
-        /// How many sends it was handed whole.
-        whole: AtomicUsize,
-        /// How many times it was flushed.
-        flushes: AtomicUsize,
-        /// Whether a flush waits for good, as that of a half that holds on to what it took while
-        /// its peer doesn't read, while the test has it so.
-        flushes_wait: AtomicBool,
-    }
-
-    #[async_trait::async_trait]
-    impl WriteHalf for OfYourOwn {
-        async fn send_message(&mut self, msg: &Message) -> Result<()> {
-            assert!(
-                self.cap.is_none(),
-                "a half that can resume writes was handed {msg:?}"
-            );
-            self.counts.whole.fetch_add(1, Ordering::Relaxed);
-
-            WriteHalf::send_message(&mut self.socket, msg).await
-        }
-
-        async fn send_messages(&mut self, msgs: &[Message]) -> Result<()> {
-            assert!(
-                self.cap.is_none(),
-                "a half that can resume writes was handed {msgs:?}"
-            );
-            self.counts.whole.fetch_add(1, Ordering::Relaxed);
-
-            WriteHalf::send_messages(&mut self.socket, msgs).await
-        }
-
-        async fn sendmsg(&mut self, buffer: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<usize> {
-            self.calls += 1;
-            if self.fail_at == Some(self.calls) {
-                return Err(io::Error::other("the test failed this write"));
-            }
-            let len = buffer.len().min(self.cap.unwrap_or(usize::MAX));
-
-            WriteHalf::sendmsg(&mut self.socket, &buffer[..len], fds).await
-        }
-
-        async fn flush(&mut self) -> io::Result<()> {
-            self.counts.flushes.fetch_add(1, Ordering::Relaxed);
-            if self.counts.flushes_wait.load(Ordering::Relaxed) {
-                std::future::pending::<()>().await;
-            }
-
-            Ok(())
-        }
-
-        async fn close(&mut self) -> io::Result<()> {
-            WriteHalf::close(&mut self.socket).await
-        }
-
-        fn can_pass_unix_fd(&self) -> bool {
-            true
-        }
-
-        fn can_resume_writes(&self) -> bool {
-            self.cap.is_some()
-        }
     }
 
     /// Has a send of a message longer than the socket of `peer` holds dropped midway, as `peer`
@@ -2569,12 +2427,6 @@ mod tests {
 
     /// How many bytes the first send of a `FailingMidway` takes.
     const CUT: usize = 16;
-    /// The most that a write half of your own that can resume writes takes in a call to `sendmsg`.
-    const CAP: usize = 16;
-    /// The most that a write half of your own that can resume writes takes in a call to `sendmsg`
-    /// for a send of a message longer than the socket holds, which would take tens of thousands of
-    /// calls of `CAP` bytes. It still takes such a message in several calls.
-    const BIG_CAP: usize = 64 * 1024;
     const PATH: &str = "/org/zbus/Test";
     const INTERFACE: &str = "org.zbus.Test";
 }
