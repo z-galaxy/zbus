@@ -37,8 +37,8 @@ use zoter::{
 /// that a client made before the hand-over was answered once, one that it makes while no
 /// connection reads is answered by the connection that takes over, and so are those that it makes
 /// after that. The interface goes on counting them from the count of the one that was handed over,
-/// and the bus has the same match rules for the connection as before, where it tells them, but for
-/// that of the `NameAcquired` signals of the name (`but_acquired`).
+/// and the bus has the same match rules for the connection as before, where it tells them, none of
+/// them for the `NameAcquired` signals of the name, as the build asks not to queue for it.
 #[test]
 #[timeout(15000)]
 fn a_service_restarts_through_the_store() {
@@ -52,6 +52,7 @@ fn a_service_restarts_through_the_store() {
             "Hello before!"
         );
         let rules = rules_of(&client, &unique_name).await;
+        assert_none_acquired(&rules);
 
         let stored = service.clone().hand_over(store_of(&manager)).await.unwrap();
 
@@ -64,7 +65,7 @@ fn a_service_restarts_through_the_store() {
         assert_eq!(answer, "Hello meanwhile!");
         assert_eq!(service.unique_name(), Some(&unique_name));
         assert_eq!(owner(&client, STORE_NAME).await, unique_name);
-        assert_eq!(rules_of(&client, &unique_name).await, but_acquired(rules));
+        assert_eq!(rules_of(&client, &unique_name).await, rules);
         assert_eq!(greeting(&client, STORE_NAME, "after").await, "Hello after!");
         assert_eq!(greeted(&client, STORE_NAME).await, 3);
     });
@@ -173,11 +174,11 @@ fn a_signal_comes_once_to_a_connection_that_took_over() {
 
 /// The match rules of a connection don't add up at the bus with each hand-over: those of its name
 /// and of its stream for a match rule are the same after each of two hand-overs as before, with no
-/// copy to spare, but for that of the `NameAcquired` signals of its name (`but_acquired`), once
-/// the bus took in what the connection that was handed over left to write (`caught_up`). The
-/// bus tells the rules of each connection, as the reference implementation and busd do: on one
-/// that doesn't, such as dbus-broker, the test only checks that the stream of the connection that
-/// was handed over ends.
+/// copy to spare, and none for the `NameAcquired` signals of its name, which the build asks not to
+/// queue for, once the bus took in what the connection that was handed over left to write
+/// (`caught_up`). The bus tells the rules of each connection, as the reference implementation and
+/// busd do: on one that doesn't, such as dbus-broker, the test only checks that the stream of the
+/// connection that was handed over ends.
 #[test]
 #[timeout(15000)]
 fn match_rules_dont_add_up_with_each_hand_over() {
@@ -196,7 +197,7 @@ fn match_rules_dont_add_up_with_each_hand_over() {
         let unique_name = conn.unique_name().unwrap().clone();
         let rules = rules_of(&client, &unique_name).await;
         assert!(rules.as_ref().is_none_or(|rules| !rules.is_empty()));
-        let rules = but_acquired(rules);
+        assert_none_acquired(&rules);
 
         for _ in 0..2 {
             conn.hand_over(store_of(&manager)).await.unwrap();
@@ -292,16 +293,15 @@ async fn caught_up(conn: &Connection) {
     .unwrap();
 }
 
-/// `rules`, as `rules_of` gives them, but for that of the `NameAcquired` signals of the name of the
-/// connection: the connection leaves the rule at the bus once it owns the name, with no stream for
-/// it, which the hand-over removes, as it does each rule that no stream holds, and the connection
-/// that takes over has the name with no call to the bus.
-fn but_acquired(rules: Option<Vec<String>>) -> Option<Vec<String>> {
-    rules.map(|mut rules| {
-        rules.retain(|rule| !rule.contains("member='NameAcquired'"));
-
-        rules
-    })
+/// Asserts that `rules`, as `rules_of` gives them, have none for the `NameAcquired` signals of a
+/// name: a connection doesn't watch those of a name that it asked not to queue for, as a build
+/// does.
+fn assert_none_acquired(rules: &Option<Vec<String>>) {
+    let acquired = rules
+        .iter()
+        .flatten()
+        .find(|rule| rule.contains("member='NameAcquired'"));
+    assert!(acquired.is_none(), "{acquired:?}");
 }
 
 /// Has `emitter` emit a signal that carries `n`.
