@@ -111,12 +111,15 @@ pub enum Error {
         /// The address that could not be connected to.
         Box<Address>,
     ),
-    /// An error from zoter while handing a connection over to another process, such as a
-    /// restarted service instance.
+    /// An error of the file descriptor store of systemd, through which a connection is handed over
+    /// to the next instance of the program ([`Store`]): an I/O error, whose kind the method that
+    /// failed with it tells of.
     ///
     /// This variant is only available on Linux, with the `handover` feature.
+    ///
+    /// [`Store`]: crate::connection::handover::Store
     #[cfg(all(target_os = "linux", feature = "handover"))]
-    Handover(Arc<zoter::Error>),
+    Handover(Arc<io::Error>),
 }
 
 // The wire (de)serializers return this type by value out of deeply recursive calls, so its size
@@ -166,8 +169,8 @@ impl PartialEq for Error {
             #[cfg(feature = "core")]
             (Self::Connection(_, a1), Self::Connection(_, a2)) => a1 == a2,
             // `InputOutput`, `Handover` and `MissingParameter` deliberately fall through. Two I/O
-            // errors are never considered equal, and a zoter error may wrap one. The parameter
-            // name is not a discriminator.
+            // errors are never considered equal, and a hand-over error is one. The parameter name
+            // is not a discriminator.
             (_, _) => false,
         }
     }
@@ -368,20 +371,6 @@ impl From<io::Error> for Error {
     }
 }
 
-/// Convert any zoter error into [`Error::Handover`], including [`zoter::Error::Io`].
-///
-/// With this conversion, `?` works on zoter's results, such as the result of
-/// [`zoter::Save::save`], in a function that returns a [`Result`]. A caller can then match on the
-/// variants of [`zoter::Error`] to tell what failed.
-///
-/// This conversion is only available on Linux, with the `handover` feature.
-#[cfg(all(target_os = "linux", feature = "handover"))]
-impl From<zoter::Error> for Error {
-    fn from(e: zoter::Error) -> Self {
-        Error::Handover(Arc::new(e))
-    }
-}
-
 impl From<wire::signature::Error> for Error {
     fn from(e: wire::signature::Error) -> Self {
         Error::SignatureParse(e)
@@ -567,35 +556,6 @@ mod tests {
         let error = fdo::Error::ZBus(Error::InvalidReply);
         assert_eq!(error.name(), "org.freedesktop.zbus.Error");
         assert_eq!(error.description(), Some("invalid reply"));
-    }
-
-    /// A zoter error converts into `Error::Handover` unchanged, including a zoter I/O error. The
-    /// result shows the zoter error's message, and returns the zoter error as its source.
-    #[cfg(all(target_os = "linux", feature = "handover"))]
-    #[test]
-    fn from_zoter_error() {
-        use std::{error::Error as _, io};
-
-        let error = Error::from(zoter::Error::NoStore);
-        let Error::Handover(handover) = &error else {
-            panic!("expected `Error::Handover`, got {error:?}");
-        };
-        assert!(matches!(**handover, zoter::Error::NoStore));
-        assert_eq!(error.to_string(), zoter::Error::NoStore.to_string());
-        let source = error
-            .source()
-            .and_then(|e| e.downcast_ref::<zoter::Error>());
-        assert!(matches!(source, Some(zoter::Error::NoStore)), "{source:?}");
-
-        let broken_pipe = io::Error::from(io::ErrorKind::BrokenPipe);
-        let error = Error::from(zoter::Error::from(broken_pipe));
-        let Error::Handover(handover) = &error else {
-            panic!("expected `Error::Handover`, got {error:?}");
-        };
-        assert!(
-            matches!(&**handover, zoter::Error::Io(e) if e.kind() == io::ErrorKind::BrokenPipe),
-            "{handover:?}"
-        );
     }
 
     fn error_reply<B>(name: &str, body: &B) -> Error

@@ -20,20 +20,26 @@ use zruntime::{
 
 #[cfg(feature = "service")]
 use crate::ObjectServer;
-#[cfg(feature = "service")]
-use crate::log::debug;
-#[cfg(all(target_os = "linux", feature = "handover", feature = "service"))]
+#[cfg(all(target_os = "linux", feature = "handover"))]
 use crate::object_server::{Calls, CallsSlot, UnderWay};
 #[cfg(all(target_os = "linux", feature = "handover"))]
 use crate::runtime::IoSource;
 #[cfg(feature = "comms")]
 use crate::{
     DBusError, Error, MatchRule, ObjectPath, OwnedGuid, OwnedMatchRule, Result,
-    fdo::{ConnectionCredentials, ReleaseNameReply, RequestNameFlags, RequestNameReply},
-    log::{Instrument, info, info_span, trace, trace_span, warn},
+    fdo::ConnectionCredentials,
+    log::{Instrument, trace_span},
     message::{self, Flags, Message, Type},
     names::{BusName, ErrorName, InterfaceName, MemberName, OwnedUniqueName, WellKnownName},
-    runtime::{Runtime, Task, locks::Mutex, traits},
+    runtime::{
+        Runtime, Task,
+        locks::{Mutex, MutexGuard},
+        traits,
+    },
+};
+#[cfg(feature = "service")]
+use crate::{
+    log::{debug, info_span, trace},
     utils::next,
 };
 
@@ -57,7 +63,7 @@ pub mod handover;
 #[cfg(all(target_os = "linux", feature = "handover"))]
 pub(crate) use handover::Handover;
 #[cfg(all(target_os = "linux", feature = "handover"))]
-use handover::{Had, SocketKind, StopStatus};
+use handover::{SocketKind, StopStatus};
 
 #[cfg(feature = "comms")]
 mod socket_reader;
@@ -73,6 +79,11 @@ use socket_write::SocketWrite;
 mod pending_method_calls;
 #[cfg(feature = "comms")]
 use pending_method_calls::{PendingMethodCall, PendingMethodCalls};
+
+#[cfg(feature = "comms")]
+mod names;
+#[cfg(feature = "comms")]
+use names::RegisteredName;
 
 pub mod handshake;
 pub use handshake::AuthMechanism;
@@ -131,18 +142,16 @@ pub(crate) struct ConnectionInner {
     pending_method_calls: PendingMethodCalls,
 
     subscriptions: Mutex<Subscriptions>,
-    /// The match rules that the bus may have for the connection, each with how many times, and
-    /// whether the connection has streams for it ([`handover::AtBus`]), for a hand-over to carry
-    /// over to the connection that goes on, or else to remove from the bus: those that the
-    /// connection asked the bus to add (`AddMatch`), or took over, less those that the bus
-    /// answered no to, and those that it removed (`RemoveMatch`), or answered that it doesn't
-    /// have. The bus may have added a rule whose addition got no answer, as the call was given up
-    /// on, or the reader stopped for the hand-over, and may still have one whose removal it
-    /// answered no to otherwise, as dbus-daemon does where it runs out of memory. Unlike that of
-    /// `subscriptions`, which a call to the bus holds until the bus answers, its lock is held
-    /// across no wait.
+    /// The match rules that the bus may have for the connection, each with how many times, for a
+    /// hand-over to remove from the bus: those that the connection asked the bus to add
+    /// (`AddMatch`), less those that the bus answered no to, and those that it removed
+    /// (`RemoveMatch`), or answered that it doesn't have. The bus may have added a rule whose
+    /// addition got no answer, as the call was given up on, or the reader stopped for the
+    /// hand-over, and may still have one whose removal it answered no to otherwise, as dbus-daemon
+    /// does where it runs out of memory. Unlike that of `subscriptions`, which a call to the bus
+    /// holds until the bus answers, its lock is held across no wait.
     #[cfg(all(target_os = "linux", feature = "handover"))]
-    rules_at_bus: std::sync::Mutex<HashMap<OwnedMatchRule, handover::AtBus>>,
+    rules_at_bus: std::sync::Mutex<HashMap<OwnedMatchRule, usize>>,
 
     #[cfg(feature = "service")]
     object_server: OnceLock<ObjectServer>,
@@ -150,7 +159,7 @@ pub(crate) struct ConnectionInner {
     object_server_dispatch_task: OnceLock<Task<()>>,
     /// The method calls that the object server has under way, and those that it leaves as the
     /// connection is handed over.
-    #[cfg(all(target_os = "linux", feature = "handover", feature = "service"))]
+    #[cfg(all(target_os = "linux", feature = "handover"))]
     calls: CallsSlot,
     /// The task that writes what the connection that this one took over left unwritten, if any
     /// ([`Connection::write_left`]), which a close of the connection, or its drop, cancels.
@@ -360,8 +369,7 @@ impl Connection {
             return Err(Error::Unsupported);
         }
 
-        self.inner.socket_status.activity_event.notify(usize::MAX);
-        let mut write = self.inner.socket_write.lock().await;
+        let mut write = self.lock_for_send().await;
 
         write.send_message(msg).await
     }
@@ -410,8 +418,7 @@ impl Connection {
             return Ok(());
         }
 
-        self.inner.socket_status.activity_event.notify(usize::MAX);
-        let mut write = self.inner.socket_write.lock().await;
+        let mut write = self.lock_for_send().await;
 
         write.send_messages(msgs).await
     }
@@ -448,10 +455,17 @@ impl Connection {
     ///
     /// [`WriteHalf::flush`]: socket::WriteHalf::flush
     pub async fn flush(&self) -> Result<()> {
-        self.inner.socket_status.activity_event.notify(usize::MAX);
-        let mut write = self.inner.socket_write.lock().await;
+        let mut write = self.lock_for_send().await;
 
         write.flush().await
+    }
+
+    /// Lock the write half of the connection for a send, which counts as activity on the
+    /// connection ([`Connection::monitor_activity`]).
+    async fn lock_for_send(&self) -> MutexGuard<'_, SocketWrite> {
+        self.inner.socket_status.activity_event.notify(usize::MAX);
+
+        self.inner.socket_write.lock().await
     }
 
     /// How many bytes the connection took to send and hasn't written yet.
@@ -639,21 +653,29 @@ impl Connection {
         msg: Message,
         flags: Flags,
     ) -> Result<Option<PendingMethodCall>> {
-        let serial = msg.primary_header().serial_num();
         if flags.contains(Flags::NO_REPLY_EXPECTED) {
             self.send(&msg).await?;
 
             Ok(None)
         } else {
-            let pending_call = self.inner.pending_method_calls.register_call(serial)?;
-            // The reader fails the calls that wait for their replies once it stops, which can be
-            // a while after it was asked to, but a call made since is not to go out at all.
-            #[cfg(all(target_os = "linux", feature = "handover"))]
-            self.inner.socket_status.stop.ensure_reading()?;
+            let pending_call = self.register_for_reply(&msg)?;
             self.send(&msg).await?;
 
             Ok(Some(pending_call))
         }
+    }
+
+    /// Register for the reply to `call`, a method call that the connection is about to send, for
+    /// [`Connection::wait_for_reply`] to wait for.
+    fn register_for_reply(&self, call: &Message) -> Result<PendingMethodCall> {
+        let serial = call.primary_header().serial_num();
+        let pending_call = self.inner.pending_method_calls.register_call(serial)?;
+        // The reader fails the calls that wait for their replies once it stops, which can be a
+        // while after it was asked to, but a call made since is not to go out at all.
+        #[cfg(all(target_os = "linux", feature = "handover"))]
+        self.inner.socket_status.stop.ensure_reading()?;
+
+        Ok(pending_call)
     }
 
     /// Wait for the reply to `call`, a method call that the connection sent, for as long as the
@@ -781,399 +803,6 @@ impl Connection {
         self.send(&m).await
     }
 
-    /// Register a well-known name for this connection.
-    ///
-    /// When connecting to a bus, the name is requested from the bus. In case of p2p connection, the
-    /// name (if requested) is used for self-identification.
-    ///
-    /// You can request multiple names for the same connection. Use [`Connection::release_name`] for
-    /// deregistering names registered through this method.
-    ///
-    /// Note that exclusive ownership without queueing is requested (using
-    /// [`RequestNameFlags::REPLACE_EXISTING`] and [`RequestNameFlags::DO_NOT_QUEUE`] flags) since
-    /// that is the most typical case. If that is not what you want, you should use
-    /// [`Connection::request_name_with_flags`] instead (but make sure then that name is requested
-    /// **after** you've set up your service implementation with the `ObjectServer`).
-    ///
-    /// # Caveats
-    ///
-    /// The associated `ObjectServer` will only handle method calls destined for the unique name of
-    /// this connection or any of the registered well-known names. If no well-known name is
-    /// registered, the method calls destined to all well-known names will be handled.
-    ///
-    /// Since names registered through any other means than `Connection` or [`Builder`]
-    /// API are not known to the connection, method calls destined to those names will only be
-    /// handled by the associated `ObjectServer` if none of the names are registered through
-    /// `Connection*` API. Simply put, either register all the names through `Connection*` API or
-    /// none of them.
-    ///
-    /// # Errors
-    ///
-    /// Fails with `zbus::Error::NameTaken` if the name is already owned by another peer.
-    pub async fn request_name<'w, W>(&self, well_known_name: W) -> Result<()>
-    where
-        W: TryInto<WellKnownName<'w>>,
-        W::Error: Into<Error>,
-    {
-        self.request_name_with_flags(well_known_name, RequestNameFlags::default())
-            .await
-            .map(|_| ())
-    }
-
-    /// Register a well-known name for this connection.
-    ///
-    /// This is the same as [`Connection::request_name`] but allows to specify the flags to use when
-    /// requesting the name.
-    /// If the [`RequestNameFlags::DO_NOT_QUEUE`] flag is not specified and request ends up in
-    /// the queue, you can use `fdo::NameAcquiredStream` (requires the `proxy` feature) to be
-    /// notified when the name is acquired. A queued name request can be cancelled using
-    /// [`Connection::release_name`].
-    ///
-    /// If the [`RequestNameFlags::ALLOW_REPLACEMENT`] flag is specified, the requested name can
-    /// be lost if another peer requests the same name. You can use `fdo::NameLostStream`
-    /// (requires the `proxy` feature) to be notified when the name is lost.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// # // The example waits for name acquisition and loss through the `DBusProxy` signals.
-    /// # #[cfg(feature = "proxy")]
-    /// # zbus::block_on(async {
-    /// use zbus::{Connection, fdo::{DBusProxy, RequestNameFlags, RequestNameReply}};
-    /// use futures_util::stream::StreamExt;
-    ///
-    /// let name = "org.freedesktop.zbus.QueuedNameTest";
-    /// let conn1 = Connection::session().await?;
-    /// // This should just work right away.
-    /// conn1.request_name_with_flags(name, RequestNameFlags::DO_NOT_QUEUE).await?;
-    ///
-    /// let conn2 = Connection::session().await?;
-    /// // A second request from the another connection will fail with `DO_NOT_QUEUE` flag, which is
-    /// // implicit with `request_name` method.
-    /// assert!(conn2.request_name(name).await.is_err());
-    ///
-    /// // Now let's try w/o `DO_NOT_QUEUE` and we should be queued.
-    /// let reply = conn2
-    ///     .request_name_with_flags(name, RequestNameFlags::ALLOW_REPLACEMENT)
-    ///     .await?;
-    /// assert_eq!(reply, RequestNameReply::InQueue);
-    /// // Another request should just give us the same response.
-    /// let reply = conn2
-    ///     // The flags on subsequent requests will however be ignored.
-    ///     .request_name_with_flags(name, RequestNameFlags::empty())
-    ///     .await?;
-    /// assert_eq!(reply, RequestNameReply::InQueue);
-    /// let mut acquired_stream = DBusProxy::new(&conn2)
-    ///     .await?
-    ///     .receive_name_acquired()
-    ///     .await?;
-    /// assert!(conn1.release_name(name).await?);
-    /// // This would have waited forever if `conn1` hadn't just release the name.
-    /// let acquired = acquired_stream.next().await.unwrap();
-    /// assert_eq!(acquired.args().unwrap().name, name);
-    ///
-    /// // conn2 made the mistake of being too nice and allowed name replacemnt, so conn1 should be
-    /// // able to take it back.
-    /// let mut lost_stream = DBusProxy::new(&conn2)
-    ///     .await?
-    ///     .receive_name_lost()
-    ///     .await?;
-    /// conn1.request_name(name).await?;
-    /// let lost = lost_stream.next().await.unwrap();
-    /// assert_eq!(lost.args().unwrap().name, name);
-    ///
-    /// # Ok::<(), zbus::Error>(())
-    /// # }).unwrap();
-    /// ```
-    ///
-    /// # Caveats
-    ///
-    /// * Same as that of [`Connection::request_name`].
-    /// * If you wish to track changes to name ownership after this call, make sure that the
-    ///   `fdo::NameAcquiredStream` and/or `fdo::NameLostStream` instance(s) (requiring the `proxy`
-    ///   feature) are created **before** calling this method. Otherwise, you may loose the signal
-    ///   if it's emitted after this call but just before the stream instance get created.
-    pub async fn request_name_with_flags<'w, W>(
-        &self,
-        well_known_name: W,
-        flags: RequestNameFlags,
-    ) -> Result<RequestNameReply>
-    where
-        W: TryInto<WellKnownName<'w>>,
-        W::Error: Into<Error>,
-    {
-        let well_known_name = well_known_name.try_into().map_err(Into::into)?;
-
-        // Warn if requesting a name before setting up the object server, as this can cause
-        // method calls to be lost.
-        #[cfg(feature = "service")]
-        if self.is_bus() && self.inner.object_server.get().is_none() {
-            warn!(
-                "Requesting name `{well_known_name}` before setting up the object server. \
-                Method calls arriving before interfaces are registered may be lost. \
-                Consider using `connection::Builder::serve_at()` and `::name()` instead.",
-            );
-        }
-        let _requesting = self.inner.name_requests.lock().await;
-        let status = self
-            .inner
-            .registered_names
-            .lock()
-            .await
-            .get(&well_known_name)
-            .map(|registered| match registered.status {
-                NameStatus::Owner(_) => RequestNameReply::AlreadyOwner,
-                NameStatus::Queued(_) => RequestNameReply::InQueue,
-            });
-        if let Some(status) = status {
-            return Ok(status);
-        }
-
-        if !self.is_bus() {
-            self.inner.registered_names.lock().await.insert(
-                well_known_name.to_owned(),
-                RegisteredName::new(flags, NameStatus::Owner(None)),
-            );
-
-            return Ok(RequestNameReply::PrimaryOwner);
-        }
-
-        let acquired_stream = self
-            .add_match(name_signal_rule("NameAcquired", &well_known_name)?, None)
-            .await?;
-        let lost_stream = self
-            .add_match(name_signal_rule("NameLost", &well_known_name)?, None)
-            .await?;
-        let reply = self
-            .call_method(
-                Some("org.freedesktop.DBus"),
-                "/org/freedesktop/DBus",
-                Some("org.freedesktop.DBus"),
-                "RequestName",
-                &(well_known_name.clone(), flags),
-            )
-            .await?;
-        // The signals that came in before the reply tell of an ownership that the reply
-        // supersedes, such as those that a connection that took over held for the rules of the
-        // name since the hand-over, which the streams yield first.
-        let replied_at = reply.recv_position();
-        let reply = reply.body().deserialize::<RequestNameReply>()?;
-        let acquired_stream = match reply {
-            RequestNameReply::InQueue => Some(acquired_stream),
-            RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner => None,
-            RequestNameReply::Exists => return Err(Error::NameTaken),
-        };
-        let lost_stream = flags
-            .contains(RequestNameFlags::ALLOW_REPLACEMENT)
-            .then_some(lost_stream);
-        // Held from before the tasks that watch the name start until the name is in, so that they
-        // find it there, and that a hand-over that takes the names under the lock finds the tasks
-        // counted.
-        let mut names = self.inner.registered_names.lock().await;
-        let status = self.watch_name(&well_known_name, acquired_stream, lost_stream, replied_at);
-        names.insert(
-            well_known_name.to_owned(),
-            RegisteredName::new(flags, status),
-        );
-
-        Ok(reply)
-    }
-
-    /// Watch `name`, a well-known name of the connection, for the signals that tell how its
-    /// ownership changes, and give its status. Where `acquired` is given, the connection waits in
-    /// the queue of the name, and owns it once `acquired` yields a `NameAcquired` signal of it.
-    /// Otherwise, it owns the name. Where `lost` is given, as for a name that the connection lets
-    /// another connection take, the connection no longer has the name once `lost` yields a
-    /// `NameLost` signal of it. Those that came in before `from` are left out.
-    fn watch_name(
-        &self,
-        name: &WellKnownName<'_>,
-        acquired: Option<Receiver<Result<Message>>>,
-        lost: Option<Receiver<Result<Message>>>,
-        from: message::Sequence,
-    ) -> NameStatus {
-        let lost_task_name = format!("monitor_name_lost{{name={name}}}");
-        let lost_task_name_span = info_span!("monitor_name_lost", name = %name);
-        let name_lost_fut = lost.map(|mut lost_stream| {
-            let weak_conn = WeakConnection::from(self);
-            let well_known_name = name.to_owned();
-            // Counted from here on, for a hand-over to wait for, whether the task ever runs or not.
-            #[cfg(all(target_os = "linux", feature = "handover"))]
-            let watch = self.inner.name_watches.start();
-
-            async move {
-                #[cfg(all(target_os = "linux", feature = "handover"))]
-                let _watch = watch;
-                loop {
-                    let signal = next(&mut lost_stream).await;
-                    if let Some(Ok(signal)) = &signal
-                        && signal.recv_position() < from
-                    {
-                        continue;
-                    }
-                    let inner = match weak_conn.upgrade() {
-                        Some(conn) => conn.inner,
-                        None => break,
-                    };
-
-                    match signal {
-                        Some(signal) => match signal {
-                            Ok(_) => {
-                                info!(
-                                    "Connection `{}` lost name `{}`",
-                                    // SAFETY: This is bus connection so unique name can't be
-                                    // None.
-                                    inner.unique_name.get().unwrap(),
-                                    well_known_name
-                                );
-                                inner.registered_names.lock().await.remove(&well_known_name);
-
-                                break;
-                            }
-                            Err(e) => warn!("Failed to parse `NameLost` signal: {}", e),
-                        },
-                        None => {
-                            trace!("`NameLost` signal stream closed");
-                            // The stream ends as the connection goes, and the name with it, or
-                            // once the connection stopped reading for a hand-over and the stream
-                            // yielded each signal that the connection read: the hand-over then
-                            // holds the name as this task leaves it in the registry, for the
-                            // connection that takes over to watch from there.
-                            break;
-                        }
-                    }
-                }
-            }
-            .instrument(lost_task_name_span)
-        });
-        let Some(mut acquired_stream) = acquired else {
-            let task = name_lost_fut.map(|fut| self.runtime().spawn(lost_task_name, fut));
-
-            return NameStatus::Owner(task);
-        };
-        let weak_conn = WeakConnection::from(self);
-        let well_known_name = name.to_owned();
-        let task_name = format!("monitor_name_acquired{{name={well_known_name}}}");
-        let task_name_span = info_span!("monitor_name_acquired", name = %well_known_name);
-        // As for the other task, which this one spawns, if it does, once it is counted itself.
-        #[cfg(all(target_os = "linux", feature = "handover"))]
-        let watch = self.inner.name_watches.start();
-        let task = self.runtime().spawn(
-            task_name,
-            async move {
-                #[cfg(all(target_os = "linux", feature = "handover"))]
-                let _watch = watch;
-                loop {
-                    let signal = next(&mut acquired_stream).await;
-                    if let Some(Ok(signal)) = &signal
-                        && signal.recv_position() < from
-                    {
-                        continue;
-                    }
-                    let inner = match weak_conn.upgrade() {
-                        Some(conn) => conn.inner,
-                        None => break,
-                    };
-                    match signal {
-                        Some(signal) => match signal {
-                            Ok(_) => {
-                                let mut names = inner.registered_names.lock().await;
-                                if let Some(registered) = names.get_mut(&well_known_name) {
-                                    let task = name_lost_fut
-                                        .map(|fut| inner.runtime.spawn(lost_task_name, fut));
-                                    registered.status = NameStatus::Owner(task);
-
-                                    break;
-                                }
-                                // else the name was released in the meantime. :shrug:
-                            }
-                            Err(e) => warn!("Failed to parse `NameAcquired` signal: {}", e),
-                        },
-                        None => {
-                            trace!("`NameAcquired` signal stream closed");
-                            // As for the `NameLost` stream, above.
-                            break;
-                        }
-                    }
-                }
-            }
-            .instrument(task_name_span),
-        );
-
-        NameStatus::Queued(task)
-    }
-
-    /// Deregister a previously registered well-known name for this service on the bus.
-    ///
-    /// Use this method to deregister a well-known name, registered through
-    /// [`Connection::request_name`].
-    ///
-    /// Unless an error is encountered, returns `Ok(true)` if name was previously registered with
-    /// the bus through `self` and it has now been successfully deregistered, `Ok(false)` if name
-    /// was not previously registered or already deregistered.
-    pub async fn release_name<'w, W>(&self, well_known_name: W) -> Result<bool>
-    where
-        W: TryInto<WellKnownName<'w>>,
-        W::Error: Into<Error>,
-    {
-        let well_known_name: WellKnownName<'w> = well_known_name.try_into().map_err(Into::into)?;
-        let _releasing = self.inner.name_requests.lock().await;
-        // FIXME: Should be possible to avoid cloning/allocation here
-        let well_known_name = well_known_name.to_owned();
-        let names = &self.inner.registered_names;
-        if !names.lock().await.contains_key(&well_known_name) {
-            return Ok(false);
-        }
-
-        if !self.is_bus() {
-            names.lock().await.remove(&well_known_name);
-
-            return Ok(true);
-        }
-
-        let release = self
-            .method_call_builder(
-                Some(BusName::WellKnown(
-                    WellKnownName::from_static_str_unchecked("org.freedesktop.DBus"),
-                )),
-                ObjectPath::from_static_str_unchecked("/org/freedesktop/DBus"),
-                Some(InterfaceName::from_static_str_unchecked(
-                    "org.freedesktop.DBus",
-                )),
-                MemberName::from_static_str_unchecked("ReleaseName"),
-                Flags::empty(),
-            )
-            .build(&well_known_name)?;
-        let releasing = self
-            .inner
-            .pending_method_calls
-            .register_call(release.primary_header().serial_num())?;
-        // As for any other call (`Connection::send_method_call`).
-        #[cfg(all(target_os = "linux", feature = "handover"))]
-        self.inner.socket_status.stop.ensure_reading()?;
-        self.inner.socket_status.activity_event.notify(usize::MAX);
-        {
-            // The connection lets go of the name, and of the tasks that watch it, before the call
-            // goes out to the bus, under the lock that a send takes to write and a hand-over takes
-            // the names under. So a hand-over either finds the name gone, and the call among what
-            // the connection wrote or has left to write, or the name there, and takes the write
-            // half, for want of which the call then fails. The name is gone however the send ends,
-            // as one that fails midway, or whose future is dropped as it waits for the socket or
-            // for a flush, leaves the rest of the call for the next send or flush to write. Where
-            // it wrote nothing of the call, the bus still has the name that the connection let go
-            // of, and a request of the name gets it back.
-            let mut write = self.inner.socket_write.lock().await;
-            names.lock().await.remove(&well_known_name);
-            write.send_message(&release).await?;
-        }
-
-        self.wait_for_reply(releasing)
-            .await?
-            .body()
-            .deserialize::<ReleaseNameReply>()
-            .map(|r| r == ReleaseNameReply::Released)
-    }
-
     /// Check if `self` is a connection to a message bus.
     ///
     /// This will return `false` for p2p connections. When the `p2p` feature is disabled, this will
@@ -1292,7 +921,7 @@ impl Connection {
 
     /// The method calls that the object server has under way, and those that it leaves as the
     /// connection is handed over.
-    #[cfg(all(target_os = "linux", feature = "handover", feature = "service"))]
+    #[cfg(all(target_os = "linux", feature = "handover"))]
     pub(crate) fn calls(&self) -> &Arc<Calls> {
         self.inner.calls.get_or_create()
     }
@@ -1300,7 +929,7 @@ impl Connection {
     /// Have the method calls under way include the work that a method leaves to be done once
     /// its call is answered, until what this gives is dropped. It gives nothing on a connection
     /// with no object server, which has no calls.
-    #[cfg(all(target_os = "linux", feature = "handover", feature = "service"))]
+    #[cfg(all(target_os = "linux", feature = "handover"))]
     pub(crate) fn follow_up(&self) -> Option<UnderWay> {
         self.inner.calls.of_object_server().map(Calls::follow_up)
     }
@@ -1458,8 +1087,8 @@ impl Connection {
         let entry = match subscriptions.entry(rule.clone()) {
             // The bus may or may not have a rule whose streams are all gone, but whose removal it
             // answered no to, or that was given up on. Such a rule is added afresh, so that the bus
-            // has it for sure, and so that a hand-over carries it over, counting each time that the
-            // bus may have it.
+            // has it for sure, and a hand-over counts each time that the bus may have it, to remove
+            // it as many times.
             Entry::Occupied(e) if e.get().0 == 0 => {
                 e.remove();
                 self.inner
@@ -1474,39 +1103,6 @@ impl Connection {
         };
         match entry {
             Entry::Vacant(e) => {
-                // A rule that the connection took over is at the bus already, and its queue holds
-                // the signals that came in for it since, which the stream yields first. The queue
-                // goes on letting go of its oldest signals once it's full, rather than hold the
-                // reader up, until its streams have caught up with it (`MessageStream`), so that
-                // the signals held for a stream that its program is yet to read, as while it waits
-                // for the reply to a call first, can't hold that reply up.
-                #[cfg(all(target_os = "linux", feature = "handover"))]
-                {
-                    // Taken once the lock is held, so that a caller that gives up while it waits
-                    // for the lock leaves the queue in place.
-                    let senders = self.inner.msg_senders.lock().await;
-                    if let Some(mut receiver) = self.take_queue(e.key()) {
-                        // As below.
-                        if senders.is_empty() {
-                            return Err(self.reader_ended_error());
-                        }
-                        // The queue keeps the room that it had in the connection that handed it
-                        // over, unless the stream asks for more.
-                        if let Some(max_queued) = max_queued
-                            && max_queued > receiver.capacity()
-                        {
-                            receiver.set_capacity(max_queued);
-                        }
-                        // Made at the tail of the queue, as an inactive handle takes no messages,
-                        // rather than from a clone of the receiver, which would walk over the
-                        // signals held for the stream.
-                        let queue = receiver.new_receiver().deactivate();
-                        self.holds(e.key(), &queue);
-                        e.insert((1, queue));
-
-                        return Ok(receiver);
-                    }
-                }
                 let max_queued = max_queued.unwrap_or(DEFAULT_MAX_QUEUED);
                 let (sender, mut receiver) = channel(max_queued);
                 receiver.set_await_active(false);
@@ -1533,20 +1129,15 @@ impl Connection {
                     added?;
                 }
                 // The reader may have ended or stopped in the meantime, and closed the channels of
-                // the others. The subscription is only recorded once its channel is in place, and
-                // a hand-over, which waits for the reader to stop, carries its rule over from then
-                // on.
-                let queue = receiver.clone().deactivate();
+                // the others. The subscription is only recorded once its channel is in place.
                 {
                     let mut senders = self.inner.msg_senders.lock().await;
                     if senders.is_empty() {
                         return Err(self.reader_ended_error());
                     }
                     senders.insert(Some(rule), sender);
-                    #[cfg(all(target_os = "linux", feature = "handover"))]
-                    self.holds(e.key(), &queue);
                 }
-                e.insert((1, queue));
+                e.insert((1, receiver.clone().deactivate()));
 
                 Ok(receiver)
             }
@@ -1580,16 +1171,16 @@ impl Connection {
 
     pub(crate) async fn remove_match(&self, rule: OwnedMatchRule) -> Result<bool> {
         use std::collections::hash_map::Entry;
-        // The rules of a connection that a hand-over asked to stop reading, or that was handed
-        // over, as one whose peer closed its end is without being asked, are the hand-over's to
-        // carry over or remove, by the streams that the connection had as it stopped: a stream
-        // that the stop ends, and that its program then drops, is one of those. Nor does this
-        // wait for the lock, which a call that adds a rule and that was given up on may hold for
-        // good.
+        // The rules of a connection that a hand-over asked to stop reading, or whose reader came
+        // to the end of the input, as where its peer closed its end, or that was handed over, are
+        // the hand-over's to remove, as the connection reads no answer from the bus any more: a
+        // stream that the stop or the end of the input ends, and that its program or the task that
+        // watched a name then drops, leaves its rule to the hand-over. Nor does this wait for the
+        // lock, which a call that adds a rule and that was given up on may hold for good.
         #[cfg(all(target_os = "linux", feature = "handover"))]
         {
             let stop = &self.inner.socket_status.stop;
-            if stop.asked() || stop.handed_over() {
+            if stop.asked() || stop.ended_streams() || stop.handed_over() {
                 return Ok(false);
             }
         }
@@ -1602,10 +1193,6 @@ impl Connection {
                 let rule = e.key().inner().clone();
                 e.get_mut().0 -= 1;
                 if e.get().0 == 0 {
-                    // Before the bus is asked to remove the rule, so that a hand-over from then on
-                    // removes it too, rather than carry it over.
-                    #[cfg(all(target_os = "linux", feature = "handover"))]
-                    self.lets_go_of(e.key());
                     if self.adds_at_bus(&rule) {
                         let removed = self
                             .call_method(
@@ -1740,7 +1327,7 @@ impl Connection {
                 object_server: OnceLock::new(),
                 #[cfg(feature = "service")]
                 object_server_dispatch_task: OnceLock::new(),
-                #[cfg(all(target_os = "linux", feature = "handover", feature = "service"))]
+                #[cfg(all(target_os = "linux", feature = "handover"))]
                 calls: CallsSlot::default(),
                 #[cfg(all(target_os = "linux", feature = "handover"))]
                 writing_left: Default::default(),
@@ -1949,7 +1536,6 @@ impl Connection {
         already_read: Vec<u8>,
         #[cfg(unix)] already_received_fds: Vec<std::os::fd::OwnedFd>,
         #[cfg(feature = "bus-impl")] validate_bodies: bool,
-        #[cfg(all(target_os = "linux", feature = "handover"))] taken_over: Vec<(Message, Had)>,
     ) {
         let inner = &self.inner;
         #[cfg(all(target_os = "linux", feature = "handover"))]
@@ -1969,16 +1555,6 @@ impl Connection {
             #[cfg(feature = "bus-impl")]
             validate_bodies,
         );
-        #[cfg(all(target_os = "linux", feature = "handover"))]
-        let reader = {
-            // With no message taken over, nobody had any before.
-            if !taken_over.is_empty() {
-                let stop = &inner.socket_status.stop;
-                stop.take_over(taken_over.iter().map(|(_, had)| *had));
-            }
-
-            reader.yielding_first(taken_over)
-        };
         inner
             .socket_reader_task
             .set(reader.spawn(&inner.runtime))
@@ -2018,763 +1594,14 @@ impl From<&Connection> for WeakConnection {
     }
 }
 
-/// A well-known name that the connection requested ([`Connection::request_name_with_flags`]), with
-/// whether it owns the name or waits in its queue.
-#[cfg(feature = "comms")]
-#[derive(Debug)]
-struct RegisteredName {
-    /// The flags that the name was requested with, which a hand-over of the connection carries
-    /// over along with the name.
-    #[cfg(all(target_os = "linux", feature = "handover"))]
-    flags: RequestNameFlags,
-    status: NameStatus,
-}
-
-#[cfg(feature = "comms")]
-impl RegisteredName {
-    fn new(flags: RequestNameFlags, status: NameStatus) -> Self {
-        #[cfg(not(all(target_os = "linux", feature = "handover")))]
-        let _ = flags;
-
-        Self {
-            #[cfg(all(target_os = "linux", feature = "handover"))]
-            flags,
-            status,
-        }
-    }
-}
-
-#[cfg(feature = "comms")]
-#[derive(Debug)]
-enum NameStatus {
-    // The task waits for name lost signal if owner allows replacement.
-    Owner(#[allow(unused)] Option<Task<()>>),
-    // The task waits for name acquisition signal.
-    Queued(#[allow(unused)] Task<()>),
-}
-
-/// The match rule of the `member` signals of the bus, `NameAcquired` or `NameLost`, of the
-/// well-known name `name`.
-#[cfg(feature = "comms")]
-fn name_signal_rule(member: &'static str, name: &WellKnownName<'_>) -> Result<OwnedMatchRule> {
-    let rule = MatchRule::fdo_signal_builder(member)
-        .arg(0, name.as_ref())
-        .build()?;
-
-    Ok(rule.into())
-}
-
 #[cfg(feature = "comms")]
 #[cfg(test)]
-mod tests {
-    #[cfg(all(feature = "service", any(feature = "default-rt", feature = "tokio")))]
-    use super::*;
-    #[cfg(all(
-        feature = "proxy",
-        feature = "service",
-        any(feature = "default-rt", feature = "tokio")
-    ))]
-    use crate::fdo::DBusProxy;
-    use crate::runtime::io::tests::RefusedPort;
-    #[cfg(all(feature = "service", any(feature = "default-rt", feature = "tokio")))]
-    use ntest::timeout;
-    #[cfg(all(feature = "service", any(feature = "default-rt", feature = "tokio")))]
-    use std::{pin::pin, time::Duration};
-    #[cfg(all(
-        feature = "proxy",
-        feature = "service",
-        any(feature = "default-rt", feature = "tokio")
-    ))]
-    use test_log::test;
-
-    #[cfg(windows)]
-    #[test]
-    fn connect_autolaunch_session_bus() {
-        let addr =
-            crate::win32::autolaunch_bus_address().expect("Unable to get session bus address");
-
-        crate::block_on(async {
-            addr.connect(&crate::runtime::Runtime::default_for_build()?)
-                .await
-        })
-        .expect("Unable to connect to session bus");
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn connect_launchd_session_bus() {
-        use crate::address::{Address, Transport, transport::Launchd};
-        crate::block_on(async {
-            let addr = Address::from(Transport::Launchd(Launchd::new(
-                "DBUS_LAUNCHD_SESSION_BUS_SOCKET",
-            )));
-            addr.connect(&crate::runtime::Runtime::default_for_build()?)
-                .await
-        })
-        .expect("Unable to connect to session bus");
-    }
-
-    #[test]
-    #[ntest::timeout(15000)]
-    fn a_session_connection_over_an_external_runtime() {
-        crate::utils::block_on(async {
-            let connection = super::Builder::session()
-                .runtime(crate::runtime::test_runtime::TestRuntime::new())
-                .build()
-                .await
-                .unwrap();
-
-            connection
-                .call_method(
-                    Some("org.freedesktop.DBus"),
-                    "/org/freedesktop/DBus",
-                    Some("org.freedesktop.DBus.Peer"),
-                    "Ping",
-                    &(),
-                )
-                .await
-                .unwrap();
-        });
-    }
-
-    #[test]
-    #[ntest::timeout(15000)]
-    fn a_tcp_host_name_resolves_through_spawn_blocking() {
-        let runtime = crate::runtime::test_runtime::TestRuntime::new();
-        // A connection to a name tries every address that name resolves to, so the port has to
-        // be refused on all of them.
-        let refused = RefusedPort::for_host("localhost");
-        let address = format!("tcp:host=localhost,port={}", refused.port());
-
-        let error = connection_error(address.as_str(), runtime.clone());
-
-        assert!(
-            matches!(&error, crate::Error::Connection(e, _)
-                if e.kind() == std::io::ErrorKind::ConnectionRefused),
-            "connecting to a closed port reported `{error}` rather than a refused connection",
-        );
-        // The test runtime connects on blocking work as well: one call for each address the name
-        // resolves to, since a refused connection moves on to the next one, and one for the
-        // lookup itself.
-        let addresses = std::net::ToSocketAddrs::to_socket_addrs(&("localhost", refused.port()))
-            .unwrap()
-            .count();
-        assert_eq!(
-            runtime.blocking_calls(),
-            addresses + 1,
-            "the host name was resolved without asking the runtime for blocking work",
-        );
-    }
-
-    #[test]
-    #[ntest::timeout(15000)]
-    fn a_tcp_literal_skips_resolution() {
-        let runtime = crate::runtime::test_runtime::TestRuntime::new();
-        let refused = RefusedPort::on(std::net::Ipv4Addr::LOCALHOST.into());
-        let address = format!("tcp:host=127.0.0.1,port={}", refused.port());
-
-        let error = connection_error(address.as_str(), runtime.clone());
-
-        assert!(
-            matches!(&error, crate::Error::Connection(e, _)
-                if e.kind() == std::io::ErrorKind::ConnectionRefused),
-            "connecting to a closed port reported `{error}` rather than a refused connection",
-        );
-        // The one call is the connect, which the test runtime makes on blocking work.
-        assert_eq!(
-            runtime.blocking_calls(),
-            1,
-            "an address that is already an IP address was handed to the resolver anyway",
-        );
-    }
-
-    /// The error a connection to `address` over `runtime` fails with.
-    fn connection_error(
-        address: &str,
-        runtime: crate::runtime::test_runtime::TestRuntime,
-    ) -> crate::Error {
-        crate::utils::block_on(super::Builder::address(address).runtime(runtime).build())
-            .unwrap_err()
-    }
-
-    #[cfg(all(
-        feature = "proxy",
-        feature = "service",
-        any(feature = "default-rt", feature = "tokio")
-    ))]
-    #[test]
-    #[timeout(15000)]
-    fn disconnect_on_drop() {
-        // Reproducer for https://github.com/z-galaxy/zbus/issues/308 where setting up the
-        // objectserver would cause the connection to not disconnect on drop.
-        crate::utils::block_on(test_disconnect_on_drop());
-    }
-
-    #[cfg(all(
-        feature = "proxy",
-        feature = "service",
-        any(feature = "default-rt", feature = "tokio")
-    ))]
-    async fn test_disconnect_on_drop() {
-        use futures_lite::StreamExt;
-
-        #[derive(Default)]
-        struct MyInterface {}
-
-        #[crate::interface(name = "dev.peelz.FooBar.Baz")]
-        impl MyInterface {
-            fn do_thing(&self) {}
-        }
-        let name = "dev.peelz.foobar";
-        let connection = Builder::session()
-            .name(name)
-            .serve_at("/dev/peelz/FooBar", MyInterface::default())
-            .build()
-            .await
-            .unwrap();
-
-        let connection2 = Connection::session().await.unwrap();
-        let dbus = DBusProxy::new(&connection2).await.unwrap();
-        let mut stream = dbus
-            .receive_name_owner_changed_with_args(&[(0, name), (2, "")])
-            .await
-            .unwrap();
-
-        drop(connection);
-
-        // If the connection is not dropped, this will hang forever.
-        stream.next().await.unwrap();
-
-        // Let's still make sure the name is gone.
-        let name_has_owner = dbus.name_has_owner(name.try_into().unwrap()).await.unwrap();
-        assert!(!name_has_owner);
-    }
-
-    #[cfg(all(feature = "service", any(feature = "default-rt", feature = "tokio")))]
-    #[tokio::test(start_paused = true)]
-    #[timeout(15000)]
-    async fn test_graceful_shutdown() {
-        // If we have a second reference, it should wait until we drop it.
-        let connection = Connection::session().await.unwrap();
-        let clone = connection.clone();
-        let mut shutdown = pin!(connection.graceful_shutdown());
-        // Due to start_paused above, tokio will auto-advance time once the runtime is idle.
-        // See https://docs.rs/tokio/latest/tokio/time/fn.pause.html.
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(u64::MAX)) => {},
-            _ = &mut shutdown => {
-                panic!("Graceful shutdown unexpectedly completed");
-            }
-        }
-
-        drop(clone);
-        shutdown.await;
-
-        // An outstanding method call should also be sufficient to keep the connection alive.
-        struct GracefulInterface {
-            method_called: Event,
-            wait_before_return: Option<EventListener>,
-            announce_done: Event,
-        }
-
-        #[crate::interface(name = "dev.peelz.TestGracefulShutdown")]
-        impl GracefulInterface {
-            async fn do_thing(&mut self) {
-                self.method_called.notify(1);
-                if let Some(listener) = self.wait_before_return.take() {
-                    listener.await;
-                }
-                self.announce_done.notify(1);
-            }
-        }
-
-        let method_called = Event::new();
-        let method_called_listener = method_called.listen();
-
-        let trigger_return = Event::new();
-        let wait_before_return = Some(trigger_return.listen());
-
-        let announce_done = Event::new();
-        let done_listener = announce_done.listen();
-
-        let interface = GracefulInterface {
-            method_called,
-            wait_before_return,
-            announce_done,
-        };
-
-        let name = "dev.peelz.TestGracefulShutdown";
-        let obj = "/dev/peelz/TestGracefulShutdown";
-        let connection = Builder::session()
-            .name(name)
-            .serve_at(obj, interface)
-            .build()
-            .await
-            .unwrap();
-
-        // Call the method from another connection - it won't return until we tell it to.
-        let client_conn = Connection::session().await.unwrap();
-        tokio::spawn(async move {
-            client_conn
-                .call_method(Some(name), obj, Some(name), "DoThing", &())
-                .await
-                .unwrap();
-        });
-
-        // Avoid races - make sure we've actually received the method call before we drop our
-        // Connection handle.
-        method_called_listener.await;
-
-        let mut shutdown = pin!(connection.graceful_shutdown());
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(u64::MAX)) => {},
-            _ = &mut shutdown => {
-                // While that method call is outstanding, graceful shutdown should not complete.
-                panic!("Graceful shutdown unexpectedly completed");
-            }
-        }
-
-        // If we let the call complete, then the shutdown should complete eventually.
-        trigger_return.notify(1);
-        shutdown.await;
-
-        // The method call should have been allowed to finish properly.
-        done_listener.await;
-    }
-
-    /// A clone of a stream for a match rule goes on yielding the signals of the rule once the
-    /// stream is gone, and the connection removes the rule only once the clone is gone too.
-    #[cfg(any(feature = "default-rt", feature = "tokio"))]
-    #[test]
-    #[ntest::timeout(15000)]
-    fn a_clone_of_a_stream_for_a_match_rule_outlives_it() {
-        use futures_util::StreamExt;
-
-        use crate::{AsyncDrop, MatchRule, MessageStream, OwnedMatchRule, message::Type};
-
-        crate::block_on(async {
-            let conn = super::Connection::session().await.unwrap();
-            let emitter = super::Connection::session().await.unwrap();
-            let rule: OwnedMatchRule = MatchRule::builder()
-                .msg_type(Type::Signal)
-                .sender(emitter.unique_name().unwrap().as_str())
-                .interface("org.zbus.CloneTest")
-                .build()
-                .unwrap()
-                .to_owned()
-                .into();
-            let stream = MessageStream::for_match_rule(rule.clone(), &conn, None)
-                .await
-                .unwrap();
-            let mut clone = stream.clone();
-            stream.async_drop().await;
-
-            emitter
-                .emit_signal(
-                    None::<()>,
-                    "/org/zbus/CloneTest",
-                    "org.zbus.CloneTest",
-                    "Test",
-                    &(),
-                )
-                .await
-                .unwrap();
-            let signal = clone.next().await.unwrap().unwrap();
-            assert_eq!(signal.header().member().unwrap(), "Test");
-            clone.async_drop().await;
-            assert!(!conn.inner.subscriptions.lock().await.contains_key(&rule));
-        });
-    }
-}
+mod tests;
 
 // Every pipe here is a real socket, which only a backend can create.
 #[cfg(feature = "p2p")]
 #[cfg(all(test, any(feature = "default-rt", feature = "tokio")))]
-mod p2p_tests {
-    use crate::wire::{Endian, NATIVE_ENDIAN};
-    use futures_util::TryStreamExt;
-    use ntest::timeout;
-    use test_log::test;
-    use zruntime::Event;
+mod p2p_tests;
 
-    use super::{Builder, Connection, socket};
-    #[cfg(all(unix, feature = "tokio", feature = "default-rt"))]
-    use crate::runtime::Runtime;
-    use crate::{Guid, Message, MessageStream, Result, conn::AuthMechanism};
-
-    // Same numbered client and server are already paired up.
-    async fn test_p2p(
-        server1: Connection,
-        client1: Connection,
-        server2: Connection,
-        client2: Connection,
-    ) -> Result<()> {
-        let forward1 = {
-            let stream = MessageStream::from(server1.clone());
-            let sink = client2.clone();
-
-            stream.try_for_each(move |msg| {
-                let sink = sink.clone();
-                async move { sink.send(&msg).await }
-            })
-        };
-        let forward2 = {
-            let stream = MessageStream::from(client2.clone());
-            let sink = server1.clone();
-
-            stream.try_for_each(move |msg| {
-                let sink = sink.clone();
-                async move { sink.send(&msg).await }
-            })
-        };
-        let _forward_task = client1.runtime().spawn("forward_task", async move {
-            let _ = futures_util::try_join!(forward1, forward2);
-        });
-
-        let server_ready = Event::new();
-        let server_ready_listener = server_ready.listen();
-        let client_done = Event::new();
-        let client_done_listener = client_done.listen();
-
-        let server_future = async move {
-            let mut stream = MessageStream::from(&server2);
-            server_ready.notify(1);
-            let method = loop {
-                let m = stream.try_next().await?.unwrap();
-                if m.to_string() == "Method call Test" {
-                    assert_eq!(m.body().deserialize::<u64>().unwrap(), 64);
-                    break m;
-                }
-            };
-
-            // Send another message first to check the queueing function on client side.
-            server2
-                .emit_signal(None::<()>, "/", "org.zbus.p2p", "ASignalForYou", &())
-                .await?;
-            server2.reply(&method.header(), &("yay")).await?;
-            client_done_listener.await;
-
-            Ok(())
-        };
-
-        let client_future = async move {
-            let mut stream = MessageStream::from(&client1);
-            server_ready_listener.await;
-            // We want to set non-native endian to ensure that:
-            // 1. the message is actually encoded with the specified endian.
-            // 2. the server side is able to decode it and replies in the same encoding.
-            let endian = match NATIVE_ENDIAN {
-                Endian::Little => Endian::Big,
-                Endian::Big => Endian::Little,
-            };
-            let method = Message::method_call("/", "Test")
-                .interface("org.zbus.p2p")
-                .endian(endian)
-                .build(&64u64)?;
-            client1.send(&method).await?;
-            // Check we didn't miss the signal that was sent during the call.
-            let m = stream.try_next().await?.unwrap();
-            client_done.notify(1);
-            assert_eq!(m.to_string(), "Signal ASignalForYou");
-            let reply = stream.try_next().await?.unwrap();
-            assert_eq!(reply.to_string(), "Method return");
-            // Check if the reply was in the non-native endian.
-            assert_eq!(Endian::from(reply.primary_header().endian_sig()), endian);
-            reply.body().deserialize::<String>()
-        };
-
-        let (val, _) = futures_util::try_join!(client_future, server_future,)?;
-        assert_eq!(val, "yay");
-
-        Ok(())
-    }
-
-    #[test]
-    #[timeout(15000)]
-    fn tcp_p2p() {
-        crate::utils::block_on(test_tcp_p2p()).unwrap();
-    }
-
-    async fn test_tcp_p2p() -> Result<()> {
-        let (server1, client1) = tcp_p2p_pipe().await?;
-        let (server2, client2) = tcp_p2p_pipe().await?;
-
-        test_p2p(server1, client1, server2, client2).await
-    }
-
-    async fn tcp_p2p_pipe() -> Result<(Connection, Connection)> {
-        let guid = Guid::generate();
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let p1 = std::net::TcpStream::connect(addr).unwrap();
-        let p0 = listener.incoming().next().unwrap().unwrap();
-
-        futures_util::try_join!(
-            Builder::tcp_stream(p0)
-                .server(guid)
-                .p2p()
-                .auth_mechanism(AuthMechanism::Anonymous)
-                .build(),
-            Builder::tcp_stream(p1).p2p().build(),
-        )
-    }
-
-    // The server side of a connection keeps the credentials of the client that its handshake
-    // looked up, and gives them while a send holds the socket up.
-    #[cfg(unix)]
-    #[test]
-    #[timeout(15000)]
-    fn server_keeps_the_credentials_of_its_handshake() {
-        crate::utils::block_on(async {
-            // The client comes first.
-            let (_client, server) = unix_p2p_pipe().await.unwrap();
-
-            let _sending = server.inner.socket_write.lock().await;
-            let credentials = server.peer_creds().await.unwrap();
-            assert_eq!(credentials.unix_user_id(), Some(crate::process::geteuid()));
-        });
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[timeout(15000)]
-    fn unix_p2p() {
-        crate::utils::block_on(test_unix_p2p()).unwrap();
-    }
-
-    #[cfg(unix)]
-    async fn test_unix_p2p() -> Result<()> {
-        let (server1, client1) = unix_p2p_pipe().await?;
-        let (server2, client2) = unix_p2p_pipe().await?;
-
-        test_p2p(server1, client1, server2, client2).await
-    }
-
-    #[cfg(unix)]
-    async fn unix_p2p_pipe() -> Result<(Connection, Connection)> {
-        use std::os::unix::net::UnixStream;
-
-        let guid = Guid::generate();
-
-        let (p0, p1) = UnixStream::pair().unwrap();
-
-        futures_util::try_join!(
-            Builder::unix_stream(p1).p2p().build(),
-            Builder::unix_stream(p0).server(guid).p2p().build(),
-        )
-    }
-
-    // A connection built outside every Tokio context lands on zruntime, even where Tokio is
-    // compiled in, and carries a whole peer-to-peer conversation there. The driver is
-    // `futures_lite`, which leaves the calling thread free of a Tokio context;
-    // `crate::utils::block_on` would establish one on this build and so send the builder to the
-    // Tokio arm instead. The guard on the spawned task is that runtime's own timer, so the task
-    // and the timer are both under test here.
-    #[cfg(all(unix, feature = "tokio", feature = "default-rt"))]
-    #[test]
-    #[timeout(15000)]
-    fn unix_p2p_zruntime_backend() {
-        use futures_lite::FutureExt;
-        use std::time::Duration;
-
-        futures_lite::future::block_on(async {
-            let (server1, client1) = unix_p2p_pipe().await.unwrap();
-            assert!(matches!(server1.runtime(), Runtime::ZRuntime(_)));
-            assert!(matches!(client1.runtime(), Runtime::ZRuntime(_)));
-
-            server1
-                .runtime()
-                .spawn("a task outside every Tokio context", async {
-                    assert!(
-                        tokio::runtime::Handle::try_current().is_err(),
-                        "the task unexpectedly entered a Tokio runtime",
-                    );
-                })
-                .or(async {
-                    client1.runtime().sleep(Duration::from_secs(5)).await;
-                    panic!("the spawned task did not run");
-                })
-                .await
-                .unwrap();
-
-            let (server2, client2) = unix_p2p_pipe().await.unwrap();
-
-            test_p2p(server1, client1, server2, client2).await.unwrap();
-        });
-    }
-
-    #[test]
-    #[timeout(15000)]
-    fn channel_pair() {
-        crate::utils::block_on(test_channel_pair()).unwrap();
-    }
-
-    async fn test_channel_pair() -> Result<()> {
-        let (server1, client1) = create_channel_pair().await;
-        let (server2, client2) = create_channel_pair().await;
-
-        test_p2p(server1, client1, server2, client2).await
-    }
-
-    async fn create_channel_pair() -> (Connection, Connection) {
-        let (a, b) = socket::Channel::pair();
-
-        let guid = crate::Guid::generate();
-        let conn1 = Builder::authenticated_socket(a, guid.clone())
-            .p2p()
-            .build()
-            .await
-            .unwrap();
-        let conn2 = Builder::authenticated_socket(b, guid)
-            .p2p()
-            .build()
-            .await
-            .unwrap();
-
-        (conn1, conn2)
-    }
-
-    /// The messages of a `send_all` reach the peer in order, each with its own file descriptors,
-    /// over a unix socket, whose write half sends several at once, and over a channel, whose write
-    /// half sends them one by one.
-    #[cfg(unix)]
-    #[test]
-    #[timeout(15000)]
-    fn send_all() {
-        crate::utils::block_on(async {
-            let (server, client) = unix_p2p_pipe().await?;
-            assert_sent_all(&client, &server).await?;
-            let (server, client) = create_channel_pair().await;
-            assert_sent_all(&client, &server).await
-        })
-        .unwrap();
-    }
-
-    /// Has `sender` send 20 messages at once, every seventh of which, from the fourth on, carries
-    /// a file descriptor, and checks that `receiver` gets them as they were sent.
-    #[cfg(unix)]
-    async fn assert_sent_all(sender: &Connection, receiver: &Connection) -> Result<()> {
-        let mut stream = MessageStream::from(receiver);
-        let stdout = std::io::stdout();
-        let msgs = (0..20u32)
-            .map(|i| {
-                let builder = Message::signal("/", "org.zbus.p2p", "Batch");
-                if i % 7 == 3 {
-                    builder.build(&(i, crate::Fd::from(&stdout)))
-                } else {
-                    builder.build(&i)
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        sender.send_all(&msgs).await?;
-
-        for sent in &msgs {
-            let received = stream.try_next().await?.unwrap();
-            assert_eq!(
-                received.primary_header().serial_num(),
-                sent.primary_header().serial_num(),
-            );
-            assert_eq!(received.data().fds().len(), sent.data().fds().len());
-        }
-
-        Ok(())
-    }
-
-    /// A `send_all` over a connection that can't pass file descriptors fails if any of its
-    /// messages carries some, before it sends anything.
-    #[cfg(unix)]
-    #[test]
-    #[timeout(15000)]
-    fn send_all_of_fds_without_fd_passing() {
-        crate::utils::block_on(async {
-            let (server, client) = tcp_p2p_pipe().await?;
-            let mut stream = MessageStream::from(&server);
-            let stdout = std::io::stdout();
-            let msgs = [
-                Message::signal("/", "org.zbus.p2p", "First").build(&())?,
-                Message::signal("/", "org.zbus.p2p", "WithFd").build(&crate::Fd::from(&stdout))?,
-            ];
-
-            let error = client.send_all(&msgs).await.unwrap_err();
-            assert!(
-                matches!(error, crate::Error::Unsupported),
-                "the messages failed with `{error}` rather than as unsupported",
-            );
-
-            // Nothing went out: the next message is the first one that the peer gets.
-            let next = Message::signal("/", "org.zbus.p2p", "Next").build(&())?;
-            client.send_all(std::slice::from_ref(&next)).await?;
-            let received = stream.try_next().await?.unwrap();
-            assert_eq!(
-                received.primary_header().serial_num(),
-                next.primary_header().serial_num(),
-            );
-
-            Result::Ok(())
-        })
-        .unwrap();
-    }
-
-    /// `send_all` hands its messages to the write half of the socket all at once.
-    #[test]
-    #[timeout(15000)]
-    fn send_all_hands_the_messages_over_at_once() {
-        /// A write half that only takes several messages at a time.
-        #[derive(Debug)]
-        struct AtOnce(socket::channel::Writer);
-
-        #[async_trait::async_trait]
-        impl socket::WriteHalf for AtOnce {
-            async fn send_message(&mut self, _msg: &Message) -> Result<()> {
-                panic!("a message was handed over on its own");
-            }
-
-            async fn send_messages(&mut self, msgs: &[Message]) -> Result<()> {
-                for msg in msgs {
-                    self.0.send_message(msg).await?;
-                }
-
-                Ok(())
-            }
-
-            async fn close(&mut self) -> std::io::Result<()> {
-                self.0.close().await
-            }
-        }
-
-        crate::utils::block_on(async {
-            let (a, b) = socket::Channel::pair();
-            let (read, write) = socket::Socket::split(a).take();
-            let a = socket::Split::new(
-                Box::new(read) as Box<dyn socket::ReadHalf>,
-                Box::new(AtOnce(write)) as Box<dyn socket::WriteHalf>,
-            );
-            let guid = Guid::generate();
-            let sender = Builder::authenticated_socket(a, guid.clone())
-                .p2p()
-                .build()
-                .await?;
-            let receiver = Builder::authenticated_socket(b, guid).p2p().build().await?;
-            let mut stream = MessageStream::from(&receiver);
-            let msgs = [
-                Message::signal("/", "org.zbus.p2p", "First").build(&())?,
-                Message::signal("/", "org.zbus.p2p", "Second").build(&())?,
-            ];
-
-            sender.send_all(&msgs).await?;
-
-            for sent in &msgs {
-                let received = stream.try_next().await?.unwrap();
-                assert_eq!(
-                    received.primary_header().serial_num(),
-                    sent.primary_header().serial_num(),
-                );
-            }
-
-            Result::Ok(())
-        })
-        .unwrap();
-    }
-}
+#[cfg(all(test, unix, feature = "p2p"))]
+mod test_utils;

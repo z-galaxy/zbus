@@ -50,12 +50,6 @@ impl Sequence {
     /// A sequence number that is higher than any other; used by errors that terminate a stream.
     #[cfg(feature = "comms")]
     pub(crate) const LAST: Self = Self { recv_seq: u64::MAX };
-
-    /// The position itself, which is 1 for the first message that a connection received.
-    #[cfg(all(target_os = "linux", feature = "handover"))]
-    pub(crate) fn get(self) -> u64 {
-        self.recv_seq
-    }
 }
 
 /// A D-Bus Message.
@@ -336,10 +330,10 @@ impl Message {
     /// The message, at position `recv_seq` of those that a connection received.
     ///
     /// The position is set on the message itself, unless a clone of it is held elsewhere, such as
-    /// by the sender of one that came over a channel, or by a stream of a connection that was
-    /// handed over. That clone keeps its own position, so the message is then a new one, which
-    /// shares the bytes and the file descriptors of this one, and what was parsed of them.
-    #[cfg(any(feature = "p2p", all(target_os = "linux", feature = "handover")))]
+    /// by the sender of one that came over a channel. That clone keeps its own position, so the
+    /// message is then a new one, which shares the bytes and the file descriptors of this one, and
+    /// what was parsed of them.
+    #[cfg(feature = "p2p")]
     pub(crate) fn at_position(mut self, recv_seq: u64) -> Self {
         if let Some(inner) = Arc::get_mut(&mut self.inner) {
             inner.recv_seq = Sequence { recv_seq };

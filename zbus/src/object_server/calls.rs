@@ -119,7 +119,7 @@ impl Calls {
     /// or before it ever ran.
     pub(crate) fn start(self: &Arc<Self>) -> Taking {
         let mut task = self.task();
-        task.state = TaskState::Running;
+        task.running = true;
 
         Taking {
             calls: self.clone(),
@@ -128,9 +128,8 @@ impl Calls {
         }
     }
 
-    /// Hand the object server `calls`, the method calls that the connection took over and that
-    /// no object server had, oldest first, before its task starts: the task takes them ahead of
-    /// those of its stream.
+    /// Hand the object server `calls`, the method calls that the connection took over, oldest
+    /// first, before its task starts: the task takes them ahead of those of its stream.
     pub(crate) fn hand(&self, calls: VecDeque<Message>) {
         self.task().handed = calls;
     }
@@ -197,12 +196,6 @@ impl Calls {
         }
     }
 
-    /// Whether the object server ever took calls: whether its task started, so that it had every
-    /// method call that the connection read since, but for those that it left.
-    pub(crate) fn started(&self) -> bool {
-        !matches!(self.task().state, TaskState::NotStarted)
-    }
-
     /// Take the calls that the object server left, oldest first, as the connection is handed over
     /// with them.
     pub(crate) fn take_left(&self) -> VecDeque<Message> {
@@ -211,7 +204,7 @@ impl Calls {
 
     /// Whether the task that takes the calls runs, or is to once it is polled.
     fn running(&self) -> bool {
-        matches!(self.task().state, TaskState::Running)
+        self.task().running
     }
 
     fn task(&self) -> MutexGuard<'_, Task> {
@@ -242,8 +235,8 @@ pub(crate) struct Taking {
     calls: Arc<Calls>,
     /// The stream of the method calls, once the task has it.
     pub(crate) stream: Option<Receiver<Result<Message>>>,
-    /// The method calls that the connection took over and that no object server had, oldest
-    /// first, which the task takes ahead of those of its stream.
+    /// The method calls that the connection took over, oldest first, which the task takes ahead of
+    /// those of its stream.
     pub(crate) handed: VecDeque<Message>,
 }
 
@@ -268,7 +261,7 @@ impl Drop for Taking {
                     }
                 }
             }
-            task.state = TaskState::Ended;
+            task.running = false;
         }
         calls.changed.notify(usize::MAX);
     }
@@ -302,26 +295,15 @@ const CALL: usize = 1 << 2;
 /// know of it.
 #[derive(Debug, Default)]
 struct Task {
-    /// Whether the task runs.
-    state: TaskState,
+    /// Whether a hand-over still has to wait for the task. [`Calls::start`] sets this before the
+    /// task is spawned, and dropping its [`Taking`] clears it, even if the task was never polled.
+    running: bool,
     /// The calls that the task left since a hand-over had the object server take no more, oldest
     /// first.
     left: VecDeque<Message>,
-    /// The method calls that the connection took over and that no object server had, oldest
-    /// first, until the task starts with them.
+    /// The method calls that the connection took over, oldest first, until the task starts with
+    /// them.
     handed: VecDeque<Message>,
-}
-
-/// Whether the task that takes the calls of an object server runs.
-#[derive(Debug, Default)]
-enum TaskState {
-    /// It was never spawned: the object server takes no calls.
-    #[default]
-    NotStarted,
-    /// It takes the calls, or is to once it runs.
-    Running,
-    /// It ended, as the connection did or stopped reading, or it was let go of.
-    Ended,
 }
 
 #[cfg(test)]
