@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 6.8.0 - 2026-12-19
+
+### ✨ Added
+- Add the `save` and `resume` attributes of the methods of `#[interface]`, which carry the state of
+  an interface over a hand-over of its connection (the handover feature of zbus, on Linux).
+
 ## 6.7.0 - 2026-12-17
 
 ### 📝 Documentation

@@ -461,7 +461,7 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "6.7.0"
+version = "6.8.0"
 dependencies = [
  "async-trait",
  "bitflags",
@@ -486,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "6.7.0"
+version = "6.8.0"
 dependencies = [
  "proc-macro2",
  "quote",
