@@ -207,7 +207,8 @@ impl Connection {
             self.add_match(rule, None)
         })
         .await?;
-        let request = self.bus_call("RequestName", &(well_known_name.clone(), flags))?;
+        let body = (well_known_name.clone(), flags);
+        let request = self.bus_call("RequestName", Flags::empty(), &body)?;
         let requesting = self.register_for_reply(&request)?;
         if had == Some(NameStatus::Requeued) && flags.contains(RequestNameFlags::DO_NOT_QUEUE) {
             // The bus takes the connection out of the queue of a name that it put the connection
@@ -230,8 +231,7 @@ impl Connection {
         }
         let reply = self.wait_for_reply(requesting).await?;
         // The signals that came in before the reply tell of an ownership that the reply
-        // supersedes, such as those that a connection that took over held for the rules of the
-        // name since the hand-over, which the streams yield first.
+        // supersedes.
         let replied_at = reply.recv_position();
         let reply = reply.body().deserialize::<RequestNameReply>()?;
         let status = match reply {
@@ -284,7 +284,7 @@ impl Connection {
             return Ok(true);
         }
 
-        let release = self.bus_call("ReleaseName", &well_known_name)?;
+        let release = self.bus_call("ReleaseName", Flags::empty(), &well_known_name)?;
         let releasing = self.register_for_reply(&release)?;
         {
             // The connection lets go of the name, and of its watcher, if any, before the call
@@ -427,8 +427,13 @@ impl Connection {
         Some(self.runtime().spawn(task_name, watching.instrument(span)))
     }
 
-    /// A call to `member`, a method of the bus, with `body`.
-    fn bus_call<B>(&self, member: &'static str, body: &B) -> Result<Message>
+    /// A call to `member`, a method of the bus, with `flags` and `body`.
+    pub(super) fn bus_call<B>(
+        &self,
+        member: &'static str,
+        flags: Flags,
+        body: &B,
+    ) -> Result<Message>
     where
         B: serde::ser::Serialize + crate::DynamicType,
     {
@@ -442,7 +447,7 @@ impl Connection {
                 "org.freedesktop.DBus",
             )),
             MemberName::from_static_str_unchecked(member),
-            Flags::empty(),
+            flags,
         )
         .build(body)
     }
@@ -526,10 +531,7 @@ pub(super) struct NameSignals {
 
 impl NameSignals {
     /// The streams for `name`, which `conn` requests with `flags`, out of those that `stream` gives
-    /// for the rules of the signals: that of the `NameAcquired` signals of the name, unless the
-    /// connection never waits in the queue of the name ([`RequestNameFlags::DO_NOT_QUEUE`]), and
-    /// that of its `NameLost` signals, where the connection lets another connection take the name
-    /// ([`RequestNameFlags::ALLOW_REPLACEMENT`]).
+    /// for their rules ([`NameSignals::rules`]).
     pub(super) async fn new<S, F>(
         conn: &Connection,
         name: &WellKnownName<'_>,
@@ -540,24 +542,35 @@ impl NameSignals {
         S: Fn(OwnedMatchRule) -> F,
         F: Future<Output = Result<Receiver<Result<Message>>>>,
     {
+        let [acquired, lost] = Self::rules(name, flags)?;
+        // Opened in order: where opening the second fails, dropping the first queues the removal of
+        // its rule.
+        let acquired = RuleStream::open(conn, acquired, &stream).await?;
+        let lost = RuleStream::open(conn, lost, &stream).await?;
+
+        Ok(Self { acquired, lost })
+    }
+
+    /// The match rules of the streams for `name`, which the connection requests with `flags`: that
+    /// of the `NameAcquired` signals of the name, unless the connection never waits in the queue of
+    /// the name ([`RequestNameFlags::DO_NOT_QUEUE`]), and that of its `NameLost` signals, where the
+    /// connection lets another connection take the name ([`RequestNameFlags::ALLOW_REPLACEMENT`]).
+    pub(super) fn rules(
+        name: &WellKnownName<'_>,
+        flags: RequestNameFlags,
+    ) -> Result<[Option<OwnedMatchRule>; 2]> {
         let acquired = if flags.contains(RequestNameFlags::DO_NOT_QUEUE) {
             None
         } else {
-            let rule = name_signal_rule("NameAcquired", name)?;
-            let receiver = stream(rule.clone()).await?;
-
-            Some(RuleStream::new(conn, rule, receiver))
+            Some(name_signal_rule("NameAcquired", name)?)
         };
         let lost = if flags.contains(RequestNameFlags::ALLOW_REPLACEMENT) {
-            let rule = name_signal_rule("NameLost", name)?;
-            let receiver = stream(rule.clone()).await?;
-
-            Some(RuleStream::new(conn, rule, receiver))
+            Some(name_signal_rule("NameLost", name)?)
         } else {
             None
         };
 
-        Ok(Self { acquired, lost })
+        Ok([acquired, lost])
     }
 }
 
@@ -603,13 +616,27 @@ struct RuleStream {
 }
 
 impl RuleStream {
-    /// The stream of `receiver`, which `conn` gave for `rule`.
-    fn new(conn: &Connection, rule: OwnedMatchRule, receiver: Receiver<Result<Message>>) -> Self {
-        Self {
+    /// The stream of `conn` for `rule`, if there is a rule, out of the receiver that `stream` gives
+    /// for it.
+    async fn open<S, F>(
+        conn: &Connection,
+        rule: Option<OwnedMatchRule>,
+        stream: &S,
+    ) -> Result<Option<Self>>
+    where
+        S: Fn(OwnedMatchRule) -> F,
+        F: Future<Output = Result<Receiver<Result<Message>>>>,
+    {
+        let Some(rule) = rule else {
+            return Ok(None);
+        };
+        let receiver = stream(rule.clone()).await?;
+
+        Ok(Some(Self {
             receiver,
             rule,
             conn: WeakConnection::from(conn),
-        }
+        }))
     }
 }
 

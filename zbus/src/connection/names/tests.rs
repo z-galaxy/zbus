@@ -21,7 +21,7 @@ use crate::{
     connection::{
         Builder,
         socket::{Channel, ReadHalf},
-        test_utils::{BIG_CAP, CAP, ping, taken_in, to_a_bus_over_a_half_of_your_own},
+        test_utils::{BIG_CAP, CAP, ping, to_a_bus_over_a_half_of_your_own},
     },
     fdo::{ReleaseNameReply, RequestNameFlags, RequestNameReply},
     message::Sequence,
@@ -162,7 +162,7 @@ fn a_name_acquired_before_it_was_lost_is_left_out() {
         while conn.name_status(&name).await == Some(NameStatus::Owner) {
             ping(&conn, &mut bus, answer).await;
         }
-        taken_in(&conn, &mut bus, &name_rule("NameAcquired", &name), answer).await;
+        taken_in(&conn, &mut bus, &name_rule("NameAcquired", &name)).await;
         assert_eq!(
             conn.name_status(&name).await,
             Some(NameStatus::Requeued),
@@ -411,6 +411,36 @@ fn the_rules_of_a_name_go_once_nothing_can_change_it() {
     });
 }
 
+/// A request of a name whose second match rule the bus doesn't add fails, and removes the first
+/// rule, which the bus added: that of the `NameAcquired` signals of the name, which the connection
+/// adds first, where it may wait in the queue of the name, then that of its `NameLost` ones, where
+/// it lets another connection take the name.
+#[test]
+#[timeout(15000)]
+fn a_request_whose_second_rule_fails_removes_the_first() {
+    under_every_runtime(|runtime| async move {
+        let (conn, mut bus) = a_bus(&runtime).await;
+        let name = WellKnownName::from_static_str_unchecked("org.zbus.Watched");
+        let flags = RequestNameFlags::ALLOW_REPLACEMENT;
+        let (requested, ()) = join(conn.request_name_with_flags(name.clone(), flags), async {
+            answer(&mut bus, "AddMatch").await;
+            let call = bus.next().await.unwrap().unwrap();
+            assert_eq!(call.header().member().unwrap(), "AddMatch");
+            let error = "org.freedesktop.DBus.Error.LimitsExceeded";
+            Connection::from(&bus)
+                .reply_error(&call.header(), error, &"Too many match rules")
+                .await
+                .unwrap();
+        })
+        .await;
+        assert!(requested.is_err(), "{requested:?}");
+
+        let removal = answer(&mut bus, "RemoveMatch").await;
+        let removed = removal.body().deserialize::<String>().unwrap();
+        assert_eq!(removed, name_rule("NameAcquired", &name).to_string());
+    });
+}
+
 /// A build that fails on a name, which the bus answers has another owner, closes its connection,
 /// though the bus answers no call after, such as the one that removes the rule of the `NameLost`
 /// signals of the name, which the build lets go of: the bus finds the connection closed.
@@ -578,6 +608,16 @@ async fn answer_request(bus: &mut MessageStream, reply: RequestNameReply) {
 
         return;
     }
+}
+
+/// Waits for the streams for `rule` of `conn`, such as that of the task that watches a name, to
+/// take in every signal that their queue holds, then for one more reply, which gives what took the
+/// last of them the time to be done with it. The bus that `bus` plays answers the pings.
+async fn taken_in(conn: &Connection, bus: &mut MessageStream, rule: &OwnedMatchRule) {
+    while !conn.inner.subscriptions.lock().await[rule].1.is_empty() {
+        ping(conn, bus, answer).await;
+    }
+    ping(conn, bus, answer).await;
 }
 
 /// Takes the next message that the bus that `bus` plays gets, a call to its method `member`, and
