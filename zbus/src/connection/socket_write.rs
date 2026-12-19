@@ -1256,14 +1256,12 @@ mod tests {
     fn a_send_dropped_on_a_full_channel_sends_nothing() {
         under_every_runtime(|runtime| async move {
             let (ours, theirs) = Channel::pair();
-            let conn = on(
-                Builder::authenticated_socket(ours, Guid::generate()),
-                &runtime,
-            )
-            .p2p()
-            .build()
-            .await
-            .unwrap();
+            let conn = Builder::authenticated_socket(ours, Guid::generate())
+                .on_runtime(&runtime)
+                .p2p()
+                .build()
+                .await
+                .unwrap();
             let (mut peer, _sends_nothing) = Socket::split(theirs).take();
             // Signals until the channel takes no more, and then one more, which waits for room.
             let mut queued = vec![];
@@ -1469,14 +1467,12 @@ mod tests {
                 Box::new(read) as Box<dyn ReadHalf>,
                 Box::new(write) as Box<dyn WriteHalf>,
             );
-            let conn = on(
-                Builder::authenticated_socket(split, Guid::generate()),
-                &runtime,
-            )
-            .p2p()
-            .build()
-            .await
-            .unwrap();
+            let conn = Builder::authenticated_socket(split, Guid::generate())
+                .on_runtime(&runtime)
+                .p2p()
+                .build()
+                .await
+                .unwrap();
 
             finish_a_send_dropped_midway(&runtime, &conn, &peer).await;
         });
@@ -1500,7 +1496,8 @@ mod tests {
             assert_eq!(handover.unwritten_len(), unwritten);
             assert_eq!(handover.saved_len(), None);
             assert_eq!(conn.unwritten_len(), 0);
-            let conn = on(Builder::handover(handover), &runtime)
+            let conn = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build()
                 .await
                 .unwrap();
@@ -1576,7 +1573,9 @@ mod tests {
                 vec!["-c".into(), script.into(), ended.clone().into()],
             );
             let address = Address::from(Transport::Unixexec(helper));
-            let conn = on(Builder::address(address).p2p(), &runtime)
+            let conn = Builder::address(address)
+                .p2p()
+                .on_runtime(&runtime)
                 .build()
                 .await
                 .unwrap();
@@ -1885,14 +1884,12 @@ mod tests {
     fn sends_to_a_full_channel_dont_wait_once_prepared() {
         under_every_runtime(|runtime| async move {
             let (ours, theirs) = Channel::pair();
-            let conn = on(
-                Builder::authenticated_socket(ours, Guid::generate()),
-                &runtime,
-            )
-            .p2p()
-            .build()
-            .await
-            .unwrap();
+            let conn = Builder::authenticated_socket(ours, Guid::generate())
+                .on_runtime(&runtime)
+                .p2p()
+                .build()
+                .await
+                .unwrap();
             let (mut peer, _sends_nothing) = Socket::split(theirs).take();
             let msgs: Vec<_> = (0..64).map(signal).collect();
             // Signals until the channel takes no more, the last of which waits for room.
@@ -1965,7 +1962,8 @@ mod tests {
 
             assert_eq!(handover.unwritten_len(), unwritten);
             assert_eq!(conn.unwritten_len(), 0);
-            let conn = on(Builder::handover(handover), &runtime)
+            let conn = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build()
                 .await
                 .unwrap();
@@ -1987,14 +1985,12 @@ mod tests {
     fn what_sends_to_a_full_channel_kept_is_handed_over() {
         under_every_runtime(|runtime| async move {
             let (ours, theirs) = Channel::pair();
-            let conn = on(
-                Builder::authenticated_socket(ours, Guid::generate()),
-                &runtime,
-            )
-            .p2p()
-            .build()
-            .await
-            .unwrap();
+            let conn = Builder::authenticated_socket(ours, Guid::generate())
+                .on_runtime(&runtime)
+                .p2p()
+                .build()
+                .await
+                .unwrap();
             let (mut peer, _sends_nothing) = Socket::split(theirs).take();
             let msgs: Vec<_> = (0..64).map(signal).collect();
             // Signals until the channel takes no more, the last of which waits for room.
@@ -2015,7 +2011,8 @@ mod tests {
             let handover = handed_over.unwrap();
             assert_eq!(handover.unwritten_len(), msgs[queued].data().len());
             assert_eq!(handover.saved_len(), None);
-            let conn = on(Builder::handover(handover), &runtime)
+            let conn = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build()
                 .await
                 .unwrap();
@@ -2076,7 +2073,10 @@ mod tests {
         (&client).write_all(commands.as_bytes()).unwrap();
         let guid = Guid::generate();
 
-        let conn = on(Builder::unix_stream(server).server(&guid).p2p(), runtime)
+        let conn = Builder::unix_stream(server)
+            .server(&guid)
+            .p2p()
+            .on_runtime(runtime)
             .build()
             .await
             .unwrap();
@@ -2097,14 +2097,12 @@ mod tests {
     {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let socket = registered(runtime, ours, ops).unwrap();
-        let conn = on(
-            Builder::authenticated_socket(socket, Guid::generate()),
-            runtime,
-        )
-        .p2p()
-        .build()
-        .await
-        .unwrap();
+        let conn = Builder::authenticated_socket(socket, Guid::generate())
+            .on_runtime(runtime)
+            .p2p()
+            .build()
+            .await
+            .unwrap();
 
         (conn, theirs)
     }
@@ -2149,14 +2147,12 @@ mod tests {
         fail_at: Option<usize>,
     ) -> (Connection, UnixStream, Arc<Counts>) {
         let (split, theirs, counts) = halves_of_your_own(runtime, cap, fail_at);
-        let conn = on(
-            Builder::authenticated_socket(split, Guid::generate()),
-            runtime,
-        )
-        .p2p()
-        .build()
-        .await
-        .unwrap();
+        let conn = Builder::authenticated_socket(split, Guid::generate())
+            .on_runtime(runtime)
+            .p2p()
+            .build()
+            .await
+            .unwrap();
 
         (conn, theirs, counts)
     }
@@ -2169,13 +2165,11 @@ mod tests {
         fail_at: Option<usize>,
     ) -> (Connection, UnixStream, Arc<Counts>) {
         let (split, theirs, counts) = halves_of_your_own(runtime, cap, fail_at);
-        let conn = on(
-            Builder::authenticated_socket(split, Guid::generate()),
-            runtime,
-        )
-        .build()
-        .await
-        .unwrap();
+        let conn = Builder::authenticated_socket(split, Guid::generate())
+            .on_runtime(runtime)
+            .build()
+            .await
+            .unwrap();
         assert!(conn.is_bus());
 
         (conn, theirs, counts)
@@ -2546,18 +2540,6 @@ mod tests {
             matches!(&read, Err(e) if e.kind() == ErrorKind::WouldBlock),
             "the peer got {read:?}",
         );
-    }
-
-    /// `builder`, to build its connection on `runtime`.
-    fn on<'a>(builder: Builder<'a>, runtime: &Runtime) -> Builder<'a> {
-        match runtime {
-            // A builder that is given no runtime takes the one that the test runs on.
-            #[cfg(feature = "default-rt")]
-            Runtime::ZRuntime(_) => builder,
-            #[cfg(feature = "tokio")]
-            Runtime::Tokio(_) => builder,
-            Runtime::External(runtime) => builder.runtime(runtime.clone()),
-        }
     }
 
     /// Waits for `path` to exist, which a helper process is to bring about.

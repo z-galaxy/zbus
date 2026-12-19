@@ -1518,6 +1518,19 @@ impl fmt::Debug for TakenOver {
     }
 }
 
+#[cfg(all(test, unix, feature = "p2p"))]
+impl<'a> Builder<'a> {
+    /// Have the connection run on `runtime`, the runtime that a test runs on, as it is.
+    ///
+    /// [`Builder::runtime`] would run zruntime and Tokio through the erased path of an external
+    /// runtime, which would leave their own paths untested.
+    pub(crate) fn on_runtime(mut self, runtime: &Runtime) -> Self {
+        self.runtime = Some(runtime.clone());
+
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;

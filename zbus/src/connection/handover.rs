@@ -3453,7 +3453,8 @@ mod tests {
             let handover = stream.take_handover().await.unwrap();
             assert_eq!(handover.unread_len(), msg.data().len());
             assert_eq!(unread(&handover), &msg.data()[..]);
-            let mut stream = on(Builder::handover(handover), &runtime)
+            let mut stream = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build_message_stream()
                 .await
                 .unwrap();
@@ -3503,7 +3504,8 @@ mod tests {
                     } else {
                         handover
                     };
-                    let mut stream = on(Builder::handover(handover), &runtime)
+                    let mut stream = Builder::handover(handover)
+                        .on_runtime(&runtime)
                         .build_message_stream()
                         .await
                         .unwrap();
@@ -3539,7 +3541,8 @@ mod tests {
             let handover = stream.take_handover().await.unwrap();
 
             assert_eq!(unread(&handover), &last.data()[..]);
-            let mut stream = on(Builder::handover(handover), &runtime)
+            let mut stream = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build_message_stream()
                 .await
                 .unwrap();
@@ -3569,7 +3572,8 @@ mod tests {
             let handover = stream.take_handover().await.unwrap();
 
             assert_eq!(unread(&handover), &last.data()[..]);
-            let mut stream = on(Builder::handover(handover), &runtime)
+            let mut stream = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build_message_stream()
                 .await
                 .unwrap();
@@ -3588,14 +3592,12 @@ mod tests {
         under_every_runtime(|runtime| async move {
             let (peer, theirs) = UnixStream::pair().unwrap();
             let split = recvmsg_only(&runtime, theirs, false);
-            let stream = on(
-                Builder::authenticated_socket(split, Guid::generate()),
-                &runtime,
-            )
-            .p2p()
-            .build_message_stream()
-            .await
-            .unwrap();
+            let stream = Builder::authenticated_socket(split, Guid::generate())
+                .on_runtime(&runtime)
+                .p2p()
+                .build_message_stream()
+                .await
+                .unwrap();
             let conn = Connection::from(&stream);
             let mut other = MessageStream::from(&conn);
 
@@ -3657,15 +3659,13 @@ mod tests {
                 // its own.
                 let probe = theirs.try_clone().unwrap();
                 let socket = registered(&runtime, theirs, UnixOps).unwrap();
-                let mut stream = on(
-                    Builder::authenticated_socket(socket, Guid::generate()),
-                    &runtime,
-                )
-                .p2p()
-                .max_queued(NonZeroUsize::MIN)
-                .build_message_stream()
-                .await
-                .unwrap();
+                let mut stream = Builder::authenticated_socket(socket, Guid::generate())
+                    .on_runtime(&runtime)
+                    .p2p()
+                    .max_queued(NonZeroUsize::MIN)
+                    .build_message_stream()
+                    .await
+                    .unwrap();
                 let conn = Connection::from(&stream);
                 let msgs = [1, 2, 3, 4].map(signal);
 
@@ -3700,7 +3700,8 @@ mod tests {
                 );
                 // Only a stream set up before the connection is built is sure to get the messages
                 // that it takes over whole.
-                let mut stream = on(Builder::handover(handover), &runtime)
+                let mut stream = Builder::handover(handover)
+                    .on_runtime(&runtime)
                     .build_message_stream()
                     .await
                     .unwrap();
@@ -3774,7 +3775,8 @@ mod tests {
                 } else {
                     handover
                 };
-                let mut stream = on(Builder::handover(handover), &runtime)
+                let mut stream = Builder::handover(handover)
+                    .on_runtime(&runtime)
                     .build_message_stream()
                     .await
                     .unwrap();
@@ -3819,7 +3821,8 @@ mod tests {
                 handover.queued().map(bytes).collect::<Vec<_>>(),
                 queued.iter().map(bytes).collect::<Vec<_>>(),
             );
-            let mut stream = on(Builder::handover(handover), &runtime)
+            let mut stream = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build_message_stream()
                 .await
                 .unwrap();
@@ -3855,7 +3858,8 @@ mod tests {
             handover.tail = tail.to_vec();
             // The stream of the connection that takes over has room for one message, so its
             // reader waits for room for the second, with the third still to queue.
-            let stream = on(Builder::handover(handover), &runtime)
+            let stream = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .max_queued(NonZeroUsize::MIN)
                 .build_message_stream()
                 .await
@@ -3872,7 +3876,8 @@ mod tests {
                 [concat(&msgs[..3]), tail.to_vec()].concat()
             );
             drop(conn);
-            let mut stream = on(Builder::handover(handover), &runtime)
+            let mut stream = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build_message_stream()
                 .await
                 .unwrap();
@@ -3942,7 +3947,8 @@ mod tests {
                 .map(|fd| inode(&fd))
                 .collect();
             assert_eq!(inodes, pipes.each_ref().map(inode));
-            let mut stream = on(Builder::handover(handover), &runtime)
+            let mut stream = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build_message_stream()
                 .await
                 .unwrap();
@@ -4000,15 +4006,16 @@ mod tests {
             let theirs = listener.accept().unwrap().0;
             let guid = Guid::generate();
             let (stream, peer) = futures_util::try_join!(
-                on(Builder::tcp_stream(ours).p2p(), &runtime).build_message_stream(),
-                on(
-                    Builder::tcp_stream(theirs)
-                        .server(&guid)
-                        .p2p()
-                        .auth_mechanism(AuthMechanism::Anonymous),
-                    &runtime,
-                )
-                .build(),
+                Builder::tcp_stream(ours)
+                    .p2p()
+                    .on_runtime(&runtime)
+                    .build_message_stream(),
+                Builder::tcp_stream(theirs)
+                    .server(&guid)
+                    .p2p()
+                    .auth_mechanism(AuthMechanism::Anonymous)
+                    .on_runtime(&runtime)
+                    .build(),
             )
             .unwrap();
 
@@ -4047,12 +4054,18 @@ mod tests {
                     }
                 };
 
-                on(Builder::unix_stream(theirs).server(&guid).p2p(), &runtime)
+                Builder::unix_stream(theirs)
+                    .server(&guid)
+                    .p2p()
+                    .on_runtime(&runtime)
                     .build()
                     .await
             };
             let (stream, peer) = futures_util::try_join!(
-                on(Builder::address(address).p2p(), &runtime).build_message_stream(),
+                Builder::address(address)
+                    .p2p()
+                    .on_runtime(&runtime)
+                    .build_message_stream(),
                 serving,
             )
             .unwrap();
@@ -4238,14 +4251,12 @@ mod tests {
         under_every_runtime(|runtime| async move {
             let (peer, theirs) = UnixStream::pair().unwrap();
             let socket = registered(&runtime, theirs, DropsOne::default()).unwrap();
-            let mut stream = on(
-                Builder::authenticated_socket(socket, Guid::generate()),
-                &runtime,
-            )
-            .p2p()
-            .build_message_stream()
-            .await
-            .unwrap();
+            let mut stream = Builder::authenticated_socket(socket, Guid::generate())
+                .on_runtime(&runtime)
+                .p2p()
+                .build_message_stream()
+                .await
+                .unwrap();
             let before = signal(1);
             let lacking = with_fds(2);
             let (start, end) = lacking.data().split_at(lacking.data().len() / 2);
@@ -4290,15 +4301,13 @@ mod tests {
             let socket = registered(&runtime, theirs, DropsOne::default()).unwrap();
             let waiter = InlineWaiter::default();
             let (started, released) = (waiter.started.clone(), waiter.released.clone());
-            let stream = on(
-                Builder::authenticated_socket(socket, Guid::generate()),
-                &runtime,
-            )
-            .p2p()
-            .serve_at(PATH, waiter)
-            .build_message_stream()
-            .await
-            .unwrap();
+            let stream = Builder::authenticated_socket(socket, Guid::generate())
+                .on_runtime(&runtime)
+                .p2p()
+                .serve_at(PATH, waiter)
+                .build_message_stream()
+                .await
+                .unwrap();
             let wait = Message::method_call(PATH, "Wait")
                 .interface(INTERFACE)
                 .build(&())
@@ -4351,7 +4360,8 @@ mod tests {
                 } else {
                     handover
                 };
-                let conn = on(Builder::handover(handover), &runtime)
+                let conn = Builder::handover(handover)
+                    .on_runtime(&runtime)
                     .build()
                     .await
                     .unwrap();
@@ -4390,7 +4400,8 @@ mod tests {
                 after.data().len() < unwritten && unwritten < big.data().len() + after.data().len(),
                 "{unwritten} bytes left to write",
             );
-            let conn = on(Builder::handover(handover), &runtime)
+            let conn = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build()
                 .await
                 .unwrap();
@@ -4467,7 +4478,8 @@ mod tests {
             assert_eq!(inodes, pipes.each_ref().map(inode));
             drop(conn);
             let handover = through_a_record(handover, 6);
-            let mut stream = on(Builder::handover(handover), &runtime)
+            let mut stream = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build_message_stream()
                 .await
                 .unwrap();
@@ -4714,7 +4726,8 @@ mod tests {
                     // A channel has no descriptor to pass on.
                     assert_eq!(handover.saved_len(), None, "{handover:?}");
                     assert_eq!(handover.fds().len(), 0);
-                    let mut stream = on(Builder::handover(handover), &runtime)
+                    let mut stream = Builder::handover(handover)
+                        .on_runtime(&runtime)
                         .build_message_stream()
                         .await
                         .unwrap();
@@ -4751,7 +4764,8 @@ mod tests {
             // Queued on the stream, which hands it over.
             queued(&Connection::from(&stream)).await;
             let handover = stream.take_handover().await.unwrap();
-            let mut stream = on(Builder::handover(handover), &runtime)
+            let mut stream = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build_message_stream()
                 .await
                 .unwrap();
@@ -4796,14 +4810,12 @@ mod tests {
             let (peer, theirs) = UnixStream::pair().unwrap();
             let probe = theirs.try_clone().unwrap();
             let split = recvmsg_only(&runtime, theirs, true);
-            let mut stream = on(
-                Builder::authenticated_socket(split, Guid::generate()),
-                &runtime,
-            )
-            .p2p()
-            .build_message_stream()
-            .await
-            .unwrap();
+            let mut stream = Builder::authenticated_socket(split, Guid::generate())
+                .on_runtime(&runtime)
+                .p2p()
+                .build_message_stream()
+                .await
+                .unwrap();
             let msgs = [1, 2, 3].map(signal);
 
             let mut sent = msgs[0].data().to_vec();
@@ -4816,7 +4828,8 @@ mod tests {
 
             assert_eq!(unread(&handover), &msgs[1].data()[..10]);
             assert_eq!(handover.saved_len(), None, "{handover:?}");
-            let mut stream = on(Builder::handover(handover), &runtime)
+            let mut stream = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build_message_stream()
                 .await
                 .unwrap();
@@ -4838,7 +4851,8 @@ mod tests {
             let (ours, _theirs) = Channel::pair();
             let handover = handover(HandoverSocket::Socket(ours.into()), false);
 
-            let built = on(Builder::handover(handover), &runtime)
+            let built = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .p2p()
                 .build()
                 .await;
@@ -4860,7 +4874,8 @@ mod tests {
                 let mut handover = handover(HandoverSocket::Socket(ours.into()), true);
                 handover.next_serial = next;
 
-                let _conn = on(Builder::handover(handover), &runtime)
+                let _conn = Builder::handover(handover)
+                    .on_runtime(&runtime)
                     .build()
                     .await
                     .unwrap();
@@ -4888,7 +4903,8 @@ mod tests {
                     handover
                 };
 
-                let conn = on(Builder::handover(handover), &runtime)
+                let conn = Builder::handover(handover)
+                    .on_runtime(&runtime)
                     .build()
                     .await
                     .unwrap();
@@ -4923,13 +4939,11 @@ mod tests {
                 // A peer-to-peer connection plays the bus.
                 let (mut bus, ours) = over_a_socket_pair(&runtime).await;
                 let bus_conn = Connection::from(&bus);
-                let stream = on(
-                    Builder::handover(handover(HandoverSocket::UnixStream(ours), false)),
-                    &runtime,
-                )
-                .build_message_stream()
-                .await
-                .unwrap();
+                let stream = Builder::handover(handover(HandoverSocket::UnixStream(ours), false))
+                    .on_runtime(&runtime)
+                    .build_message_stream()
+                    .await
+                    .unwrap();
                 let conn = Connection::from(&stream);
                 let (signals_stream, _) = futures_util::future::join(
                     MessageStream::for_match_rule(signals(), &conn, None),
@@ -4956,7 +4970,8 @@ mod tests {
                     assert_eq!(handover.unwritten_len(), 0);
                     assert_eq!(handover.rules, std::slice::from_ref(&held));
                     bus_conn.send(&signal(n + 1)).await.unwrap();
-                    let conn = on(Builder::handover(handover), &runtime)
+                    let conn = Builder::handover(handover)
+                        .on_runtime(&runtime)
                         .build()
                         .await
                         .unwrap();
@@ -4990,13 +5005,11 @@ mod tests {
     fn a_stream_that_goes_during_the_hand_over_leaves_its_rule_to_it() {
         under_every_runtime(|runtime| async move {
             let (mut bus, ours) = over_a_socket_pair(&runtime).await;
-            let conn = on(
-                Builder::handover(handover(HandoverSocket::UnixStream(ours), false)),
-                &runtime,
-            )
-            .build()
-            .await
-            .unwrap();
+            let conn = Builder::handover(handover(HandoverSocket::UnixStream(ours), false))
+                .on_runtime(&runtime)
+                .build()
+                .await
+                .unwrap();
             let tests = OwnedMatchRule::from(
                 MatchRule::builder()
                     .msg_type(Type::Signal)
@@ -5068,13 +5081,11 @@ mod tests {
     fn a_rule_that_its_stream_was_removing_as_the_connection_stopped_is_removed() {
         under_every_runtime(|runtime| async move {
             let (mut bus, ours) = over_a_socket_pair(&runtime).await;
-            let conn = on(
-                Builder::handover(handover(HandoverSocket::UnixStream(ours), false)),
-                &runtime,
-            )
-            .build()
-            .await
-            .unwrap();
+            let conn = Builder::handover(handover(HandoverSocket::UnixStream(ours), false))
+                .on_runtime(&runtime)
+                .build()
+                .await
+                .unwrap();
             let (stream, _) = futures_util::future::join(
                 MessageStream::for_match_rule(signals(), &conn, None),
                 answer(&mut bus, "AddMatch"),
@@ -5122,13 +5133,11 @@ mod tests {
                 Box::new(Reader::new(socket.clone())) as Box<dyn ReadHalf>,
                 Box::new(SendmsgOnly(socket)) as Box<dyn WriteHalf>,
             );
-            let conn = on(
-                Builder::handover(handover(HandoverSocket::Socket(split), false)),
-                &runtime,
-            )
-            .build()
-            .await
-            .unwrap();
+            let conn = Builder::handover(handover(HandoverSocket::Socket(split), false))
+                .on_runtime(&runtime)
+                .build()
+                .await
+                .unwrap();
             // The making of the stream is given up on once the bus took the call that adds its
             // rule, which it never answers.
             {
@@ -5150,13 +5159,11 @@ mod tests {
             assert!(handed_over.rules.is_empty());
 
             let (_peer, ours) = over_a_socket_pair(&runtime).await;
-            let conn = on(
-                Builder::handover(handover(HandoverSocket::UnixStream(ours), true)),
-                &runtime,
-            )
-            .build()
-            .await
-            .unwrap();
+            let conn = Builder::handover(handover(HandoverSocket::UnixStream(ours), true))
+                .on_runtime(&runtime)
+                .build()
+                .await
+                .unwrap();
             let _signals_stream = MessageStream::for_match_rule(signals(), &conn, None)
                 .await
                 .unwrap();
@@ -5176,13 +5183,11 @@ mod tests {
     fn a_rule_whose_addition_the_hand_over_cut_short_is_removed() {
         under_every_runtime(|runtime| async move {
             let (mut bus, ours) = over_a_socket_pair(&runtime).await;
-            let conn = on(
-                Builder::handover(handover(HandoverSocket::UnixStream(ours), false)),
-                &runtime,
-            )
-            .build()
-            .await
-            .unwrap();
+            let conn = Builder::handover(handover(HandoverSocket::UnixStream(ours), false))
+                .on_runtime(&runtime)
+                .build()
+                .await
+                .unwrap();
             let (made, (added, handover)) = futures_util::future::join(
                 MessageStream::for_match_rule(signals(), &conn, None),
                 async {
@@ -5219,13 +5224,11 @@ mod tests {
         under_every_runtime(|runtime| async move {
             for given_up in [true, false] {
                 let (mut bus, ours) = over_a_socket_pair(&runtime).await;
-                let conn = on(
-                    Builder::handover(handover(HandoverSocket::UnixStream(ours), false)),
-                    &runtime,
-                )
-                .build()
-                .await
-                .unwrap();
+                let conn = Builder::handover(handover(HandoverSocket::UnixStream(ours), false))
+                    .on_runtime(&runtime)
+                    .build()
+                    .await
+                    .unwrap();
                 let mut making = Box::pin(MessageStream::for_match_rule(signals(), &conn, None));
                 // The bus takes the call, and never answers it.
                 let futures_util::future::Either::Right((added, _)) =
@@ -5264,13 +5267,11 @@ mod tests {
         under_every_runtime(|runtime| async move {
             let (mut bus, ours) = over_a_socket_pair(&runtime).await;
             let bus_conn = Connection::from(&bus);
-            let conn = on(
-                Builder::handover(handover(HandoverSocket::UnixStream(ours), false)),
-                &runtime,
-            )
-            .build()
-            .await
-            .unwrap();
+            let conn = Builder::handover(handover(HandoverSocket::UnixStream(ours), false))
+                .on_runtime(&runtime)
+                .build()
+                .await
+                .unwrap();
             let (made, ()) = futures_util::future::join(
                 MessageStream::for_match_rule(signals(), &conn, None),
                 async {
@@ -5311,13 +5312,11 @@ mod tests {
             ] {
                 let (mut bus, ours) = over_a_socket_pair(&runtime).await;
                 let bus_conn = Connection::from(&bus);
-                let conn = on(
-                    Builder::handover(handover(HandoverSocket::UnixStream(ours), false)),
-                    &runtime,
-                )
-                .build()
-                .await
-                .unwrap();
+                let conn = Builder::handover(handover(HandoverSocket::UnixStream(ours), false))
+                    .on_runtime(&runtime)
+                    .build()
+                    .await
+                    .unwrap();
                 let (stream, added) = futures_util::future::join(
                     MessageStream::for_match_rule(signals(), &conn, None),
                     answer(&mut bus, "AddMatch"),
@@ -5360,13 +5359,11 @@ mod tests {
             ] {
                 let (mut bus, ours) = over_a_socket_pair(&runtime).await;
                 let bus_conn = Connection::from(&bus);
-                let conn = on(
-                    Builder::handover(handover(HandoverSocket::UnixStream(ours), false)),
-                    &runtime,
-                )
-                .build()
-                .await
-                .unwrap();
+                let conn = Builder::handover(handover(HandoverSocket::UnixStream(ours), false))
+                    .on_runtime(&runtime)
+                    .build()
+                    .await
+                    .unwrap();
                 let (stream, _) = futures_util::future::join(
                     MessageStream::for_match_rule(signals(), &conn, None),
                     answer(&mut bus, "AddMatch"),
@@ -5413,7 +5410,8 @@ mod tests {
                 times: 2,
                 capacity: DEFAULT_MAX_QUEUED,
             }];
-            let conn = on(Builder::handover(handover), &runtime)
+            let conn = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build()
                 .await
                 .unwrap();
@@ -5459,7 +5457,8 @@ mod tests {
                 times: 1,
                 capacity: NonZeroUsize::new(2).unwrap(),
             }];
-            let conn = on(Builder::handover(handover), &runtime)
+            let conn = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build()
                 .await
                 .unwrap();
@@ -5499,7 +5498,8 @@ mod tests {
                 times: 1,
                 capacity: NonZeroUsize::new(2).unwrap(),
             }];
-            let conn = on(Builder::handover(handover), &runtime)
+            let conn = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build()
                 .await
                 .unwrap();
@@ -5546,7 +5546,8 @@ mod tests {
                 times: 1,
                 capacity: NonZeroUsize::new(2).unwrap(),
             }];
-            let conn = on(Builder::handover(handover), &runtime)
+            let conn = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build()
                 .await
                 .unwrap();
@@ -5578,7 +5579,8 @@ mod tests {
                 times: 1,
                 capacity: NonZeroUsize::new(2).unwrap(),
             }];
-            let conn = on(Builder::handover(handover), &runtime)
+            let conn = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build()
                 .await
                 .unwrap();
@@ -5648,7 +5650,8 @@ mod tests {
                     capacity: DEFAULT_MAX_QUEUED,
                 })
                 .collect();
-            let conn = on(Builder::handover(handover), &runtime)
+            let conn = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build()
                 .await
                 .unwrap();
@@ -5703,13 +5706,11 @@ mod tests {
         under_every_runtime(|runtime| async move {
             let (mut bus, ours) = over_a_socket_pair(&runtime).await;
             let bus_conn = Connection::from(&bus);
-            let conn = on(
-                Builder::handover(handover(HandoverSocket::UnixStream(ours), false)),
-                &runtime,
-            )
-            .build()
-            .await
-            .unwrap();
+            let conn = Builder::handover(handover(HandoverSocket::UnixStream(ours), false))
+                .on_runtime(&runtime)
+                .build()
+                .await
+                .unwrap();
             let (stream, _) = futures_util::future::join(
                 MessageStream::for_match_rule(signals(), &conn, Some(NonZeroUsize::MIN)),
                 answer(&mut bus, "AddMatch"),
@@ -5724,7 +5725,8 @@ mod tests {
             for n in 1..=2 {
                 bus_conn.send(&signal(n)).await.unwrap();
             }
-            let conn = on(Builder::handover(handover), &runtime)
+            let conn = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build()
                 .await
                 .unwrap();
@@ -5761,7 +5763,8 @@ mod tests {
                     times: 1,
                     capacity: two,
                 }];
-                let conn = on(Builder::handover(handover), &runtime)
+                let conn = Builder::handover(handover)
+                    .on_runtime(&runtime)
                     .build()
                     .await
                     .unwrap();
@@ -5790,7 +5793,8 @@ mod tests {
                 times: 2,
                 capacity: DEFAULT_MAX_QUEUED,
             }];
-            let conn = on(Builder::handover(handover), &runtime)
+            let conn = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build()
                 .await
                 .unwrap();
@@ -5841,7 +5845,8 @@ mod tests {
                 .unwrap();
 
             let (conn, _) = futures_util::future::join(
-                on(Builder::handover(handover), &runtime)
+                Builder::handover(handover)
+                    .on_runtime(&runtime)
                     .name(name.clone())
                     .allow_name_replacements(true)
                     .build(),
@@ -5897,7 +5902,8 @@ mod tests {
                 .send(&name_signal("NameAcquired", &name))
                 .await
                 .unwrap();
-            let conn = on(Builder::handover(handover), &runtime)
+            let conn = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build()
                 .await
                 .unwrap();
@@ -5970,7 +5976,8 @@ mod tests {
             }
 
             let (conn, _) = futures_util::future::join(
-                on(Builder::handover(handover), &runtime)
+                Builder::handover(handover)
+                    .on_runtime(&runtime)
                     .name(name.clone())
                     .allow_name_replacements(true)
                     .build(),
@@ -6039,7 +6046,8 @@ mod tests {
                 capacity: DEFAULT_MAX_QUEUED,
             }];
 
-            let conn = on(Builder::handover(handover), &runtime)
+            let conn = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .name(name.clone())
                 .build()
                 .await
@@ -6098,7 +6106,8 @@ mod tests {
                 .await
                 .unwrap();
 
-            let conn = on(Builder::handover(handover), &runtime)
+            let conn = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .name(name.clone())
                 .build()
                 .await
@@ -6142,7 +6151,8 @@ mod tests {
                 .await
                 .unwrap();
 
-            let conn = on(Builder::handover(handover), &runtime)
+            let conn = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build()
                 .await
                 .unwrap();
@@ -6186,7 +6196,10 @@ mod tests {
                 owner: true,
             }];
 
-            let built = on(Builder::handover(handover), &runtime).build().await;
+            let built = Builder::handover(handover)
+                .on_runtime(&runtime)
+                .build()
+                .await;
 
             let Err(Error::InputOutput(e)) = &built else {
                 panic!("a name was taken over without its rule: {built:?}");
@@ -6204,13 +6217,11 @@ mod tests {
     fn a_hand_over_waits_for_no_request_for_a_name_that_is_not_polled() {
         under_every_runtime(|runtime| async move {
             let (mut bus, ours) = over_a_socket_pair(&runtime).await;
-            let conn = on(
-                Builder::handover(handover(HandoverSocket::UnixStream(ours), false)),
-                &runtime,
-            )
-            .build()
-            .await
-            .unwrap();
+            let conn = Builder::handover(handover(HandoverSocket::UnixStream(ours), false))
+                .on_runtime(&runtime)
+                .build()
+                .await
+                .unwrap();
             let mut requesting = Box::pin(conn.request_name("org.zbus.Requested"));
             // The bus takes the call that adds the rule of the first signal of the name, and never
             // answers it.
@@ -6242,13 +6253,11 @@ mod tests {
         under_every_runtime(|runtime| async move {
             let (mut bus, ours) = over_a_socket_pair(&runtime).await;
             let bus_conn = Connection::from(&bus);
-            let conn = on(
-                Builder::handover(handover(HandoverSocket::UnixStream(ours), false)),
-                &runtime,
-            )
-            .build()
-            .await
-            .unwrap();
+            let conn = Builder::handover(handover(HandoverSocket::UnixStream(ours), false))
+                .on_runtime(&runtime)
+                .build()
+                .await
+                .unwrap();
             let name = WellKnownName::from_static_str_unchecked("org.zbus.Late");
             let (lost, _) = futures_util::future::join(
                 conn.add_match(name_rule("NameLost", &name), None),
@@ -6294,13 +6303,11 @@ mod tests {
     fn a_release_once_reading_stopped_leaves_the_name_to_the_hand_over() {
         under_every_runtime(|runtime| async move {
             let (_bus, ours) = over_a_socket_pair(&runtime).await;
-            let conn = on(
-                Builder::handover(handover(HandoverSocket::UnixStream(ours), false)),
-                &runtime,
-            )
-            .build()
-            .await
-            .unwrap();
+            let conn = Builder::handover(handover(HandoverSocket::UnixStream(ours), false))
+                .on_runtime(&runtime)
+                .build()
+                .await
+                .unwrap();
             let name = WellKnownName::from_static_str_unchecked("org.zbus.Kept");
             conn.inner.registered_names.lock().await.insert(
                 name.clone(),
@@ -6355,13 +6362,11 @@ mod tests {
     /// to start once the test let go of the names.
     async fn release_while_handing_over(runtime: Runtime, release_first: bool) {
         let (mut bus, ours) = UnixStream::pair().unwrap();
-        let conn = on(
-            Builder::handover(handover(HandoverSocket::UnixStream(ours), false)),
-            &runtime,
-        )
-        .build()
-        .await
-        .unwrap();
+        let conn = Builder::handover(handover(HandoverSocket::UnixStream(ours), false))
+            .on_runtime(&runtime)
+            .build()
+            .await
+            .unwrap();
         let name = WellKnownName::from_static_str_unchecked("org.zbus.Released");
         conn.inner.registered_names.lock().await.insert(
             name.clone(),
@@ -6461,7 +6466,8 @@ mod tests {
                 bus_conn.send(&signal(n)).await.unwrap();
             }
 
-            let mut stream = on(Builder::handover(handover), &runtime)
+            let mut stream = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .name(name.clone())
                 .build_message_stream()
                 .await
@@ -6541,13 +6547,11 @@ mod tests {
                 let case = format!("{flags:?}, reply {reply}, released: {released}");
                 let (mut bus, ours) = over_a_socket_pair(&runtime).await;
                 let bus_conn = Connection::from(&bus);
-                let conn = on(
-                    Builder::handover(handover(HandoverSocket::UnixStream(ours), false)),
-                    &runtime,
-                )
-                .build()
-                .await
-                .unwrap();
+                let conn = Builder::handover(handover(HandoverSocket::UnixStream(ours), false))
+                    .on_runtime(&runtime)
+                    .build()
+                    .await
+                    .unwrap();
                 let name = WellKnownName::from_static_str_unchecked("org.zbus.Watched");
                 let members = ["NameAcquired", "NameLost"];
                 let rules = members.map(|member| name_rule(member, &name));
@@ -6647,13 +6651,11 @@ mod tests {
         under_every_runtime(|runtime| async move {
             let (mut bus, ours) = over_a_socket_pair(&runtime).await;
             let bus_conn = Connection::from(&bus);
-            let conn = on(
-                Builder::handover(handover(HandoverSocket::UnixStream(ours), false)),
-                &runtime,
-            )
-            .build()
-            .await
-            .unwrap();
+            let conn = Builder::handover(handover(HandoverSocket::UnixStream(ours), false))
+                .on_runtime(&runtime)
+                .build()
+                .await
+                .unwrap();
             let name = WellKnownName::from_static_str_unchecked("org.zbus.Taken");
             let acquired = name_rule("NameAcquired", &name);
             let lost = name_rule("NameLost", &name);
@@ -6710,14 +6712,12 @@ mod tests {
             let (bus, ours) = over_a_socket_pair(&runtime).await;
             let bus = Connection::from(&bus);
 
-            let _conn = on(
-                Builder::handover(handover(HandoverSocket::UnixStream(ours), false)),
-                &runtime,
-            )
-            .serve_at(PATH, Echo)
-            .build()
-            .await
-            .unwrap();
+            let _conn = Builder::handover(handover(HandoverSocket::UnixStream(ours), false))
+                .on_runtime(&runtime)
+                .serve_at(PATH, Echo)
+                .build()
+                .await
+                .unwrap();
 
             let reply = bus
                 .call_method(Some(UNIQUE_NAME), PATH, Some(INTERFACE), "Echo", &"hello")
@@ -6747,7 +6747,8 @@ mod tests {
                     handover.tail = call.data().to_vec();
                 }
 
-                let _conn = on(Builder::handover(handover), &runtime)
+                let _conn = Builder::handover(handover)
+                    .on_runtime(&runtime)
                     .serve_at(PATH, Echo)
                     .build()
                     .await
@@ -6790,7 +6791,8 @@ mod tests {
                     handover
                 };
 
-                let mut stream = on(Builder::handover(handover), &runtime)
+                let mut stream = Builder::handover(handover)
+                    .on_runtime(&runtime)
                     .serve_at(PATH, Echo)
                     .build_message_stream()
                     .await
@@ -6845,7 +6847,8 @@ mod tests {
             let handover = stream.take_handover().await.unwrap();
 
             assert_eq!(who_had(&handover), [(Type::MethodCall, Had::SERVER)]);
-            let mut stream = on(Builder::handover(handover), &runtime)
+            let mut stream = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .serve_at(PATH, Asker)
                 .build_message_stream()
                 .await
@@ -6909,7 +6912,8 @@ mod tests {
                 );
                 let answer = peer_stream.next().await.unwrap().unwrap();
                 assert_eq!(answer.body().deserialize::<&str>().unwrap(), "told");
-                let mut stream = on(Builder::handover(handover), &runtime)
+                let mut stream = Builder::handover(handover)
+                    .on_runtime(&runtime)
                     .serve_at(PATH, Asker)
                     .build_message_stream()
                     .await
@@ -6977,7 +6981,8 @@ mod tests {
             );
             let answer = peer_stream.next().await.unwrap().unwrap();
             assert_eq!(answer.body().deserialize::<&str>().unwrap(), "told");
-            let mut stream = on(Builder::handover(handover), &runtime)
+            let mut stream = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .serve_at(PATH, Asker)
                 .build_message_stream()
                 .await
@@ -7006,11 +7011,13 @@ mod tests {
             let guid = Guid::generate();
             let (ours, theirs) = Channel::pair();
             let (conn, peer) = futures_util::try_join!(
-                on(Builder::authenticated_socket(ours, guid.clone()), &runtime)
+                Builder::authenticated_socket(ours, guid.clone())
+                    .on_runtime(&runtime)
                     .p2p()
                     .serve_at(PATH, InlineAsker)
                     .build(),
-                on(Builder::authenticated_socket(theirs, guid), &runtime)
+                Builder::authenticated_socket(theirs, guid)
+                    .on_runtime(&runtime)
                     .p2p()
                     .build(),
             )
@@ -7043,7 +7050,8 @@ mod tests {
             assert_eq!(who_had(&handover), [(Type::MethodCall, Had::NONE)]);
             let answer = peer_stream.next().await.unwrap().unwrap();
             assert_eq!(answer.body().deserialize::<&str>().unwrap(), "told");
-            let _conn = on(Builder::handover(handover), &runtime)
+            let _conn = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .serve_at(PATH, Asker)
                 .build()
                 .await
@@ -7083,7 +7091,8 @@ mod tests {
             );
             // The peer gets the reply, and no signal before what the connection that takes over
             // sends it.
-            let conn = on(Builder::handover(handover), &runtime)
+            let conn = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build()
                 .await
                 .unwrap();
@@ -7216,11 +7225,13 @@ mod tests {
             let guid = Guid::generate();
             let (ours, theirs) = Channel::pair();
             let (service, mut stream) = futures_util::try_join!(
-                on(Builder::authenticated_socket(ours, guid.clone()), &runtime)
+                Builder::authenticated_socket(ours, guid.clone())
+                    .on_runtime(&runtime)
                     .p2p()
                     .serve_at(PATH, InlineAsker)
                     .build(),
-                on(Builder::authenticated_socket(theirs, guid), &runtime)
+                Builder::authenticated_socket(theirs, guid)
+                    .on_runtime(&runtime)
                     .p2p()
                     .build_message_stream(),
             )
@@ -7267,12 +7278,14 @@ mod tests {
             assert_eq!(who_had(&caller_handover), [(Type::MethodReturn, Had::NONE)]);
             assert_ne!(caller_handover.unwritten_len(), 0);
 
-            let _service = on(Builder::handover(service_handover), &runtime)
+            let _service = Builder::handover(service_handover)
+                .on_runtime(&runtime)
                 .serve_at(PATH, InlineAsker)
                 .build()
                 .await
                 .unwrap();
-            let mut stream = on(Builder::handover(caller_handover), &runtime)
+            let mut stream = Builder::handover(caller_handover)
+                .on_runtime(&runtime)
                 .build_message_stream()
                 .await
                 .unwrap();
@@ -7388,7 +7401,8 @@ mod tests {
             let (ours, _peer) = UnixStream::pair().unwrap();
             let mut handover = handover(HandoverSocket::UnixStream(ours), true);
             handover.queued = vec![(echo("answered"), Had::SERVER), (signal(1), Had::NONE)];
-            let stream = on(Builder::handover(handover), &runtime)
+            let stream = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build_message_stream()
                 .await
                 .unwrap();
@@ -7427,7 +7441,9 @@ mod tests {
                 }
 
                 #[allow(deprecated)]
-                let mut stream = on(Builder::handover(handover).validate_bodies(), &runtime)
+                let mut stream = Builder::handover(handover)
+                    .validate_bodies()
+                    .on_runtime(&runtime)
                     .build_message_stream()
                     .await
                     .unwrap();
@@ -7472,7 +7488,8 @@ mod tests {
                     handover
                 };
 
-                let conn = on(Builder::handover(handover), &runtime)
+                let conn = Builder::handover(handover)
+                    .on_runtime(&runtime)
                     .build()
                     .await
                     .unwrap();
@@ -7524,7 +7541,11 @@ mod tests {
             handover.unwritten.kept = msgs.iter().cloned().collect();
             let restored = through_the_store([(0, handover)]);
 
-            let conn = on(next_instance(restored), &runtime).build().await.unwrap();
+            let conn = next_instance(restored)
+                .on_runtime(&runtime)
+                .build()
+                .await
+                .unwrap();
 
             while unread_len(&peer) == 0 {
                 runtime.sleep(Duration::from_millis(1)).await;
@@ -7536,7 +7557,8 @@ mod tests {
                 0 < unwritten && unwritten < all.len(),
                 "{unwritten} bytes left to write"
             );
-            let conn = on(Builder::handover(handover), &runtime)
+            let conn = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build()
                 .await
                 .unwrap();
@@ -7561,7 +7583,11 @@ mod tests {
                 handover.unwritten.kept = VecDeque::from([left.clone()]);
                 let restored = through_the_store([(0, handover)]);
                 {
-                    let conn = on(next_instance(restored), &runtime).build().await.unwrap();
+                    let conn = next_instance(restored)
+                        .on_runtime(&runtime)
+                        .build()
+                        .await
+                        .unwrap();
                     while unread_len(&peer) == 0 {
                         runtime.sleep(Duration::from_millis(1)).await;
                     }
@@ -7600,7 +7626,8 @@ mod tests {
             handover.unwritten.kept = VecDeque::from([left.clone()]);
             let restored = through_the_store([(0, handover)]);
 
-            let conn = on(next_instance(restored), &runtime)
+            let conn = next_instance(restored)
+                .on_runtime(&runtime)
                 .serve_at(MANAGER_PATH, crate::fdo::ObjectManager)
                 .serve_at(PATH, Echo)
                 .build()
@@ -7653,7 +7680,8 @@ mod tests {
             assert!(restored.as_ref().unwrap().state().is_empty());
             let (meanwhile, after) = (signal(1), signal(2));
             (&peer).write_all(&meanwhile.data()[..]).unwrap();
-            let mut stream = on(next_instance(restored), &runtime)
+            let mut stream = next_instance(restored)
+                .on_runtime(&runtime)
                 .build_message_stream()
                 .await
                 .unwrap();
@@ -7683,7 +7711,8 @@ mod tests {
 
             assert_eq!(stored.items(), 1);
             (&peer).write_all(&meanwhile.data()[..]).unwrap();
-            let mut stream = on(next_instance(taken_over(&manager)), &runtime)
+            let mut stream = next_instance(taken_over(&manager))
+                .on_runtime(&runtime)
                 .build_message_stream()
                 .await
                 .unwrap();
@@ -7740,15 +7769,13 @@ mod tests {
                 let (peer, afresh) = UnixStream::pair().unwrap();
                 let socket = registered(&runtime, afresh, UnixOps).unwrap();
 
-                let conn = on(
-                    Builder::authenticated_socket(socket, Guid::generate()),
-                    &runtime,
-                )
-                .p2p()
-                .take_over(restored)
-                .build()
-                .await
-                .unwrap();
+                let conn = Builder::authenticated_socket(socket, Guid::generate())
+                    .on_runtime(&runtime)
+                    .p2p()
+                    .take_over(restored)
+                    .build()
+                    .await
+                    .unwrap();
 
                 assert_eq!((&theirs).read(&mut [0; 1]).unwrap(), 0, "case {case}");
                 let msg = signal(1);
@@ -7782,13 +7809,11 @@ mod tests {
             let restored = through_the_store([(0, OwnedFd::from(handed_over))]);
             let started = tokio::time::Instant::now();
 
-            let building = on(
-                Builder::authenticated_socket(socket, Guid::generate()),
-                &runtime,
-            )
-            .take_over(restored)
-            .name("org.zbus.Test.Name")
-            .build();
+            let building = Builder::authenticated_socket(socket, Guid::generate())
+                .on_runtime(&runtime)
+                .take_over(restored)
+                .name("org.zbus.Test.Name")
+                .build();
             // The bus answers that the name has another owner, which keeps it, and every other
             // call, but those of the `withheld` method, of which it answers no request for the
             // name, and no call that adds the rule of the `NameOwnerChanged` signals of the name,
@@ -7853,14 +7878,12 @@ mod tests {
         let (handed_over, _peer) = UnixStream::pair().unwrap();
         let restored = through_the_store([(0, OwnedFd::from(handed_over))]);
 
-        let building = on(
-            Builder::authenticated_socket(socket, Guid::generate()),
-            &runtime,
-        )
-        .take_over(restored)
-        .name("org.zbus.Test.Name")
-        .name("org.zbus.Test.Other")
-        .build();
+        let building = Builder::authenticated_socket(socket, Guid::generate())
+            .on_runtime(&runtime)
+            .take_over(restored)
+            .name("org.zbus.Test.Name")
+            .name("org.zbus.Test.Other")
+            .build();
         // The bus answers every call until it gives a name, which has another owner at first, and
         // none after, until it finds the connection closed.
         let answering = async {
@@ -7912,13 +7935,11 @@ mod tests {
             let (handed_over, _peer) = UnixStream::pair().unwrap();
             let restored = through_the_store([(0, OwnedFd::from(handed_over))]);
 
-            let building = on(
-                Builder::authenticated_socket(socket, Guid::generate()),
-                &runtime,
-            )
-            .take_over(restored)
-            .name("org.zbus.Test.Name")
-            .build();
+            let building = Builder::authenticated_socket(socket, Guid::generate())
+                .on_runtime(&runtime)
+                .take_over(restored)
+                .name("org.zbus.Test.Name")
+                .build();
             // The bus answers every call, and gives the name as it is asked for it again, as its
             // owner changed in between, until a call removes a rule.
             let answering = async {
@@ -7975,14 +7996,12 @@ mod tests {
             let (handed_over, _peer) = UnixStream::pair().unwrap();
             let restored = through_the_store([(0, OwnedFd::from(handed_over))]);
 
-            let building = on(
-                Builder::authenticated_socket(socket, Guid::generate()),
-                &runtime,
-            )
-            .take_over(restored)
-            .name("org.zbus.Test.Name")
-            .max_queued(NonZeroUsize::new(3).unwrap())
-            .build_message_stream();
+            let building = Builder::authenticated_socket(socket, Guid::generate())
+                .on_runtime(&runtime)
+                .take_over(restored)
+                .name("org.zbus.Test.Name")
+                .max_queued(NonZeroUsize::new(3).unwrap())
+                .build_message_stream();
             // The bus answers every call, and gives the name at once.
             let answering = async {
                 let mut added = Vec::new();
@@ -8058,7 +8077,11 @@ mod tests {
             ];
             let restored = through_the_store(items);
 
-            let conn = on(next_instance(restored), &runtime).build().await.unwrap();
+            let conn = next_instance(restored)
+                .on_runtime(&runtime)
+                .build()
+                .await
+                .unwrap();
 
             assert_eq!((&other_peer).read(&mut [0; 1]).unwrap(), 0);
             let msg = signal(1);
@@ -8093,7 +8116,8 @@ mod tests {
                     Builder::handover(handover)
                 };
 
-                let conn = on(builder, &runtime)
+                let conn = builder
+                    .on_runtime(&runtime)
                     .serve_at(PATH, Counter::default())
                     .build()
                     .await
@@ -8121,7 +8145,8 @@ mod tests {
                 .await
                 .unwrap();
 
-            let built = on(Builder::handover(handover), &runtime)
+            let built = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .serve_at(PATH, Tally::default())
                 .build()
                 .await;
@@ -8141,16 +8166,14 @@ mod tests {
             let (peer, afresh) = UnixStream::pair().unwrap();
             let socket = registered(&runtime, afresh, UnixOps).unwrap();
 
-            let conn = on(
-                Builder::authenticated_socket(socket, Guid::generate()),
-                &runtime,
-            )
-            .p2p()
-            .take_over(taken_over(&manager))
-            .serve_at(PATH, Tally(7))
-            .build()
-            .await
-            .unwrap();
+            let conn = Builder::authenticated_socket(socket, Guid::generate())
+                .on_runtime(&runtime)
+                .p2p()
+                .take_over(taken_over(&manager))
+                .serve_at(PATH, Tally(7))
+                .build()
+                .await
+                .unwrap();
 
             let tally = conn
                 .object_server()
@@ -8185,7 +8208,8 @@ mod tests {
             };
             let tracked = Tracked::default();
             let (bus_handover, _theirs) = of_a_bus();
-            let _conn = on(Builder::handover(bus_handover), &runtime)
+            let _conn = Builder::handover(bus_handover)
+                .on_runtime(&runtime)
                 .serve_at(PATH, tracked.clone())
                 .build()
                 .await
@@ -8193,7 +8217,8 @@ mod tests {
             assert_eq!(tracked.resumes.load(Ordering::Relaxed), 1);
 
             let (bus_handover, _theirs) = of_a_bus();
-            let built = on(Builder::handover(bus_handover), &runtime)
+            let built = Builder::handover(bus_handover)
+                .on_runtime(&runtime)
                 .p2p()
                 .serve_at(PATH, tracked.clone())
                 .build()
@@ -8203,7 +8228,8 @@ mod tests {
             assert_eq!(tracked.resumes.load(Ordering::Relaxed), 1);
 
             let (bus_handover, _theirs) = of_a_bus();
-            let built = on(Builder::handover(bus_handover), &runtime)
+            let built = Builder::handover(bus_handover)
+                .on_runtime(&runtime)
                 .p2p()
                 .serve_at(PATH, Tally::default())
                 .build()
@@ -8223,12 +8249,10 @@ mod tests {
         under_every_runtime(|runtime| async move {
             let tracked = Tracked::default();
             let serving = |socket| {
-                on(
-                    Builder::handover(handover(HandoverSocket::UnixStream(socket), true)),
-                    &runtime,
-                )
-                .serve_at(PATH, tracked.clone())
-                .build()
+                Builder::handover(handover(HandoverSocket::UnixStream(socket), true))
+                    .on_runtime(&runtime)
+                    .serve_at(PATH, tracked.clone())
+                    .build()
             };
             let (ours, _peer) = UnixStream::pair().unwrap();
             let conn = serving(ours).await.unwrap();
@@ -8266,12 +8290,10 @@ mod tests {
         under_every_runtime(|runtime| async move {
             let tracked = Tracked::default();
             let serving = |socket| {
-                on(
-                    Builder::handover(handover(HandoverSocket::UnixStream(socket), true)),
-                    &runtime,
-                )
-                .serve_at(PATH, tracked.clone())
-                .build()
+                Builder::handover(handover(HandoverSocket::UnixStream(socket), true))
+                    .on_runtime(&runtime)
+                    .serve_at(PATH, tracked.clone())
+                    .build()
             };
             let (ours, _peer) = UnixStream::pair().unwrap();
             let conn = serving(ours).await.unwrap();
@@ -8319,18 +8341,17 @@ mod tests {
     fn an_interface_with_no_state_to_go_on_from_starts_as_served() {
         under_every_runtime(|runtime| async move {
             let (ours, _peer) = UnixStream::pair().unwrap();
-            let conn = on(
-                Builder::handover(handover(HandoverSocket::UnixStream(ours), true)),
-                &runtime,
-            )
-            .serve_at(PATH, Counter(3))
-            .serve_at(OTHER_PATH, Echo)
-            .build()
-            .await
-            .unwrap();
+            let conn = Builder::handover(handover(HandoverSocket::UnixStream(ours), true))
+                .on_runtime(&runtime)
+                .serve_at(PATH, Counter(3))
+                .serve_at(OTHER_PATH, Echo)
+                .build()
+                .await
+                .unwrap();
             let handover = conn.take_handover().await.unwrap();
 
-            let conn = on(Builder::handover(handover), &runtime)
+            let conn = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .serve_at(OTHER_PATH, Counter(7))
                 .build()
                 .await
@@ -8349,15 +8370,13 @@ mod tests {
     fn a_hand_over_takes_no_lock_of_an_interface_without_a_state() {
         under_every_runtime(|runtime| async move {
             let (ours, _peer) = UnixStream::pair().unwrap();
-            let conn = on(
-                Builder::handover(handover(HandoverSocket::UnixStream(ours), true)),
-                &runtime,
-            )
-            .serve_at(PATH, Counter(3))
-            .serve_at(OTHER_PATH, Echo)
-            .build()
-            .await
-            .unwrap();
+            let conn = Builder::handover(handover(HandoverSocket::UnixStream(ours), true))
+                .on_runtime(&runtime)
+                .serve_at(PATH, Counter(3))
+                .serve_at(OTHER_PATH, Echo)
+                .build()
+                .await
+                .unwrap();
             let echo = conn
                 .object_server()
                 .interface::<_, Echo>(OTHER_PATH)
@@ -8380,14 +8399,12 @@ mod tests {
     fn a_state_that_cant_be_saved_fails_the_hand_over() {
         under_every_runtime(|runtime| async move {
             let (ours, _peer) = UnixStream::pair().unwrap();
-            let conn = on(
-                Builder::handover(handover(HandoverSocket::UnixStream(ours), true)),
-                &runtime,
-            )
-            .serve_at(PATH, Holder(pipe()))
-            .build()
-            .await
-            .unwrap();
+            let conn = Builder::handover(handover(HandoverSocket::UnixStream(ours), true))
+                .on_runtime(&runtime)
+                .serve_at(PATH, Holder(pipe()))
+                .build()
+                .await
+                .unwrap();
 
             let handed_over = conn.clone().take_handover().await;
 
@@ -8451,7 +8468,8 @@ mod tests {
             assert!(handover.unix_fd_passing);
             assert!(handover.p2p);
             assert_eq!(handover.next_serial, next_serial);
-            let mut stream = on(Builder::handover(handover), &runtime)
+            let mut stream = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build_message_stream()
                 .await
                 .unwrap();
@@ -9013,7 +9031,8 @@ mod tests {
         let guid = handover.server_guid.clone();
         // The connection that takes over has nothing to do with the one that was handed over.
         drop(conn);
-        let mut stream = on(Builder::handover(handover), runtime)
+        let mut stream = Builder::handover(handover)
+            .on_runtime(runtime)
             .build_message_stream()
             .await
             .unwrap();
@@ -9094,7 +9113,10 @@ mod tests {
         (&client).write_all(commands.as_bytes()).unwrap();
         let guid = Guid::generate();
 
-        let stream = on(Builder::unix_stream(server).server(&guid).p2p(), runtime)
+        let stream = Builder::unix_stream(server)
+            .server(&guid)
+            .p2p()
+            .on_runtime(runtime)
             .build_message_stream()
             .await
             .unwrap();
@@ -9112,14 +9134,12 @@ mod tests {
     async fn over_a_socket_pair(runtime: &Runtime) -> (MessageStream, UnixStream) {
         let (peer, theirs) = UnixStream::pair().unwrap();
         let socket = registered(runtime, theirs, UnixOps).unwrap();
-        let stream = on(
-            Builder::authenticated_socket(socket, Guid::generate()),
-            runtime,
-        )
-        .p2p()
-        .build_message_stream()
-        .await
-        .unwrap();
+        let stream = Builder::authenticated_socket(socket, Guid::generate())
+            .on_runtime(runtime)
+            .p2p()
+            .build_message_stream()
+            .await
+            .unwrap();
 
         (stream, peer)
     }
@@ -9134,14 +9154,12 @@ mod tests {
             Box::new(Reader::new(socket.clone())) as Box<dyn ReadHalf>,
             Box::new(SendmsgOnly(socket)) as Box<dyn WriteHalf>,
         );
-        let stream = on(
-            Builder::authenticated_socket(split, Guid::generate()),
-            runtime,
-        )
-        .p2p()
-        .build_message_stream()
-        .await
-        .unwrap();
+        let stream = Builder::authenticated_socket(split, Guid::generate())
+            .on_runtime(runtime)
+            .p2p()
+            .build_message_stream()
+            .await
+            .unwrap();
 
         (stream, peer)
     }
@@ -9507,7 +9525,8 @@ mod tests {
             let handover = stream.take_handover().await.unwrap();
             assert_eq!(handover.queued.len(), 1);
 
-            let mut stream = on(Builder::handover(handover), &runtime)
+            let mut stream = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build_message_stream()
                 .await
                 .unwrap();
@@ -9544,7 +9563,8 @@ mod tests {
 
             // The object server is handed both calls. The method of the first one asks the peer,
             // so the call is under way, and the object server leaves the next one.
-            let conn = on(Builder::handover(handover), &runtime)
+            let conn = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .serve_at(PATH, InlineAsker)
                 .build()
                 .await
@@ -9560,7 +9580,8 @@ mod tests {
             };
             assert_eq!(who_had(&handover), [(Type::MethodCall, Had::NONE)]);
 
-            let _conn = on(Builder::handover(handover), &runtime)
+            let _conn = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .serve_at(PATH, Echo)
                 .build()
                 .await
@@ -9585,7 +9606,8 @@ mod tests {
             wait_until(|| conn.inner.msg_receiver.len() == 1);
             let handover = stream.take_handover().await.unwrap();
 
-            let stream = on(Builder::handover(handover), &runtime)
+            let stream = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .build_message_stream()
                 .await
                 .unwrap();
@@ -9595,7 +9617,8 @@ mod tests {
             let handover = stream.take_handover().await.unwrap();
             assert_eq!(who_had(&handover), [(Type::MethodCall, Had::NONE)]);
 
-            let _conn = on(Builder::handover(handover), &runtime)
+            let _conn = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .serve_at(PATH, Echo)
                 .build()
                 .await
@@ -9643,7 +9666,8 @@ mod tests {
             };
 
             assert_eq!(who_had(&handover), [(Type::MethodCall, Had::SERVER)]);
-            let _conn = on(Builder::handover(handover), &runtime)
+            let _conn = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .serve_at(PATH, Echo)
                 .build()
                 .await
@@ -9709,7 +9733,8 @@ mod tests {
                 ]
             );
 
-            let _conn = on(Builder::handover(handover), &runtime)
+            let _conn = Builder::handover(handover)
+                .on_runtime(&runtime)
                 .serve_at(PATH, Echo)
                 .build()
                 .await
@@ -9744,11 +9769,13 @@ mod tests {
                 let guid = Guid::generate();
                 let (ours, theirs) = Channel::pair();
                 let (service, peer) = futures_util::try_join!(
-                    on(Builder::authenticated_socket(ours, guid.clone()), &runtime)
+                    Builder::authenticated_socket(ours, guid.clone())
+                        .on_runtime(&runtime)
                         .p2p()
                         .serve_at(PATH, Echo)
                         .build(),
-                    on(Builder::authenticated_socket(theirs, guid), &runtime)
+                    Builder::authenticated_socket(theirs, guid)
+                        .on_runtime(&runtime)
                         .p2p()
                         .build(),
                 )
@@ -9845,27 +9872,16 @@ mod tests {
         let (ours, theirs) = Channel::pair();
 
         futures_util::try_join!(
-            on(Builder::authenticated_socket(ours, guid.clone()), runtime)
+            Builder::authenticated_socket(ours, guid.clone())
+                .on_runtime(runtime)
                 .p2p()
                 .build_message_stream(),
-            on(Builder::authenticated_socket(theirs, guid), runtime)
+            Builder::authenticated_socket(theirs, guid)
+                .on_runtime(runtime)
                 .p2p()
                 .build(),
         )
         .unwrap()
-    }
-
-    /// `builder`, to build its connection on `runtime`.
-    fn on<'a>(builder: Builder<'a>, runtime: &Runtime) -> Builder<'a> {
-        match runtime {
-            // A builder that is given no runtime takes the one that the test runs on: the one of
-            // zruntime for this thread, or the Tokio runtime that the test is polled in.
-            #[cfg(feature = "default-rt")]
-            Runtime::ZRuntime(_) => builder,
-            #[cfg(feature = "tokio")]
-            Runtime::Tokio(_) => builder,
-            Runtime::External(runtime) => builder.runtime(runtime.clone()),
-        }
     }
 
     /// Asserts that `result` is the error of a connection that stopped reading, was closed or was
@@ -9908,14 +9924,12 @@ mod tests {
     /// that counted `count` calls.
     #[cfg(feature = "service")]
     async fn counting(runtime: &Runtime, socket: UnixStream, count: u64) -> Connection {
-        on(
-            Builder::handover(handover(HandoverSocket::UnixStream(socket), true)),
-            runtime,
-        )
-        .serve_at(PATH, Counter(count))
-        .build()
-        .await
-        .unwrap()
+        Builder::handover(handover(HandoverSocket::UnixStream(socket), true))
+            .on_runtime(runtime)
+            .serve_at(PATH, Counter(count))
+            .build()
+            .await
+            .unwrap()
     }
 
     /// The count of the [`Counter`] that `conn` serves at `path`.
@@ -9941,11 +9955,13 @@ mod tests {
         let (ours, theirs) = Channel::pair();
 
         futures_util::try_join!(
-            on(Builder::authenticated_socket(ours, guid.clone()), runtime)
+            Builder::authenticated_socket(ours, guid.clone())
+                .on_runtime(runtime)
                 .p2p()
                 .serve_at(PATH, iface)
                 .build_message_stream(),
-            on(Builder::authenticated_socket(theirs, guid), runtime)
+            Builder::authenticated_socket(theirs, guid)
+                .on_runtime(runtime)
                 .p2p()
                 .build(),
         )
