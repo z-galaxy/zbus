@@ -3331,7 +3331,7 @@ mod tests {
         net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
         num::{NonZeroU32, NonZeroUsize},
         os::{
-            fd::{AsFd, BorrowedFd, OwnedFd},
+            fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
             unix::net::{UnixListener, UnixStream},
         },
         pin::pin,
@@ -7569,6 +7569,13 @@ mod tests {
                         conn.close().await.unwrap();
                     }
                 }
+                // Dropping the connection cancels the task that writes what was left, but another
+                // thread may be polling the task's future, which writes on for as long as the
+                // socket has room. A peer that read now would make room for all of it, so the
+                // peer reads only once the connection's end of the socket is closed.
+                while !hung_up(&peer) {
+                    runtime.sleep(Duration::from_millis(1)).await;
+                }
 
                 let mut received = vec![];
                 (&peer).read_to_end(&mut received).unwrap();
@@ -9447,6 +9454,22 @@ mod tests {
             matches!(&read, Err(e) if e.kind() == ErrorKind::WouldBlock),
             "the peer got {read:?}",
         );
+    }
+
+    /// Whether the other end of `socket` is closed or shut down for writing, whatever `socket`
+    /// holds that is yet to be read.
+    fn hung_up(socket: impl AsFd) -> bool {
+        let mut polled = libc::pollfd {
+            fd: socket.as_fd().as_raw_fd(),
+            events: libc::POLLRDHUP,
+            revents: 0,
+        };
+        // SAFETY: `polled` is the one entry that the call is given, and `socket` stays open for as
+        // long as the call lasts.
+        let ret = unsafe { libc::poll(&raw mut polled, 1, 0) };
+        assert!(ret >= 0, "{}", io::Error::last_os_error());
+
+        polled.revents & (libc::POLLRDHUP | libc::POLLHUP) != 0
     }
 
     /// Writes `bytes` to `socket`, with `fds` along with them.
