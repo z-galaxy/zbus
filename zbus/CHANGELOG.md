@@ -5,6 +5,76 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 6.8.0 - 2026-12-19
+
+### ✨ Added
+- Carry the states of interfaces over a hand-over: the method that `#[zbus(save)]` marks returns
+  the state of an interface, and the one that `#[zbus(resume)]` marks takes it in the next instance
+  of the service, where the builder serves an interface of the same name at the same path
+  (Builder::serve_at). An interface added once the connection is built starts afresh.
+
+### 💥 Breaking
+- Hand connections over through the file descriptor store that systemd (254 or later) keeps for a
+  service, so that a D-Bus service can restart without dropping its clients: Connection::hand_over
+  takes the connection::handover::Store that Store::from_env or Store::from_passed gives, and
+  Builder::take_over, now a method of the builder, borrows it (`take_over(store.as_mut())`), and
+  goes on with the connection that was handed over, or connects afresh where it can't.
+- Remove Handover and ChannelHandover, and with them the hand-overs within a process and those of a
+  connection over a socket that zbus doesn't drive. ReadHalf::can_take_unread and
+  ReadHalf::take_unread are hidden, as a hand-over no longer calls them on a half of your own.
+- Remove MessageStream::hand_over: a hand-over carries over the method calls that the object server
+  didn't take, and Builder::build_message_stream fails with Error::Unsupported on a builder of
+  Builder::take_over.
+- Keep zoter's types out of the API: Error::Handover holds an io::Error rather than zoter's Error,
+  which no longer converts into an Error.
+- Refuse the hand-overs of zbus 6.7 and earlier, whose records have another major version: a
+  service that restarts from those onto this release connects afresh.
+
+### ♻️ Changed
+- Have the handover feature turn on service.
+- Have the tracing feature turn on zoter's logging.
+- Carry the well-known names of a connection over a hand-over, as the connection has them, rather
+  than request them again: a name that another peer took during the restart stays lost, or has the
+  connection wait in its queue where its request allowed that (without DO_NOT_QUEUE).
+- Have a hand-over remove the match rules that zbus added at the bus for the connection, rather than
+  leave them to add up with each restart, towards the limit of rules that the bus allows a
+  connection. The connection that takes over adds those of its streams and proxies again, and the
+  signals that come in for them meanwhile are lost. The rules that the program added itself,
+  through fdo::DBusProxy::add_match_rule, stay with the bus, for the program to remove.
+- Have the connection that takes over start writing what the one that was handed over left
+  unwritten as soon as it is built, rather than with its first send, so it needs no
+  Connection::flush. What was left still goes out ahead of anything that the connection sends.
+
+### 📦 Dependencies
+- Update zoter to 0.3, which the handover feature pulls in on Linux.
+- Update windows-sys to 0.101.
+
+### 📝 Documentation
+- Correct the docs of Connection::request_name on when it fails.
+
+### 🐛 Fixed
+- Keep a name that the bus puts the connection back in the queue of, as where another peer takes a
+  name that the connection requested without DO_NOT_QUEUE, rather than forget it: the connection
+  owns the name again once the bus gives it back, and Connection::release_name takes it out of the
+  queue.
+- Don't panic as a connection with no unique name, such as one built on
+  Builder::authenticated_socket, loses a name while zbus logs at the info level.
+- Remove the match rules of the NameAcquired and NameLost signals of a requested name once nothing
+  needs them, as where the connection releases the name, the bus refuses it or the connection loses
+  it for good, rather than keep them for as long as the connection lives.
+- Remove the match rule of a MessageStream only once the stream and all its clones are gone, rather
+  than as each goes, which ended the others and took the rule away from the next stream for it.
+- Add a match rule to the bus again for the next stream for it where its removal, as the last
+  stream for it went, failed or was given up on, rather than leave that stream without its signals.
+- Fail Builder::build_message_stream at once, with Error::Failure, where the queue of its stream
+  can't hold the replies to the calls that request its names, rather than wait for good.
+
+### ⚡️ Performance
+- Add the match rule of the NameAcquired signals of a name only where its request lets the
+  connection wait in its queue, and that of its NameLost signals only where it lets another
+  connection take it: a request with the default flags, as Connection::request_name and
+  Builder::name make, adds one rule rather than two, and a build makes one call fewer per name.
+
 ## 6.7.0 - 2026-12-17
 
 ### ✨ Added
