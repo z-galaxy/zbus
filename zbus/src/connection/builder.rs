@@ -237,7 +237,9 @@ impl<'a> Builder<'a> {
     /// current session using `ibus address` command. For a more convenient way to connect to IBus,
     /// see `Builder::ibus`, available with the `ibus` feature.
     ///
-    /// An invalid address is reported by [`Builder::build`].
+    /// An invalid address is reported by [`Builder::build`]. A string holding more than one
+    /// address, separated by semicolons, is invalid here: it is a list, so use
+    /// [`Builder::addresses`] for it.
     ///
     /// [D-Bus bus address]: https://dbus.freedesktop.org/doc/dbus-specification.html#addresses
     pub fn address<A>(address: A) -> Self

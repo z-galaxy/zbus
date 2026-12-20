@@ -66,6 +66,9 @@ impl Address {
     /// variable. If we don't recognize the value (or it's not set) we fall back to
     /// `$XDG_RUNTIME_DIR/bus`.
     ///
+    /// A value holding more than one address, separated by semicolons, is an error here: it
+    /// is a list, so use [`session_list`](Self::session_list) for it.
+    ///
     /// WASI has no unix-domain sockets, so there is nothing to fall back to there, and an unset
     /// variable is an error.
     pub fn session() -> Result<Self> {
@@ -135,6 +138,9 @@ impl Address {
     /// Get the address for the system bus respecting the `DBUS_SYSTEM_BUS_ADDRESS` environment
     /// variable. If we don't recognize the value (or it's not set) we fall back to
     /// `/var/run/dbus/system_bus_socket`.
+    ///
+    /// A value holding more than one address, separated by semicolons, is an error here: it
+    /// is a list, so use [`system_list`](Self::system_list) for it.
     ///
     /// WASI has no unix-domain sockets, so there is nothing to fall back to there, and an unset
     /// variable is an error.
@@ -337,7 +343,23 @@ impl FromStr for Address {
     type Err = Error;
 
     /// Parse the transport part of a D-Bus address into a `Transport`.
+    ///
+    /// A string holding more than one address, separated by semicolons, is an error here:
+    /// it is a list, so parse it as an [`AddressList`] instead.
     fn from_str(address: &str) -> Result<Self> {
+        // `;` separates the entries of an address list and never occurs unescaped in one
+        // address: a semicolon in a value is escaped as `%3b` on the wire. Refuse a
+        // multi-entry string here, rather than merging the keys of every entry into one
+        // address, as the second entry's `guid=` used to overwrite the first's.
+        if address.contains(';') {
+            return Err(Error::Address(
+                "Invalid address: it holds more than one address, separated by semicolons. \
+                Parse it as an `AddressList` instead. \
+                See https://dbus.freedesktop.org/doc/dbus-specification.html#addresses"
+                    .to_string(),
+            ));
+        }
+
         use std::str::from_utf8_unchecked;
         use winnow::{
             Parser,
@@ -805,6 +827,33 @@ mod tests {
         let parsed = AddressList::from_str("unix:path=/tmp/dbus%3bfoo").unwrap();
         assert_eq!(parsed.as_slice().len(), 1);
         assert_eq!(parsed.to_string(), "unix:path=/tmp/dbus%3bfoo");
+    }
+
+    /// One address refuses a string holding more than one entry, pointing at the list
+    /// type, rather than merging the entries: until now the first entry's path was
+    /// paired with the second entry's GUID.
+    #[test]
+    fn a_single_address_refuses_a_list() {
+        const LIST: &str = "unix:path=/tmp/dbus-A,guid=80b6c450d5f90758b3e9bb156b273b99;\
+                            unix:path=/tmp/dbus-B,guid=c77eca0931dee4162eff51646b273b99";
+
+        let error = Address::from_str(LIST).unwrap_err();
+        assert!(
+            matches!(&error, crate::Error::Address(message)
+                if message.contains("more than one address")
+                    && message.contains("AddressList")),
+            "{error}",
+        );
+        assert_eq!(
+            Address::try_from(LIST).unwrap_err(),
+            error,
+            "TryFrom<&str> refuses as FromStr does",
+        );
+
+        // An escaped semicolon is part of a value, not a separator, and still parses.
+        let parsed = Address::from_str("unix:path=/tmp/dbus%3bfoo").unwrap();
+        assert_eq!(parsed.to_string(), "unix:path=/tmp/dbus%3bfoo");
+        assert_eq!(AddressList::from_str(LIST).unwrap().as_slice().len(), 2);
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
