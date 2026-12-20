@@ -4,7 +4,7 @@ name = "zbus_macros"
 version = "6.8.0"
 authors = [
     "Marc-André Lureau <marcandre.lureau@redhat.com>",
-    "Zeeshan Ali Khan <zeeshanak@gnome.org>",
+    "Zeeshan Ali Khan <zeenix@z-gala.xyz>",
 ]
 edition = { workspace = true }
 rust-version = { workspace = true }

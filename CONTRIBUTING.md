@@ -150,5 +150,5 @@ cp .githooks/* .git/hooks/
 
 In all zbus-related forums, we follow the
 [Rust Code of Conduct](https://www.rust-lang.org/conduct.html). For escalation or moderation issues
-please contact Zeeshan (zeeshanak@gnome.org) instead of the Rust moderation team.
+please contact Zeeshan (zeenix@z-gala.xyz) instead of the Rust moderation team.
 

@@ -7,7 +7,7 @@ authors = [
     "Marc-André Lureau <marcandre.lureau@redhat.com>",
     "Thomas Mühlbacher <tmuehlbacher@posteo.net>",
     "Tim Small <tim@seoss.co.uk>",
-    "Zeeshan Ali Khan <zeeshanak@gnome.org>",
+    "Zeeshan Ali Khan <zeenix@z-gala.xyz>",
 ]
 edition = { workspace = true }
 rust-version = { workspace = true }
