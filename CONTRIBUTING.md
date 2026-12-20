@@ -20,6 +20,15 @@ alternatives, and any disadvantages.
 
 ## Submitting Pull Requests
 
+If you're an external contributor, you must wait for a maintainer to agree to your change in an
+issue before you open a pull request for it, bug fixes included. If there's no issue for the change
+yet, [create one](#submitting-bug-reports-and-feature-requests); otherwise, comment on the existing
+one. This saves you from spending time on a change that we can't accept, for example because it goes
+against a deliberate design decision. Trivial fixes, such as for a typo, a broken link or an obvious
+one-line bug, are exempt. If in doubt, ask in an issue first. Don't disclose a suspected security
+vulnerability in an issue or a pull request, though: report it privately, as
+[SECURITY.md](SECURITY.md) describes.
+
 Same rules apply here as for bug reports and feature requests. Plus:
 
 * We prefer atomic commits. Please read
