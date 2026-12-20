@@ -31,6 +31,11 @@ is provided via `launchctl getenv DBUS_LAUNCHD_SESSION_BUS_SOCKET` command outpu
 You may also specify a custom bus with [`connection::Builder::address`] which takes a D-Bus address
 [as specified in the specification][dspec].
 
+Several addresses may be listed in one string, separated by semicolons, as a bus daemon with more
+than one listener exports them in `DBUS_SESSION_BUS_ADDRESS`: `Connection::session()` and
+`Connection::system()` try each in order, with its own GUID, until one connects. To hand such a
+list to a builder yourself, parse it as an `AddressList` and use `Builder::addresses`.
+
 **Note:** the `unixexec:` and `ibus:` transports are only available when the `unixexec` and `ibus`
 cargo features of `zbus`, respectively, are enabled.
 

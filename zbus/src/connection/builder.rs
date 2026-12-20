@@ -136,20 +136,28 @@ pub struct Builder<'a> {
 impl<'a> Builder<'a> {
     /// Create a builder for the session/user message bus connection.
     ///
+    /// `DBUS_SESSION_BUS_ADDRESS` may hold a list of addresses separated by semicolons, as a
+    /// bus daemon with more than one listener exports: each is tried in order, with its own
+    /// GUID, until one connects. A variable holding one address is connected to exactly as
+    /// before, and fails with the same error.
+    ///
     /// A failure to find the session bus address is reported by [`Builder::build`].
     pub fn session() -> Self {
-        match Address::session() {
-            Ok(address) => Self::new(Target::Address(address)),
+        match Address::session_list() {
+            Ok(addresses) => Self::new(Target::Addresses(addresses)),
             Err(e) => Self::with_error(e),
         }
     }
 
     /// Create a builder for the system-wide message bus connection.
     ///
+    /// `DBUS_SYSTEM_BUS_ADDRESS` may hold a list of addresses separated by semicolons: each
+    /// is tried in order, with its own GUID, until one connects.
+    ///
     /// A failure to find the system bus address is reported by [`Builder::build`].
     pub fn system() -> Self {
-        match Address::system() {
-            Ok(address) => Self::new(Target::Address(address)),
+        match Address::system_list() {
+            Ok(addresses) => Self::new(Target::Addresses(addresses)),
             Err(e) => Self::with_error(e),
         }
     }

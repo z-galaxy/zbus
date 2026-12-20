@@ -95,6 +95,43 @@ impl Address {
         }
     }
 
+    /// Get the addresses for the session socket respecting the `DBUS_SESSION_BUS_ADDRESS`
+    /// environment variable, in the order to try them. If we don't recognize the value (or
+    /// it's not set) we fall back to `$XDG_RUNTIME_DIR/bus`.
+    ///
+    /// WASI has no unix-domain sockets, so there is nothing to fall back to there, and an
+    /// unset variable is an error.
+    pub fn session_list() -> Result<AddressList> {
+        match env::var("DBUS_SESSION_BUS_ADDRESS") {
+            Ok(val) => AddressList::from_str(&val),
+            _ => {
+                #[cfg(windows)]
+                {
+                    Ok(AddressList::from(Self::from_str("autolaunch:")?))
+                }
+
+                #[cfg(all(unix, not(target_os = "macos")))]
+                {
+                    Ok(AddressList::from(default_session_address(
+                        env::var("XDG_RUNTIME_DIR").ok(),
+                    )))
+                }
+
+                #[cfg(target_os = "macos")]
+                {
+                    Ok(AddressList::from(Self::from_str(
+                        "launchd:env=DBUS_LAUNCHD_SESSION_BUS_SOCKET",
+                    )?))
+                }
+
+                #[cfg(target_os = "wasi")]
+                {
+                    Err(no_default_address("DBUS_SESSION_BUS_ADDRESS"))
+                }
+            }
+        }
+    }
+
     /// Get the address for the system bus respecting the `DBUS_SYSTEM_BUS_ADDRESS` environment
     /// variable. If we don't recognize the value (or it's not set) we fall back to
     /// `/var/run/dbus/system_bus_socket`.
@@ -113,6 +150,35 @@ impl Address {
 
                 #[cfg(target_os = "macos")]
                 return Self::from_str("launchd:env=DBUS_LAUNCHD_SESSION_BUS_SOCKET");
+
+                #[cfg(target_os = "wasi")]
+                return Err(no_default_address("DBUS_SYSTEM_BUS_ADDRESS"));
+            }
+        }
+    }
+
+    /// Get the addresses for the system bus respecting the `DBUS_SYSTEM_BUS_ADDRESS`
+    /// environment variable, in the order to try them. If we don't recognize the value (or
+    /// it's not set) we fall back to `/var/run/dbus/system_bus_socket`.
+    ///
+    /// WASI has no unix-domain sockets, so there is nothing to fall back to there, and an
+    /// unset variable is an error.
+    pub fn system_list() -> Result<AddressList> {
+        match env::var("DBUS_SYSTEM_BUS_ADDRESS") {
+            Ok(val) => AddressList::from_str(&val),
+            _ => {
+                #[cfg(all(unix, not(target_os = "macos")))]
+                return Ok(AddressList::from(Self::from_str(
+                    "unix:path=/var/run/dbus/system_bus_socket",
+                )?));
+
+                #[cfg(windows)]
+                return Ok(AddressList::from(Self::from_str("autolaunch:")?));
+
+                #[cfg(target_os = "macos")]
+                return Ok(AddressList::from(Self::from_str(
+                    "launchd:env=DBUS_LAUNCHD_SESSION_BUS_SOCKET",
+                )?));
 
                 #[cfg(target_os = "wasi")]
                 return Err(no_default_address("DBUS_SYSTEM_BUS_ADDRESS"));
