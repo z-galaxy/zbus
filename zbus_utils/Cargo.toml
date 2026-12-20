@@ -2,7 +2,7 @@
 name = "zbus_utils"
 version = "6.2.0"
 authors = [
-    "Zeeshan Ali Khan <zeeshanak@gnome.org>",
+    "Zeeshan Ali Khan <zeenix@z-gala.xyz>",
     "turbocooler <turbocooler@cocaine.ninja>",
 ]
 edition = { workspace = true }

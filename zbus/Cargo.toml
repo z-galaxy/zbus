@@ -1,7 +1,7 @@
 [package]
 name = "zbus"
 version = "6.8.0"
-authors = ["Zeeshan Ali Khan <zeeshanak@gnome.org>"]
+authors = ["Zeeshan Ali Khan <zeenix@z-gala.xyz>"]
 edition = { workspace = true }
 rust-version = { workspace = true }
 
