@@ -99,7 +99,7 @@ pub use dbus_error::*;
 #[cfg(feature = "core")]
 pub mod address;
 #[cfg(feature = "core")]
-pub use address::Address;
+pub use address::{Address, AddressList};
 
 #[cfg(feature = "core")]
 mod guid;

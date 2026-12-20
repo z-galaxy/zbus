@@ -1,7 +1,9 @@
 //! D-Bus address handling.
 //!
 //! Server addresses consist of a transport name followed by a colon, and then an optional,
-//! comma-separated list of keys and values in the form key=value.
+//! comma-separated list of keys and values in the form key=value. Several addresses are
+//! separated by semicolons ([`AddressList`]): as the D-Bus specification puts it, "a client
+//! tries each address in order until one succeeds".
 //!
 //! See also:
 //!
@@ -159,6 +161,112 @@ impl Display for Address {
     }
 }
 
+/// A list of bus addresses, separated by semicolons.
+///
+/// The D-Bus specification allows several addresses in one string — "Multiple addresses are
+/// separated by semicolons; a client tries each address in order until one succeeds" — and a
+/// bus daemon run with more than one listener exports exactly that, each listener with a GUID
+/// of its own. Parse such a string with [`FromStr`] and hand the list to
+/// [`Builder::addresses`](crate::connection::Builder::addresses) to have the connection try
+/// each entry in order; or take the entries with [`into_addresses`](Self::into_addresses)
+/// and connect to them yourself.
+///
+/// The list is parsed exactly as the reference implementation parses it: libdbus's
+/// `dbus_parse_address` reads an entry up to the next semicolon (or the end of the string)
+/// and then past that semicolon, so one trailing semicolon ends the list there rather
+/// than starting an empty entry, while a leading semicolon or a doubled `;;` begins an
+/// entry holding no address — which libdbus refuses for want of a colon — and an empty
+/// string is refused outright. This type refuses the same strings, with an error naming
+/// the empty entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddressList {
+    addresses: Vec<Address>,
+}
+
+impl AddressList {
+    /// The addresses of the list, in the order to try them.
+    pub fn as_slice(&self) -> &[Address] {
+        &self.addresses
+    }
+
+    /// The addresses of the list, in the order to try them, consuming the list.
+    pub fn into_addresses(self) -> Vec<Address> {
+        self.addresses
+    }
+}
+
+impl From<Address> for AddressList {
+    fn from(address: Address) -> Self {
+        Self {
+            addresses: vec![address],
+        }
+    }
+}
+
+impl TryFrom<Vec<Address>> for AddressList {
+    type Error = Error;
+
+    fn try_from(addresses: Vec<Address>) -> Result<Self> {
+        if addresses.is_empty() {
+            return Err(Error::Address(
+                "Invalid address list: it holds no address. \
+                See https://dbus.freedesktop.org/doc/dbus-specification.html#addresses"
+                    .to_string(),
+            ));
+        }
+
+        Ok(Self { addresses })
+    }
+}
+
+impl FromStr for AddressList {
+    type Err = Error;
+
+    fn from_str(list: &str) -> Result<Self> {
+        // Parse exactly as libdbus's `dbus_parse_address` does: each entry runs to the
+        // next `;` (or the end of the string), and the parser resumes just past that
+        // `;`. One trailing `;` therefore ends the list, because the resume position is
+        // at the end; but a leading `;` or a doubled `;;` makes an empty entry, which
+        // libdbus refuses for want of a colon and which is refused here as such. An
+        // empty string is refused before the loop, as libdbus refuses it.
+        if list.is_empty() {
+            return Err(Error::Address(
+                "Invalid address list: it holds no address. \
+                See https://dbus.freedesktop.org/doc/dbus-specification.html#addresses"
+                    .to_string(),
+            ));
+        }
+        let body = list.strip_suffix(';').unwrap_or(list);
+        let mut addresses = Vec::new();
+        for entry in body.split(';') {
+            if entry.is_empty() {
+                return Err(Error::Address(
+                    "Invalid address list: it holds an empty entry, from a leading or \
+                    doubled `;`. \
+                    See https://dbus.freedesktop.org/doc/dbus-specification.html#addresses"
+                        .to_string(),
+                ));
+            }
+            addresses.push(Address::from_str(entry)?);
+        }
+
+        Ok(Self { addresses })
+    }
+}
+
+impl Display for AddressList {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        for (index, address) in self.addresses.iter().enumerate() {
+            if index > 0 {
+                write!(f, ";")?;
+            }
+            write!(f, "{address}")?;
+        }
+
+        Ok(())
+    }
+}
+
 impl FromStr for Address {
     type Err = Error;
 
@@ -224,7 +332,7 @@ impl From<Transport> for Address {
 #[cfg(test)]
 mod tests {
     use super::{
-        Address,
+        Address, AddressList,
         transport::{Tcp, TcpTransportFamily, Transport},
     };
     #[cfg(target_os = "macos")]
@@ -553,6 +661,84 @@ mod tests {
         assert!(Address::from_str("nonce-tcp:host=localhost,port=1,noncefile=/tmp/a b").is_err());
         assert!(Address::from_str("nonce-tcp:host=localhost,port=1,noncefile=/tmp/%2").is_err());
         assert!(Address::from_str("nonce-tcp:host=localhost,port=1,noncefile=/tmp/%zz").is_err());
+    }
+
+    /// A bus daemon with two listeners exports two addresses, each with a GUID of its own.
+    /// The list keeps each entry's keys its own, so the first entry's path is not paired
+    /// with the second entry's GUID.
+    #[test]
+    fn an_address_list_keeps_each_entry_its_own_guid() {
+        const LIST: &str = "unix:path=/tmp/dbus-A,guid=80b6c450d5f90758b3e9bb156b273b99;\
+                            unix:path=/tmp/dbus-B,guid=c77eca0931dee4162eff51646b273b99";
+
+        let list = AddressList::from_str(LIST).unwrap();
+        let addresses = list.as_slice();
+        assert_eq!(addresses.len(), 2);
+        assert_eq!(
+            addresses[0].to_string(),
+            "unix:path=/tmp/dbus-A,guid=80b6c450d5f90758b3e9bb156b273b99",
+        );
+        assert_eq!(
+            addresses[1].to_string(),
+            "unix:path=/tmp/dbus-B,guid=c77eca0931dee4162eff51646b273b99",
+        );
+        assert_eq!(
+            addresses[0].guid().map(|guid| guid.as_str()),
+            Some("80b6c450d5f90758b3e9bb156b273b99"),
+        );
+        assert_eq!(
+            addresses[1].guid().map(|guid| guid.as_str()),
+            Some("c77eca0931dee4162eff51646b273b99"),
+        );
+        assert_eq!(list.to_string(), LIST);
+        assert_eq!(AddressList::from_str(&list.to_string()).unwrap(), list);
+        assert_eq!(list.into_addresses().len(), 2);
+
+        // The list is parsed exactly as libdbus's `dbus_parse_address` parses it: one
+        // trailing `;` ends the list there, accepted as the one entry before it.
+        let one = AddressList::from_str("unix:path=/tmp/dbus-A;").unwrap();
+        assert_eq!(one.as_slice().len(), 1);
+        assert_eq!(one.to_string(), "unix:path=/tmp/dbus-A");
+        // A leading `;` and a doubled `;;` each begin an empty entry, refused as
+        // libdbus refuses them, and so is the empty string.
+        for refused in [
+            ";unix:path=/tmp/dbus-A",
+            "unix:path=/tmp/dbus-A;;unix:path=/tmp/dbus-B",
+            "unix:path=/tmp/dbus-A;;",
+            "",
+            ";",
+            ";;",
+        ] {
+            let error = AddressList::from_str(refused).unwrap_err();
+            assert!(
+                matches!(&error, crate::Error::Address(message) if message.contains("empty")
+                    || message.contains("no address")),
+                "refused as libdbus refuses it: {refused:?}: {error}",
+            );
+        }
+        // An empty vector is refused too: a list is non-empty by type.
+        assert!(AddressList::try_from(vec![]).is_err());
+        assert_eq!(
+            AddressList::try_from(vec![Address::from_str("unix:path=/tmp/dbus-A").unwrap()])
+                .unwrap(),
+            AddressList::from_str("unix:path=/tmp/dbus-A").unwrap(),
+        );
+        assert!(
+            AddressList::from_str("unix:path=/tmp/dbus-A;not-an-address").is_err(),
+            "an invalid entry fails the whole list",
+        );
+
+        // A single address is a list of one, in either spelling.
+        let list = AddressList::from_str("unix:path=/tmp/dbus-foo").unwrap();
+        assert_eq!(list.as_slice().len(), 1);
+        assert_eq!(list.to_string(), "unix:path=/tmp/dbus-foo");
+        let single: Address = "unix:path=/tmp/dbus-foo".parse().unwrap();
+        assert_eq!(AddressList::from(single.clone()), list);
+        assert_eq!(single.guid(), None);
+        // An escaped semicolon is part of a value, not a separator.
+        let parsed = AddressList::from_str("unix:path=/tmp/dbus%3bfoo").unwrap();
+        assert_eq!(parsed.as_slice().len(), 1);
+        assert_eq!(parsed.to_string(), "unix:path=/tmp/dbus%3bfoo");
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]

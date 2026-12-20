@@ -23,7 +23,7 @@ use crate::runtime::IoSource;
 #[cfg(any(unix, windows))]
 use crate::runtime::io::UnixOps;
 use crate::{
-    Connection, Error, Guid, MessageStream, OwnedGuid, Result,
+    AddressList, Connection, Error, Guid, MessageStream, OwnedGuid, Result,
     address::Address,
     fdo::RequestNameFlags,
     message::Message,
@@ -67,6 +67,7 @@ enum Target {
     UnixStream(UnixStream),
     TcpStream(std::net::TcpStream),
     Address(Address),
+    Addresses(AddressList),
     Socket(Split<Box<dyn ReadHalf>, Box<dyn WriteHalf>>),
     AuthenticatedSocket(Split<Box<dyn ReadHalf>, Box<dyn WriteHalf>>),
 }
@@ -240,6 +241,21 @@ impl<'a> Builder<'a> {
             Ok(address) => Self::new(Target::Address(address)),
             Err(e) => Self::with_error(e.into()),
         }
+    }
+
+    /// Create a builder for a connection that will use the given [D-Bus bus addresses].
+    ///
+    /// The addresses are tried in order, each with its own GUID, until one connects and
+    /// authenticates: if connecting or the handshake fails at one, the next is tried. A list
+    /// holding one address is tried exactly as [`Builder::address`] of that address is, and
+    /// fails with the same error. Where none in a longer list succeeds, [`Builder::build`]
+    /// reports the last entry's error, naming the earlier entries and the failures they met.
+    ///
+    /// An invalid address list is reported by [`Builder::build`].
+    ///
+    /// [D-Bus bus addresses]: https://dbus.freedesktop.org/doc/dbus-specification.html#addresses
+    pub fn addresses(addresses: AddressList) -> Self {
+        Self::new(Target::Addresses(addresses))
     }
 
     /// Create a builder for a connection over `stream`.
@@ -1288,6 +1304,86 @@ impl<'a> Builder<'a> {
     }
 
     async fn connect(&mut self, is_bus_conn: bool, runtime: &Runtime) -> Result<Authenticated> {
+        // An address list is tried entry by entry, each to its own handshake: the first that
+        // connects and authenticates wins, and a failure at one — a socket that is not there,
+        // a GUID that is not the server's — moves on to the next. A list holding one address
+        // falls through to the single-address path below and fails exactly as it does, with
+        // its error unchanged in variant and message.
+        //
+        // Where every entry of a longer list fails, the returned error keeps the last
+        // entry's variant, with the earlier entries and the failures they met named ahead
+        // of it in its message: `Error` has no source chain to carry that context in, so
+        // for the string-carrying variants (`Address`, `Handshake`) the earlier failures
+        // ride in the message itself. Every other variant is returned unchanged, its
+        // earlier failures dropped: the last entry's error is what the caller matched on
+        // upstream, and `Connection` in particular already names its (the last entry's)
+        // address and I/O error.
+        let mut addresses = match &self.target {
+            Some(Target::Addresses(addresses)) => Some(addresses.clone().into_addresses()),
+            _ => None,
+        };
+        if let Some(addresses) = addresses.take() {
+            // A list holding one address falls through to the single-address path below,
+            // exactly as `Builder::address` of it: its error, variant and message, is
+            // unchanged. A list is non-empty by type, so there is nothing else to rule out.
+            let [only] = &addresses[..] else {
+                #[cfg(not(feature = "bus-impl"))]
+                let unique_name = None;
+                #[cfg(feature = "bus-impl")]
+                let unique_name = self.unique_name.take().map(Into::into);
+                self.target = None;
+                let mut failures: Vec<String> = Vec::with_capacity(addresses.len());
+                let mut last: Option<Error> = None;
+                let mut succeeded = None;
+                for address in &addresses {
+                    let attempt = async {
+                        let guid = address.guid().map(|g| g.to_owned().into());
+                        let stream = address.connect(runtime).await?;
+                        #[cfg(all(target_os = "linux", feature = "handover"))]
+                        {
+                            self.io_source = stream.source();
+                        }
+                        let mut stream = stream.into_split();
+                        self.writes = stream.take_writes();
+                        Authenticated::client(
+                            stream,
+                            guid,
+                            self.auth_mechanism,
+                            is_bus_conn,
+                            self.user_id,
+                        )
+                        .await
+                    }
+                    .await;
+                    match attempt {
+                        Ok(mut authenticated) => {
+                            authenticated.unique_name = unique_name;
+                            succeeded = Some(authenticated);
+                            break;
+                        }
+                        Err(error) => {
+                            failures.push(format!("`{address}`: {error}"));
+                            last = Some(error);
+                        }
+                    }
+                }
+                if let Some(authenticated) = succeeded {
+                    return Ok(authenticated);
+                }
+                let earlier = failures[..failures.len() - 1].join("; ");
+                return Err(match last.unwrap() {
+                    Error::Address(message) => Error::Address(format!(
+                        "failed to connect to any address in the list: {earlier}; {message}"
+                    )),
+                    Error::Handshake(message) => Error::Handshake(format!(
+                        "failed to connect to any address in the list: {earlier}; {message}"
+                    )),
+                    other => other,
+                });
+            };
+            self.target = Some(Target::Address(only.clone()));
+        }
+
         #[cfg(not(feature = "bus-impl"))]
         let unique_name = None;
         #[cfg(feature = "bus-impl")]
@@ -1426,6 +1522,9 @@ impl<'a> Builder<'a> {
 
                 stream.into_split()
             }
+            // Handled by `connect`, which turns a one-address list into `Address` above and
+            // tries a longer list entry by entry.
+            Target::Addresses(_) => unreachable!("an address list is connected by `connect`"),
             Target::Socket(stream) => stream,
             Target::AuthenticatedSocket(stream) => {
                 authenticated = true;
@@ -1617,7 +1716,7 @@ mod tests {
     use test_log::test;
 
     use super::{Address, Builder};
-    use crate::{Error, names::WellKnownName, utils::block_on};
+    use crate::{AddressList, Error, names::WellKnownName, utils::block_on};
 
     // Syntactically valid, so that the builder records no error for the target itself.
     const ADDRESS: &str = "unix:path=/tmp/zbus-connection-builder-tests";
@@ -1716,6 +1815,194 @@ mod tests {
             #[cfg(not(all(windows, feature = "tokio")))]
             assert!(matches!(error, Error::Connection(..)), "{error:?}");
         }
+    }
+
+    /// A list holding one address fails exactly as that address does on its own: a missing
+    /// socket is still `Error::Connection` to that socket, with the same message, as
+    /// upstream reported it before lists were tried entry by entry. Only a list of two or
+    /// more gets the aggregated error.
+    #[cfg(any(feature = "default-rt", feature = "tokio"))]
+    #[test]
+    #[ntest::timeout(15000)]
+    fn a_one_address_list_fails_as_the_address_does() {
+        use std::str::FromStr;
+
+        let single = block_on(Builder::address(ADDRESS).build()).unwrap_err();
+        let listed = block_on(Builder::addresses(AddressList::from_str(ADDRESS).unwrap()).build())
+            .unwrap_err();
+        // Upstream, a missing socket is `Error::Connection(io_err, address)`.
+        #[cfg(all(windows, feature = "tokio"))]
+        assert!(matches!(single, Error::Unsupported), "{single:?}");
+        #[cfg(all(windows, feature = "tokio"))]
+        assert!(matches!(listed, Error::Unsupported), "{listed:?}");
+        #[cfg(not(all(windows, feature = "tokio")))]
+        assert!(matches!(single, Error::Connection(..)), "{single:?}");
+        #[cfg(not(all(windows, feature = "tokio")))]
+        assert!(matches!(listed, Error::Connection(..)), "{listed:?}");
+        assert_eq!(listed, single);
+        assert_eq!(listed.to_string(), single.to_string());
+    }
+
+    /// A list whose first entry points at a socket that is not there connects through its
+    /// second, which a listener in a temporary directory serves: each entry is tried with its
+    /// own GUID, as a bus daemon with two listeners exports them.
+    #[cfg(all(unix, feature = "p2p"))]
+    #[test]
+    #[ntest::timeout(15000)]
+    fn a_list_connects_through_its_second_address() {
+        use std::{io::ErrorKind, os::unix::net::UnixListener, str::FromStr, time::Duration};
+
+        use futures_util::try_join;
+
+        use crate::{Guid, runtime::test_runtime::under_every_runtime};
+
+        under_every_runtime(|runtime| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("socket");
+            let listener = UnixListener::bind(&path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let guid = Guid::generate();
+            let missing = dir.path().join("no-such-socket");
+            // The first entry's GUID is not the server's, and its socket is not there either,
+            // so the build moves on to the second, whose listener serves the handshake with
+            // `guid`.
+            let list = AddressList::from_str(&format!(
+                "unix:path={},guid=80b6c450d5f90758b3e9bb156b273b99;\
+                 unix:path={},guid={guid}",
+                missing.display(),
+                path.display(),
+            ))
+            .unwrap();
+            assert_eq!(list.as_slice().len(), 2);
+
+            let serving = async {
+                let theirs = loop {
+                    match listener.accept() {
+                        Ok((theirs, _)) => break theirs,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            runtime.sleep(Duration::from_millis(1)).await;
+                        }
+                        Err(e) => panic!("the listener failed: {e}"),
+                    }
+                };
+
+                Builder::unix_stream(theirs)
+                    .server(&guid)
+                    .p2p()
+                    .on_runtime(&runtime)
+                    .build()
+                    .await
+            };
+            let (conn, _peer) = try_join!(
+                Builder::addresses(list).p2p().on_runtime(&runtime).build(),
+                serving,
+            )
+            .unwrap();
+            drop(conn);
+        });
+    }
+
+    /// A list whose entries all fail reports the last entry's error: where the last
+    /// failure is a missing socket, a `Connection` to that socket, as a one-address list
+    /// and a single address report it. (`Connection` has no message to carry the earlier
+    /// failures in, so they are not named here; see `connect`.)
+    #[cfg(any(feature = "default-rt", feature = "tokio"))]
+    #[test]
+    #[ntest::timeout(15000)]
+    fn a_list_where_every_address_fails_reports_the_last() {
+        use std::str::FromStr;
+
+        let list = AddressList::from_str(
+            "unix:path=/tmp/zbus-no-such-socket-a;\
+             unix:path=/tmp/zbus-no-such-socket-b",
+        )
+        .unwrap();
+
+        let error = block_on(Builder::addresses(list).build()).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("/tmp/zbus-no-such-socket-b"),
+            "the last entry is the reported failure: {message}",
+        );
+        #[cfg(all(windows, feature = "tokio"))]
+        assert!(matches!(error, Error::Unsupported), "{error:?}");
+        #[cfg(not(all(windows, feature = "tokio")))]
+        assert!(matches!(error, Error::Connection(..)), "{error:?}");
+    }
+
+    /// A list whose entries each reach a server but with the wrong GUID fails with the
+    /// last entry's handshake error, naming the earlier entries and the failures they
+    /// met: the `Handshake` variant carries strings, so the context rides in its message.
+    #[cfg(all(unix, feature = "p2p"))]
+    #[test]
+    #[ntest::timeout(15000)]
+    fn a_list_of_wrong_guids_reports_the_last_handshake() {
+        use std::{os::unix::net::UnixListener, str::FromStr, time::Duration};
+
+        use crate::{Guid, runtime::test_runtime::under_every_runtime};
+
+        under_every_runtime(|runtime| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let path_a = dir.path().join("socket-a");
+            let path_b = dir.path().join("socket-b");
+            let listener_a = UnixListener::bind(&path_a).unwrap();
+            let listener_b = UnixListener::bind(&path_b).unwrap();
+            listener_a.set_nonblocking(true).unwrap();
+            listener_b.set_nonblocking(true).unwrap();
+            let guid = Guid::generate();
+
+            // Each entry names a GUID that is not the one its listener serves with, so
+            // every handshake fails with a GUID mismatch.
+            let list = AddressList::from_str(&format!(
+                "unix:path={},guid=80b6c450d5f90758b3e9bb156b273b99;\
+                 unix:path={},guid=c77eca0931dee4162eff51646b273b99",
+                path_a.display(),
+                path_b.display(),
+            ))
+            .unwrap();
+            assert_eq!(list.as_slice().len(), 2);
+
+            async fn serve(
+                listener: UnixListener,
+                runtime: &crate::runtime::Runtime,
+                guid: &crate::Guid<'_>,
+            ) {
+                use std::io::ErrorKind;
+
+                let theirs = loop {
+                    match listener.accept() {
+                        Ok((theirs, _)) => break theirs,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            runtime.sleep(Duration::from_millis(1)).await;
+                        }
+                        Err(e) => panic!("the listener failed: {e}"),
+                    }
+                };
+                let _ = Builder::unix_stream(theirs)
+                    .server(guid)
+                    .p2p()
+                    .on_runtime(runtime)
+                    .build()
+                    .await;
+            }
+
+            let serving = async {
+                futures_lite::future::zip(
+                    serve(listener_a, &runtime, &guid),
+                    serve(listener_b, &runtime, &guid),
+                )
+                .await;
+            };
+            let building = Builder::addresses(list).p2p().on_runtime(&runtime).build();
+            let ((), result) = futures_lite::future::zip(serving, building).await;
+            let error = result.unwrap_err();
+            assert!(
+                matches!(&error, Error::Handshake(message)
+                    if message.contains("Server GUID mismatch")
+                        && message.contains(&path_a.display().to_string())),
+                "the last entry's handshake error, with the earlier entry named: {error:?}",
+            );
+        });
     }
 
     /// A builder of a connection to `ADDRESS` that requests two names, with room for `max_queued`
