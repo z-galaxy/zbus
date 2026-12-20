@@ -39,6 +39,7 @@ clap = { workspace = true, optional = true }
 
 [dev-dependencies]
 pretty_assertions.workspace = true
+tempfile.workspace = true
 # For the compile tests of code generated from Telepathy type definitions.
 serde.workspace = true
 serde_repr.workspace = true

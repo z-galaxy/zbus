@@ -16,6 +16,7 @@ use zbus_xml::{Interface, Node, Warning};
 use zbus_xmlgen::CodeGenerator;
 
 mod cli;
+mod names;
 
 enum OutputTarget {
     SingleFile(File),
@@ -112,16 +113,16 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
     match output_target {
         OutputTarget::MultipleFiles => {
-            for interface in &needed_ifaces {
+            let stems = names::allocate(
+                needed_ifaces
+                    .iter()
+                    .map(|iface| to_snakecase(names::short_name(&iface.name())).into_owned()),
+            );
+            for (interface, stem) in needed_ifaces.iter().zip(stems) {
                 let output = file_code(std::slice::from_ref(interface))?;
-                let interface_name = interface.name();
-                let filename = interface_name
-                    .split('.')
-                    .next_back()
-                    .expect("Failed to split name");
-                let filename = to_snakecase(filename);
-                std::fs::write(format!("{filename}.rs"), output)?;
-                println!("Generated code for `{interface_name}` in {filename}.rs");
+                let filename = format!("{stem}.rs");
+                std::fs::write(&filename, output)?;
+                println!("Generated code for `{}` in {filename}", interface.name());
             }
         }
         // A single output is one document: all interfaces go into one `file_code` call, so
