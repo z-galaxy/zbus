@@ -12,9 +12,14 @@ license = { workspace = true }
 categories = ["parsing"]
 readme = "README.md"
 
+[features]
+# Logging through `tracing`.
+tracing = ["dep:tracing"]
+
 [dependencies]
 zbus = { path = "../zbus", version = "6.0.0", default-features = false }
 winnow.workspace = true
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 doc-comment.workspace = true
