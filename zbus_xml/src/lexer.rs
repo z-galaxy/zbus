@@ -5,6 +5,11 @@
 //! read up to the next delimiter, unchecked against the grammar of XML: the parsers only ever
 //! compare them with the names that they know. What comments, processing instructions and the
 //! doctype hold is skipped unchecked, and character data is left as it stands.
+//!
+//! `name`, `whitespace_len` and `unescape` look for the ASCII delimiters of a name, of a run of
+//! whitespace and of the plain text in an attribute value byte by byte, sparing themselves the
+//! decoding of the characters that they pass over: a byte of another character is never ASCII
+//! in UTF-8, so each match is at the boundary of a character.
 
 use std::{borrow::Cow, collections::HashSet};
 
@@ -262,7 +267,8 @@ fn attribute<'i>(input: &mut Input<'i>) -> Result<Option<Attribute<'i>>, XmlErro
 /// compare them against the names that they know.
 fn name<'i>(input: &mut Input<'i>) -> &'i str {
     let len = input
-        .find(|c| is_whitespace(c) || matches!(c, '=' | '/' | '>' | '<'))
+        .bytes()
+        .position(|b| is_whitespace(b) || matches!(b, b'=' | b'/' | b'>' | b'<'))
         .unwrap_or(input.len());
 
     input.next_slice(len)
@@ -270,14 +276,21 @@ fn name<'i>(input: &mut Input<'i>) -> &'i str {
 
 /// The run of whitespace that `input` starts with, which may be empty.
 fn whitespace<'i>(input: &mut Input<'i>) -> &'i str {
-    let len = input.len() - input.trim_start_matches(is_whitespace).len();
+    let len = whitespace_len(input);
 
     input.next_slice(len)
 }
 
-/// Whether `c` is whitespace, as XML has it: a space, a tab or a line end, but no form feed.
-fn is_whitespace(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\n' | '\r')
+/// The length of the run of whitespace that `text` starts with, which may be empty.
+fn whitespace_len(text: &str) -> usize {
+    text.bytes()
+        .position(|b| !is_whitespace(b))
+        .unwrap_or(text.len())
+}
+
+/// Whether `b` is whitespace, as XML has it: a space, a tab or a line end, but no form feed.
+fn is_whitespace(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r')
 }
 
 /// An XML error at the current input position.
@@ -293,13 +306,14 @@ fn error(message: impl Into<String>, input: &Input<'_>) -> XmlError {
 /// lone `\n`) precedes attribute-value normalization. On failure, the error carries the byte
 /// offset of the offending reference within `value`.
 fn unescape(value: &str) -> Result<Cow<'_, str>, (String, usize)> {
-    if !value.contains(['&', '\t', '\n', '\r']) {
+    let special = |b: &u8| matches!(b, b'&' | b'\t' | b'\n' | b'\r');
+    if !value.as_bytes().iter().any(special) {
         return Ok(Cow::Borrowed(value));
     }
 
     let mut unescaped = String::with_capacity(value.len());
     let mut rest = value;
-    while let Some(i) = rest.find(['&', '\t', '\n', '\r']) {
+    while let Some(i) = rest.as_bytes().iter().position(special) {
         unescaped.push_str(&rest[..i]);
         let reference = value.len() - rest.len() + i;
         if rest.as_bytes()[i] != b'&' {
