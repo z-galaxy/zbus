@@ -168,6 +168,9 @@ commands of the authentication handshake in `connection/handshake/`, the parsing
 - **Cross-platform**: Validate changes work on Linux, Windows, macOS, and build for WASI: it has
   no Unix domain sockets, no threads (`std::thread::spawn` fails and `park` returns at once) and
   no processes (`std::process::id` panics)
+- **Bus behaviour**: where dbus-broker and dbus-daemon differ, such as in reading the
+  configuration files of a bus, follow dbus-broker's example, as a general practice for feature
+  parity, as busd does
 - **Dependencies**: Check compatibility with async runtimes and optional features
 
 [release-plz]: https://release-plz.ieni.dev/
