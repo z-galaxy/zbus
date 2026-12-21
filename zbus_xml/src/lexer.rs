@@ -315,7 +315,7 @@ fn unescape(value: &str) -> Result<Cow<'_, str>, (String, usize)> {
     let mut rest = value;
     while let Some(i) = rest.as_bytes().iter().position(special) {
         unescaped.push_str(&rest[..i]);
-        let reference = value.len() - rest.len() + i;
+        let at = value.len() - rest.len() + i;
         if rest.as_bytes()[i] != b'&' {
             unescaped.push(' ');
             // A `\r\n` pair is a single line ending, so it normalizes to one space, not two.
@@ -328,24 +328,30 @@ fn unescape(value: &str) -> Result<Cow<'_, str>, (String, usize)> {
             rest = &rest[i + width..];
             continue;
         }
-        rest = &rest[i + 1..];
-        let end = rest
-            .find(';')
-            .ok_or(("unterminated entity reference".to_string(), reference))?;
-        let entity = &rest[..end];
-        match entity {
-            "amp" => unescaped.push('&'),
-            "lt" => unescaped.push('<'),
-            "gt" => unescaped.push('>'),
-            "quot" => unescaped.push('"'),
-            "apos" => unescaped.push('\''),
-            _ => unescaped.push(char_reference(entity).map_err(|e| (e, reference))?),
-        }
-        rest = &rest[end + 1..];
+        let (c, len) = reference(&rest[i + 1..]).map_err(|e| (e, at))?;
+        unescaped.push(c);
+        rest = &rest[i + 1 + len..];
     }
     unescaped.push_str(rest);
 
     Ok(Cow::Owned(unescaped))
+}
+
+/// Resolve the entity or character reference that `rest` starts with, after its `&`: the
+/// character that it stands for, and its length through its `;`.
+fn reference(rest: &str) -> Result<(char, usize), String> {
+    let end = rest.find(';').ok_or("unterminated entity reference")?;
+    let entity = &rest[..end];
+    let c = match entity {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        _ => char_reference(entity)?,
+    };
+
+    Ok((c, end + 1))
 }
 
 /// Resolve a numeric character reference (the part of `&#...;` between `&` and `;`).
