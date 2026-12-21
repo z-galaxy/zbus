@@ -607,6 +607,10 @@ fn malformed_documents() {
         "<node name=\"a\" name=\"b\"/>",
         // Missing whitespace between attributes.
         "<node name=\"a\"name=\"b\"/>",
+        // A form feed, which XML doesn't take for whitespace, between attributes or before the end
+        // of a tag.
+        "<node name=\"a\"\x0Cxmlns=\"b\"/>",
+        "<node name=\"a\"\x0C/>",
     ] {
         assert!(matches!(
             Node::try_from(input),

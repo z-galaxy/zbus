@@ -253,7 +253,7 @@ fn attribute_unchecked<'i>(input: &mut Input<'i>) -> Option<Attribute<'i>> {
 /// compare them against the names that they know.
 fn name<'i>(input: &mut Input<'i>) -> &'i str {
     let len = input
-        .find(|c: char| c.is_ascii_whitespace() || matches!(c, '=' | '/' | '>' | '<'))
+        .find(|c| is_whitespace(c) || matches!(c, '=' | '/' | '>' | '<'))
         .unwrap_or(input.len());
 
     input.next_slice(len)
@@ -261,12 +261,14 @@ fn name<'i>(input: &mut Input<'i>) -> &'i str {
 
 /// The run of whitespace that `input` starts with, which may be empty.
 fn whitespace<'i>(input: &mut Input<'i>) -> &'i str {
-    let len = input.len()
-        - input
-            .trim_start_matches(|c: char| c.is_ascii_whitespace())
-            .len();
+    let len = input.len() - input.trim_start_matches(is_whitespace).len();
 
     input.next_slice(len)
+}
+
+/// Whether `c` is whitespace, as XML has it: a space, a tab or a line end, but no form feed.
+fn is_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
 }
 
 /// The error of markup that is malformed at `offset`.
