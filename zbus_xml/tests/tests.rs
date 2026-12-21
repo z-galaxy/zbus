@@ -601,6 +601,8 @@ fn malformed_documents() {
         // Signed character references.
         "<node name=\"&#+65;\"/>",
         "<node name=\"&#x+41;\"/>",
+        // A character reference with an uppercase `X`, which XML doesn't take for one.
+        "<node name=\"&#X41;\"/>",
         // Duplicate attribute.
         "<node name=\"a\" name=\"b\"/>",
         // Missing whitespace between attributes.

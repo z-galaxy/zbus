@@ -327,10 +327,8 @@ fn unescape(value: &str) -> Result<Cow<'_, str>, (String, usize)> {
 fn char_reference(entity: &str) -> Result<char, String> {
     let invalid = || format!("invalid character reference `&{entity};`");
 
-    let code = if let Some(hex) = entity
-        .strip_prefix("#x")
-        .or_else(|| entity.strip_prefix("#X"))
-    {
+    // XML writes the `x` of a hexadecimal reference in lowercase alone: `&#X41;` is no reference.
+    let code = if let Some(hex) = entity.strip_prefix("#x") {
         if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(invalid());
         }
