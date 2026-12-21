@@ -14,6 +14,7 @@
 mod error;
 pub use error::{Error, Result, XmlError};
 
+mod lexer;
 mod xml;
 use xml::escape;
 

@@ -1,22 +1,19 @@
 //! A parser for D-Bus introspection XML, and a matching attribute-value escaping helper.
 //!
 //! Introspection XML only uses elements and attributes, so rather than reaching for a
-//! general-purpose XML library this is a small [`winnow`] parser that recognises exactly the
-//! D-Bus introspection grammar — `<node>`, `<interface>`, `<method>`, `<signal>`, `<property>`,
-//! `<arg>` and `<annotation>` — and builds the [`Node`] tree directly, one combinator per
-//! element deciding which attributes are required, which are optional, and which child elements
-//! are expected. Everything else a real document may carry (the XML declaration, a doctype,
-//! comments, processing instructions, CDATA and foreign elements such as Telepathy's
+//! general-purpose XML library this is a small parser, on the tokens of [`lexer`], that recognises
+//! exactly the D-Bus introspection grammar — `<node>`, `<interface>`, `<method>`, `<signal>`,
+//! `<property>`, `<arg>` and `<annotation>` — and builds the [`Node`] tree directly, one function
+//! per element deciding which attributes are required, which are optional, and which child
+//! elements are expected. Everything else a real document may carry (the XML declaration, a
+//! doctype, comments, processing instructions, CDATA and foreign elements such as Telepathy's
 //! `<tp:docstring>`) is recognised only well enough to skip over it.
 
-use std::{borrow::Cow, collections::HashSet};
+use std::borrow::Cow;
 
 use winnow::{
-    LocatingSlice, ModalResult, Parser,
-    combinator::{alt, cut_err, delimited, eof, opt, preceded, repeat},
-    error::{ErrMode, ParserError},
+    LocatingSlice,
     stream::{Location, Stateful},
-    token::{any, take_till, take_until, take_while},
 };
 use zbus::{
     Signature, Str,
@@ -27,6 +24,7 @@ use crate::{
     Annotation, Arg, ArgDirection, Interface, Method, Node, Property, PropertyAccess, Signal,
     Warning,
     error::{Error, Result, XmlError},
+    lexer::{self, Tag, Token},
     telepathy::{self, TypeDef},
 };
 
@@ -54,28 +52,30 @@ pub(crate) fn parse_with_warnings<'i>(document: &'i str) -> Result<(Node<'i>, Ve
             warnings: Vec::new(),
         },
     };
-    match document_node(&mut input) {
-        Ok(node) => Ok((node, input.state.warnings)),
-        Err(ErrMode::Backtrack(error) | ErrMode::Cut(error)) => Err(error.into_error()),
-        Err(ErrMode::Incomplete(_)) => Err(Error::Xml(XmlError::new(
-            "unexpected end of document",
-            document.len(),
-        ))),
-    }
+    let node = document_node(&mut input)?;
+
+    Ok((node, input.state.warnings))
 }
 
 /// The document's root element, preceded by an optional prolog (declaration, doctype, comments).
 ///
 /// The root element's name is not checked, for compatibility with servers that don't name it
 /// `node` and with how previous (quick-xml-based) versions of this crate behaved.
-fn document_node<'i>(input: &mut Input<'i>) -> PResult<Node<'i>> {
-    ignorable(input)?;
-    if opt(eof).parse_next(input)?.is_some() {
-        return Err(error("missing root element", input));
-    }
-    let (tag, attrs, self_closing) = start_element(input)?;
+fn document_node<'i>(input: &mut Input<'i>) -> Result<Node<'i>> {
+    loop {
+        let offset = input.current_token_start();
+        match lexer::token(&mut input.input)? {
+            Token::Text | Token::Cdata | Token::Ignored => (),
+            Token::End => return Err(error("missing root element", input)),
+            // Where the root element should start, an end tag is malformed after its `<`.
+            Token::EndTag(_) => return Err(error_at("malformed markup", offset + "<".len())),
+            Token::StartTag(tag) => {
+                let (tag, attrs, self_closing) = start_element(tag);
 
-    node(input, tag, attrs, self_closing)
+                return node(input, tag, attrs, self_closing);
+            }
+        }
+    }
 }
 
 /// The input stream: a [`LocatingSlice`] (byte offsets for error reporting) wrapped in the
@@ -96,62 +96,6 @@ fn warn(input: &mut Input<'_>, warning: Warning) {
     input.state.warnings.push(warning);
 }
 
-/// A parser result, using [`ParseError`] as winnow's error type.
-type PResult<O> = ModalResult<O, ParseError>;
-
-/// A parse failure: either a positioned structural/XML error, or a rejected value (an invalid
-/// name or signature) that carries the matching [`Error`] variant.
-#[derive(Debug)]
-enum ParseError {
-    Xml {
-        message: Cow<'static, str>,
-        offset: usize,
-    },
-    Domain(Error),
-}
-
-impl ParseError {
-    /// A fatal XML error at `offset`.
-    fn xml(message: impl Into<Cow<'static, str>>, offset: usize) -> ErrMode<Self> {
-        ErrMode::Cut(ParseError::Xml {
-            message: message.into(),
-            offset,
-        })
-    }
-
-    /// A fatal error from rejecting a value (an invalid name or signature).
-    fn domain(error: Error) -> ErrMode<Self> {
-        ErrMode::Cut(ParseError::Domain(error))
-    }
-
-    fn into_error(self) -> Error {
-        match self {
-            ParseError::Xml { message, offset } => Error::Xml(XmlError::new(message, offset)),
-            ParseError::Domain(error) => error,
-        }
-    }
-}
-
-impl<'i> ParserError<Input<'i>> for ParseError {
-    type Inner = Self;
-
-    fn from_input(input: &Input<'i>) -> Self {
-        ParseError::Xml {
-            message: Cow::Borrowed("malformed markup"),
-            offset: input.current_token_start(),
-        }
-    }
-
-    fn into_inner(self) -> std::result::Result<Self::Inner, Self> {
-        Ok(self)
-    }
-}
-
-/// A fatal XML error at the input's current position.
-fn error(message: impl Into<Cow<'static, str>>, input: &Input<'_>) -> ErrMode<ParseError> {
-    ParseError::xml(message, input.current_token_start())
-}
-
 /// A `<node>` and its subtree.
 ///
 /// Nested `<node>`s — the one axis on which an introspection tree itself can nest arbitrarily
@@ -163,7 +107,7 @@ fn node<'i>(
     tag: &'i str,
     attrs: Attrs<'i>,
     self_closing: bool,
-) -> PResult<Node<'i>> {
+) -> Result<Node<'i>> {
     let root = empty_node(&attrs);
     if self_closing {
         return Ok(root);
@@ -171,27 +115,26 @@ fn node<'i>(
 
     let mut open: Vec<(&'i str, Node<'i>)> = vec![(tag, root)];
     loop {
-        ignorable(input)?;
         let tag = open.last().expect("the root is popped only by returning").0;
-        if opt(eof).parse_next(input)?.is_some() {
-            return Err(error(format!("missing `</{tag}>`"), input));
-        }
-        if let Some(close) = opt(closing_tag).parse_next(input)? {
-            if close != tag {
-                return Err(error(
-                    format!("unexpected `</{close}>` while parsing `<{tag}>`"),
-                    input,
-                ));
+        let (child, child_attrs, child_self_closing) = match lexer::token(&mut input.input)? {
+            Token::Text | Token::Cdata | Token::Ignored => continue,
+            Token::End => return Err(error(format!("missing `</{tag}>`"), input)),
+            Token::EndTag(close) => {
+                if close != tag {
+                    return Err(error(
+                        format!("unexpected `</{close}>` while parsing `<{tag}>`"),
+                        input,
+                    ));
+                }
+                let (_, finished) = open.pop().expect("a close tag was just matched");
+                match open.last_mut() {
+                    Some((_, parent)) => parent.nodes.push(finished),
+                    None => return Ok(finished),
+                }
+                continue;
             }
-            let (_, finished) = open.pop().expect("a close tag was just matched");
-            match open.last_mut() {
-                Some((_, parent)) => parent.nodes.push(finished),
-                None => return Ok(finished),
-            }
-            continue;
-        }
-
-        let (child, child_attrs, child_self_closing) = start_element(input)?;
+            Token::StartTag(child) => start_element(child),
+        };
         match child {
             "interface" => {
                 let interface = interface(input, child, child_attrs, child_self_closing)?;
@@ -251,7 +194,7 @@ fn interface<'i>(
     tag: &'i str,
     attrs: Attrs<'i>,
     self_closing: bool,
-) -> PResult<Interface<'i>> {
+) -> Result<Interface<'i>> {
     let name = attrs.name(|n| InterfaceName::try_from(n).map_err(Error::Zbus))?;
     let mut children = Vec::<crate::Child<'i>>::new();
     let mut docstring = None;
@@ -304,7 +247,7 @@ fn method<'i>(
     tag: &'i str,
     attrs: Attrs<'i>,
     self_closing: bool,
-) -> PResult<Method<'i>> {
+) -> Result<Method<'i>> {
     let name = attrs.name(|n| MemberName::try_from(n).map_err(Error::Zbus))?;
     let mut args = Vec::new();
     let mut annotations = Vec::new();
@@ -340,7 +283,7 @@ fn signal<'i>(
     tag: &'i str,
     attrs: Attrs<'i>,
     self_closing: bool,
-) -> PResult<Signal<'i>> {
+) -> Result<Signal<'i>> {
     let name = attrs.name(|n| MemberName::try_from(n).map_err(Error::Zbus))?;
     let mut args = Vec::new();
     let mut annotations = Vec::new();
@@ -376,7 +319,7 @@ fn property<'i>(
     tag: &'i str,
     attrs: Attrs<'i>,
     self_closing: bool,
-) -> PResult<Property<'i>> {
+) -> Result<Property<'i>> {
     let name = attrs.name(|n| PropertyName::try_from(n).map_err(Error::Zbus))?;
     let ty = attrs.signature()?;
     let access = match attrs.required("access")? {
@@ -417,7 +360,7 @@ fn arg<'i>(
     tag: &'i str,
     attrs: Attrs<'i>,
     self_closing: bool,
-) -> PResult<Arg<'i>> {
+) -> Result<Arg<'i>> {
     let name = attrs.optional_str("name");
     let ty = attrs.signature()?;
     let direction = match attrs.optional("direction") {
@@ -463,7 +406,7 @@ fn annotation<'i>(
     tag: &'i str,
     attrs: Attrs<'i>,
     self_closing: bool,
-) -> PResult<Annotation<'i>> {
+) -> Result<Annotation<'i>> {
     let name = attrs.required_str("name")?;
     let value = attrs.required_str("value")?;
     children(input, tag, self_closing, |input, child, attrs, sc| {
@@ -483,66 +426,41 @@ fn children<'i>(
     input: &mut Input<'i>,
     tag: &'i str,
     self_closing: bool,
-    mut handle: impl FnMut(&mut Input<'i>, &'i str, Attrs<'i>, bool) -> PResult<bool>,
-) -> PResult<()> {
+    mut handle: impl FnMut(&mut Input<'i>, &'i str, Attrs<'i>, bool) -> Result<bool>,
+) -> Result<()> {
     if self_closing {
         return Ok(());
     }
     loop {
-        ignorable(input)?;
-        if opt(eof).parse_next(input)?.is_some() {
-            return Err(error(format!("missing `</{tag}>`"), input));
-        }
-        if let Some(close) = opt(closing_tag).parse_next(input)? {
-            if close != tag {
-                return Err(error(
-                    format!("unexpected `</{close}>` while parsing `<{tag}>`"),
-                    input,
-                ));
+        match lexer::token(&mut input.input)? {
+            Token::Text | Token::Cdata | Token::Ignored => (),
+            Token::End => return Err(error(format!("missing `</{tag}>`"), input)),
+            Token::EndTag(close) => {
+                if close != tag {
+                    return Err(error(
+                        format!("unexpected `</{close}>` while parsing `<{tag}>`"),
+                        input,
+                    ));
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        let (child, attrs, self_closing) = start_element(input)?;
-        if !handle(input, child, attrs, self_closing)? {
-            skip_element(input, child, self_closing)?;
+            Token::StartTag(child) => {
+                let (child, attrs, self_closing) = start_element(child);
+                if !handle(input, child, attrs, self_closing)? {
+                    skip_element(input, child, self_closing)?;
+                }
+            }
         }
     }
 }
 
 /// Skip an element whose start tag has been read, along with its whole subtree.
-///
-/// Iterative (tracking the open elements on a `Vec`) so that a deeply nested foreign element
-/// cannot exhaust the call stack.
-fn skip_element<'i>(input: &mut Input<'i>, tag: &'i str, self_closing: bool) -> PResult<()> {
+fn skip_element<'i>(input: &mut Input<'i>, tag: &'i str, self_closing: bool) -> Result<()> {
     if self_closing {
         return Ok(());
     }
-    let mut open = vec![tag];
-    while let Some(&expected) = open.last() {
-        ignorable(input)?;
-        if opt(eof).parse_next(input)?.is_some() {
-            return Err(error(format!("missing `</{expected}>`"), input));
-        }
-        if let Some(close) = opt(closing_tag).parse_next(input)? {
-            if close != expected {
-                return Err(error(
-                    format!("unexpected `</{close}>` while parsing `<{expected}>`"),
-                    input,
-                ));
-            }
-            open.pop();
-            continue;
-        }
-        let (child, _, self_closing) = start_element(input)?;
-        if !self_closing {
-            if open.len() >= MAX_DEPTH {
-                return Err(error("maximum element nesting depth exceeded", input));
-            }
-            open.push(child);
-        }
-    }
 
-    Ok(())
+    skip_to_close(input, tag).map(|_| ())
 }
 
 /// Skip an element that has no place in the introspection format, recording a warning.
@@ -551,7 +469,7 @@ fn skip_unsupported<'i>(
     tag: &'i str,
     attrs: &Attrs<'i>,
     self_closing: bool,
-) -> PResult<()> {
+) -> Result<()> {
     warn(input, Warning::unsupported(tag, attrs.offset - 1));
     skip_element(input, tag, self_closing)
 }
@@ -565,7 +483,7 @@ fn docstring_or_skip<'i>(
     attrs: &Attrs<'i>,
     self_closing: bool,
     slot: &mut Option<Str<'i>>,
-) -> PResult<bool> {
+) -> Result<bool> {
     if is_docstring(child) {
         *slot = capture_docstring(input, child, self_closing)?.or(slot.take());
     } else {
@@ -582,7 +500,7 @@ fn capture_docstring<'i>(
     input: &mut Input<'i>,
     tag: &'i str,
     self_closing: bool,
-) -> PResult<Option<Str<'i>>> {
+) -> Result<Option<Str<'i>>> {
     if self_closing {
         return Ok(None);
     }
@@ -596,35 +514,36 @@ fn capture_docstring<'i>(
 /// Consume an element's subtree, returning the byte offset of the `<` of its matching closing
 /// tag. The `tag`'s (non-self-closing) start tag has already been read.
 ///
-/// Iterative, like [`skip_element`], so deeply nested content cannot exhaust the call stack.
-fn skip_to_close<'i>(input: &mut Input<'i>, tag: &'i str) -> PResult<usize> {
+/// Iterative (tracking the open elements on a `Vec`) so that deeply nested content cannot
+/// exhaust the call stack.
+fn skip_to_close<'i>(input: &mut Input<'i>, tag: &'i str) -> Result<usize> {
     let mut open = vec![tag];
     loop {
-        ignorable(input)?;
         let here = input.current_token_start();
         let expected = *open.last().expect("non-empty until returning");
-        if opt(eof).parse_next(input)?.is_some() {
-            return Err(error(format!("missing `</{expected}>`"), input));
-        }
-        if let Some(close) = opt(closing_tag).parse_next(input)? {
-            if close != expected {
-                return Err(error(
-                    format!("unexpected `</{close}>` while parsing `<{expected}>`"),
-                    input,
-                ));
+        match lexer::token(&mut input.input)? {
+            Token::Text | Token::Cdata | Token::Ignored => (),
+            Token::End => return Err(error(format!("missing `</{expected}>`"), input)),
+            Token::EndTag(close) => {
+                if close != expected {
+                    return Err(error(
+                        format!("unexpected `</{close}>` while parsing `<{expected}>`"),
+                        input,
+                    ));
+                }
+                open.pop();
+                if open.is_empty() {
+                    return Ok(here);
+                }
             }
-            open.pop();
-            if open.is_empty() {
-                return Ok(here);
+            Token::StartTag(child) => {
+                if !child.self_closing {
+                    if open.len() >= MAX_DEPTH {
+                        return Err(error("maximum element nesting depth exceeded", input));
+                    }
+                    open.push(child.name);
+                }
             }
-            continue;
-        }
-        let (child, _, self_closing) = start_element(input)?;
-        if !self_closing {
-            if open.len() >= MAX_DEPTH {
-                return Err(error("maximum element nesting depth exceeded", input));
-            }
-            open.push(child);
         }
     }
 }
@@ -678,7 +597,7 @@ fn telepathy_type_def<'i>(
     tag: &'i str,
     attrs: &Attrs<'i>,
     self_closing: bool,
-) -> PResult<Option<TypeDef<'i>>> {
+) -> Result<Option<TypeDef<'i>>> {
     match local_name(tag) {
         "simple-type" => simple_type(input, tag, attrs, self_closing),
         "enum" => enum_def(input, tag, attrs, self_closing),
@@ -697,7 +616,7 @@ fn malformed<T>(
     tag: &str,
     position: usize,
     reason: impl std::fmt::Display,
-) -> PResult<Option<T>> {
+) -> Result<Option<T>> {
     warn(input, Warning::malformed(tag, position, reason));
     Ok(None)
 }
@@ -708,7 +627,7 @@ fn simple_type<'i>(
     tag: &'i str,
     attrs: &Attrs<'i>,
     self_closing: bool,
-) -> PResult<Option<TypeDef<'i>>> {
+) -> Result<Option<TypeDef<'i>>> {
     let position = attrs.offset - 1;
     let name = attrs.optional_str("name");
     let ty = SignatureAttr::parse(attrs.optional("type"));
@@ -743,7 +662,7 @@ fn enum_def<'i>(
     tag: &'i str,
     attrs: &Attrs<'i>,
     self_closing: bool,
-) -> PResult<Option<TypeDef<'i>>> {
+) -> Result<Option<TypeDef<'i>>> {
     let position = attrs.offset - 1;
     let name = attrs.optional_str("name");
     let ty = SignatureAttr::parse(attrs.optional("type"));
@@ -793,7 +712,7 @@ fn enum_value<'i>(
     tag: &'i str,
     attrs: &Attrs<'i>,
     self_closing: bool,
-) -> PResult<Option<telepathy::EnumValue<'i>>> {
+) -> Result<Option<telepathy::EnumValue<'i>>> {
     let suffix = attrs.optional_str("suffix");
     let value = attrs.optional_str("value");
     let mut docstring = None;
@@ -816,7 +735,7 @@ fn struct_def<'i>(
     tag: &'i str,
     attrs: &Attrs<'i>,
     self_closing: bool,
-) -> PResult<Option<TypeDef<'i>>> {
+) -> Result<Option<TypeDef<'i>>> {
     let position = attrs.offset - 1;
     let name = attrs.optional_str("name");
     let (members, incomplete_member, docstring) = members(input, tag, self_closing)?;
@@ -844,7 +763,7 @@ fn mapping_def<'i>(
     tag: &'i str,
     attrs: &Attrs<'i>,
     self_closing: bool,
-) -> PResult<Option<TypeDef<'i>>> {
+) -> Result<Option<TypeDef<'i>>> {
     let position = attrs.offset - 1;
     let name = attrs.optional_str("name");
     let (members, incomplete_member, docstring) = members(input, tag, self_closing)?;
@@ -882,7 +801,7 @@ fn members<'i>(
     input: &mut Input<'i>,
     tag: &'i str,
     self_closing: bool,
-) -> PResult<(Vec<telepathy::Member<'i>>, bool, Option<Str<'i>>)> {
+) -> Result<(Vec<telepathy::Member<'i>>, bool, Option<Str<'i>>)> {
     let mut members = Vec::new();
     let mut incomplete_member = false;
     let mut docstring = None;
@@ -908,7 +827,7 @@ fn member<'i>(
     tag: &'i str,
     attrs: &Attrs<'i>,
     self_closing: bool,
-) -> PResult<Option<telepathy::Member<'i>>> {
+) -> Result<Option<telepathy::Member<'i>>> {
     let name = attrs.optional_str("name");
     let ty = SignatureAttr::parse(attrs.optional("type"));
     let tp_type = attrs.tp_type();
@@ -929,96 +848,21 @@ fn member<'i>(
     }))
 }
 
-/// Consume any content that carries no introspection data: whitespace and text, comments, CDATA
-/// sections, processing instructions and markup declarations. Stops at the next element boundary.
-fn ignorable<'i>(input: &mut Input<'i>) -> PResult<()> {
-    repeat(
-        0..,
-        alt((
-            comment,
-            cdata,
-            processing_instruction,
-            markup_declaration,
-            text,
-        )),
-    )
-    .parse_next(input)
-}
-
-/// An XML comment: `<!-- … -->`.
-fn comment<'i>(input: &mut Input<'i>) -> PResult<()> {
-    ("<!--", cut_err((take_until(0.., "-->"), "-->")))
-        .void()
-        .parse_next(input)
-}
-
-/// A CDATA section: `<![CDATA[ … ]]>`.
-fn cdata<'i>(input: &mut Input<'i>) -> PResult<()> {
-    ("<![CDATA[", cut_err((take_until(0.., "]]>"), "]]>")))
-        .void()
-        .parse_next(input)
-}
-
-/// A processing instruction, e. g. the `<?xml … ?>` declaration.
-fn processing_instruction<'i>(input: &mut Input<'i>) -> PResult<()> {
-    ("<?", cut_err((take_until(0.., "?>"), "?>")))
-        .void()
-        .parse_next(input)
-}
-
-/// A markup declaration such as `<!DOCTYPE …>`.
-///
-/// Tried after [`comment`] and [`cdata`], which also open with `<!`.
-fn markup_declaration<'i>(input: &mut Input<'i>) -> PResult<()> {
-    preceded("<!", cut_err(markup_body)).parse_next(input)
-}
-
-/// The body of a markup declaration, up to and including the terminating `>`.
-///
-/// A `>` inside a quoted literal or an internal subset (`[ … ]`, which may itself contain `>`s)
-/// does not terminate the declaration.
-fn markup_body<'i>(input: &mut Input<'i>) -> PResult<()> {
-    let mut bracket_depth = 0usize;
-    loop {
-        match any.parse_next(input)? {
-            quote @ ('"' | '\'') => {
-                (take_until(0.., quote), any).void().parse_next(input)?;
-            }
-            '[' => bracket_depth += 1,
-            ']' => bracket_depth = bracket_depth.saturating_sub(1),
-            '>' if bracket_depth == 0 => return Ok(()),
-            _ => (),
-        }
-    }
-}
-
-/// A run of character data between tags (carries no introspection data, so ignored).
-fn text<'i>(input: &mut Input<'i>) -> PResult<()> {
-    take_till(1.., '<').void().parse_next(input)
-}
-
-/// A closing tag such as `</node>`, yielding the element name.
-fn closing_tag<'i>(input: &mut Input<'i>) -> PResult<&'i str> {
-    delimited("</", xml_name, (whitespace, '>')).parse_next(input)
-}
-
-/// A start tag such as `<arg name="foo" type="s">`, or the self-closing `<arg … />`, yielding
-/// the element name, its [`Attrs`] and whether it is self-closing.
-fn start_element<'i>(input: &mut Input<'i>) -> PResult<(&'i str, Attrs<'i>, bool)> {
-    let (name, span) = preceded('<', xml_name.with_span()).parse_next(input)?;
-    let pairs = attributes(input)?;
-    let self_closing =
-        preceded(whitespace, alt(("/>".value(true), ">".value(false)))).parse_next(input)?;
-
-    Ok((
+/// The name, the attributes and whether it is self-closing of the element that `tag` starts.
+fn start_element(tag: Tag<'_>) -> (&str, Attrs<'_>, bool) {
+    let Tag {
         name,
-        Attrs {
-            element: name,
-            offset: span.start,
-            pairs,
-        },
+        offset,
+        attributes,
         self_closing,
-    ))
+    } = tag;
+    let attrs = Attrs {
+        element: name,
+        offset,
+        pairs: attributes,
+    };
+
+    (name, attrs, self_closing)
 }
 
 /// The attributes of an element: names paired with their unescaped values, in document order.
@@ -1040,9 +884,9 @@ impl<'i> Attrs<'i> {
     }
 
     /// The value of `key`, or a "missing attribute" error anchored at the element.
-    fn required(&self, key: &str) -> PResult<&str> {
+    fn required(&self, key: &str) -> Result<&str> {
         self.optional(key).ok_or_else(|| {
-            ParseError::xml(
+            error_at(
                 format!("missing attribute `{key}` on `<{}>`", self.element),
                 self.offset,
             )
@@ -1058,9 +902,9 @@ impl<'i> Attrs<'i> {
     }
 
     /// Like [`Self::required`], but as a string that borrows from the document where possible.
-    fn required_str(&self, key: &str) -> PResult<Str<'i>> {
+    fn required_str(&self, key: &str) -> Result<Str<'i>> {
         self.optional_str(key).ok_or_else(|| {
-            ParseError::xml(
+            error_at(
                 format!("missing attribute `{key}` on `<{}>`", self.element),
                 self.offset,
             )
@@ -1068,14 +912,14 @@ impl<'i> Attrs<'i> {
     }
 
     /// The required `name` attribute, validated by `parse` (e. g. into an [`InterfaceName`]).
-    fn name<T>(&self, parse: impl FnOnce(Str<'i>) -> std::result::Result<T, Error>) -> PResult<T> {
-        parse(self.required_str("name")?).map_err(ParseError::domain)
+    fn name<T>(&self, parse: impl FnOnce(Str<'i>) -> Result<T>) -> Result<T> {
+        parse(self.required_str("name")?)
     }
 
     /// The required `type` attribute, parsed as a signature.
-    fn signature(&self) -> PResult<Signature> {
+    fn signature(&self) -> Result<Signature> {
         Signature::try_from(self.required("type")?.as_bytes())
-            .map_err(|e| ParseError::domain(zbus::Error::from(e).into()))
+            .map_err(|e| zbus::Error::from(e).into())
     }
 
     /// The value of the Telepathy `tp:type` attribute, if present.
@@ -1087,179 +931,14 @@ impl<'i> Attrs<'i> {
     }
 }
 
-/// The attributes of an element, unescaped and with duplicates rejected.
-fn attributes<'i>(input: &mut Input<'i>) -> PResult<Vec<(&'i str, Cow<'i, str>)>> {
-    let raw: Vec<Attribute<'i>> = repeat(0.., attribute).parse_next(input)?;
-    let mut pairs: Vec<(&'i str, Cow<'i, str>)> = Vec::with_capacity(raw.len());
-    // Real elements carry only a few attributes, for which a linear duplicate scan is cheapest;
-    // but that scan is O(n²), so once a (only ever hostile) tag grows past a threshold, track the
-    // names in a set to keep the work linear.
-    let mut seen: Option<HashSet<&'i str>> = None;
-    for attr in raw {
-        let duplicate = match seen {
-            Some(ref mut seen) => !seen.insert(attr.name),
-            None => {
-                let duplicate = pairs.iter().any(|(name, _)| *name == attr.name);
-                if !duplicate && pairs.len() >= 32 {
-                    let mut set: HashSet<&'i str> = pairs.iter().map(|(name, _)| *name).collect();
-                    set.insert(attr.name);
-                    seen = Some(set);
-                }
-                duplicate
-            }
-        };
-        if duplicate {
-            return Err(ParseError::xml(
-                format!("duplicate attribute `{}`", attr.name),
-                attr.name_offset,
-            ));
-        }
-        let value = unescape(attr.value)
-            .map_err(|(message, at)| ParseError::xml(message, attr.value_offset + at))?;
-        pairs.push((attr.name, value));
-    }
-
-    Ok(pairs)
+/// An XML error at the input's current position.
+fn error(message: impl Into<String>, input: &Input<'_>) -> Error {
+    error_at(message, input.current_token_start())
 }
 
-/// A single attribute with the byte offsets needed to anchor errors precisely.
-struct Attribute<'i> {
-    name: &'i str,
-    name_offset: usize,
-    /// The raw (still escaped) value.
-    value: &'i str,
-    value_offset: usize,
-}
-
-/// A single attribute, e. g. `name="foo"`, along with the whitespace XML requires before it.
-///
-/// The mandatory leading whitespace is what rejects run-together attributes like
-/// `name="a"type="s"`.
-fn attribute<'i>(input: &mut Input<'i>) -> PResult<Attribute<'i>> {
-    let (name, name_span) = preceded(whitespace1, xml_name.with_span()).parse_next(input)?;
-    (whitespace, '=', whitespace).parse_next(input)?;
-    let (value, value_offset) = quoted_value(input)?;
-
-    Ok(Attribute {
-        name,
-        name_offset: name_span.start,
-        value,
-        value_offset,
-    })
-}
-
-/// An element or attribute name: everything up to a delimiter.
-///
-/// Names are only tokenized here, not validated against the XML grammar: the parser only ever
-/// compares them against the fixed set of introspection names.
-fn xml_name<'i>(input: &mut Input<'i>) -> PResult<&'i str> {
-    take_while(1.., |c: char| {
-        !c.is_ascii_whitespace() && !matches!(c, '=' | '/' | '>' | '<')
-    })
-    .parse_next(input)
-}
-
-/// A quoted attribute value, returning its raw (still escaped) contents and their byte offset.
-fn quoted_value<'i>(input: &mut Input<'i>) -> PResult<(&'i str, usize)> {
-    alt((
-        delimited('"', take_until(0.., '"').with_span(), '"'),
-        delimited('\'', take_until(0.., '\'').with_span(), '\''),
-    ))
-    .map(|(value, span)| (value, span.start))
-    .parse_next(input)
-}
-
-/// Optional run of XML whitespace.
-fn whitespace<'i>(input: &mut Input<'i>) -> PResult<&'i str> {
-    take_while(0.., |c: char| c.is_ascii_whitespace()).parse_next(input)
-}
-
-/// At least one XML whitespace character.
-fn whitespace1<'i>(input: &mut Input<'i>) -> PResult<&'i str> {
-    take_while(1.., |c: char| c.is_ascii_whitespace()).parse_next(input)
-}
-
-/// Resolve entity and character references in an attribute value and normalize whitespace.
-///
-/// Per the XML attribute-value normalization rules, literal whitespace characters are replaced
-/// with spaces, while whitespace escaped through character references (e.g. `&#10;`) is kept. A
-/// literal `\r\n` collapses to a single space, as line-ending normalization (which folds it to a
-/// lone `\n`) precedes attribute-value normalization. On failure, the error carries the byte
-/// offset of the offending reference within `value`.
-fn unescape(value: &str) -> std::result::Result<Cow<'_, str>, (String, usize)> {
-    if !value.contains(['&', '\t', '\n', '\r']) {
-        return Ok(Cow::Borrowed(value));
-    }
-
-    let mut unescaped = String::with_capacity(value.len());
-    let mut rest = value;
-    while let Some(i) = rest.find(['&', '\t', '\n', '\r']) {
-        unescaped.push_str(&rest[..i]);
-        let reference = value.len() - rest.len() + i;
-        if rest.as_bytes()[i] != b'&' {
-            unescaped.push(' ');
-            // A `\r\n` pair is a single line ending, so it normalizes to one space, not two.
-            let width = if rest.as_bytes()[i] == b'\r' && rest.as_bytes().get(i + 1) == Some(&b'\n')
-            {
-                2
-            } else {
-                1
-            };
-            rest = &rest[i + width..];
-            continue;
-        }
-        rest = &rest[i + 1..];
-        let end = rest
-            .find(';')
-            .ok_or(("unterminated entity reference".to_string(), reference))?;
-        let entity = &rest[..end];
-        match entity {
-            "amp" => unescaped.push('&'),
-            "lt" => unescaped.push('<'),
-            "gt" => unescaped.push('>'),
-            "quot" => unescaped.push('"'),
-            "apos" => unescaped.push('\''),
-            _ => unescaped.push(char_reference(entity).map_err(|e| (e, reference))?),
-        }
-        rest = &rest[end + 1..];
-    }
-    unescaped.push_str(rest);
-
-    Ok(Cow::Owned(unescaped))
-}
-
-/// Resolve a numeric character reference (the part of `&#...;` between `&` and `;`).
-fn char_reference(entity: &str) -> std::result::Result<char, String> {
-    let invalid = || format!("invalid character reference `&{entity};`");
-
-    let code = if let Some(hex) = entity
-        .strip_prefix("#x")
-        .or_else(|| entity.strip_prefix("#X"))
-    {
-        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(invalid());
-        }
-        u32::from_str_radix(hex, 16).ok()
-    } else if let Some(dec) = entity.strip_prefix('#') {
-        if dec.is_empty() || !dec.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(invalid());
-        }
-        dec.parse().ok()
-    } else {
-        return Err(format!("unknown entity `&{entity};`"));
-    };
-
-    code.and_then(char::from_u32)
-        .filter(|c| is_xml_char(*c))
-        .ok_or_else(invalid)
-}
-
-/// Whether `c` is a valid XML 1.0 character (the `Char` production).
-fn is_xml_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{9}' | '\u{A}' | '\u{D}' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}'
-    )
+/// An XML error at `offset`.
+fn error_at(message: impl Into<String>, offset: usize) -> Error {
+    Error::Xml(XmlError::new(message, offset))
 }
 
 /// Escape a string for use as an attribute value.
