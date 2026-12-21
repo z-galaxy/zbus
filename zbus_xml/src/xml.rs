@@ -67,8 +67,11 @@ fn document_node<'i>(input: &mut Input<'i>) -> Result<Node<'i>> {
         match lexer::token(&mut input.input)? {
             Token::Text | Token::Cdata | Token::Ignored => (),
             Token::End => return Err(error("missing root element", input)),
-            // Where the root element should start, an end tag is malformed after its `<`.
-            Token::EndTag(_) => return Err(error_at("malformed markup", offset + "<".len())),
+            Token::EndTag(name) => {
+                let message = format!("unexpected `</{name}>` before the root element");
+
+                return Err(error_at(message, offset));
+            }
             Token::StartTag(tag) => {
                 let (tag, attrs, self_closing) = start_element(tag);
 

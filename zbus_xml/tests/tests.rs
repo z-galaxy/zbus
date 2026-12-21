@@ -695,6 +695,32 @@ fn error_position() {
 }
 
 #[test]
+fn markup_errors() {
+    // Errors in markup name what is wrong. Markup that is unterminated or out of place is reported
+    // at its opening delimiter, a malformed attribute at its name, and the rest at the first
+    // character that doesn't fit.
+    for (input, message, position) in [
+        ("<node><!-- a comment", "unterminated comment", 6),
+        ("<node><![CDATA[ data", "unterminated CDATA section", 6),
+        ("<node><?pi data", "unterminated processing instruction", 6),
+        ("<!DOCTYPE node [ <!-- ] -->", "unterminated doctype", 0),
+        ("<!ELEMENT node ANY><node/>", "malformed markup", 0),
+        ("< node/>", "malformed start tag", 1),
+        ("<node name='a' / >", "malformed start tag of `<node>`", 15),
+        ("<node name=a/>", "malformed attribute `name`", 6),
+        ("<node></>", "malformed end tag", 8),
+        ("<node></node x>", "malformed end tag of `<node>`", 13),
+        ("</node>", "unexpected `</node>` before the root element", 0),
+    ] {
+        let Err(zbus_xml::Error::Xml(e)) = Node::try_from(input) else {
+            panic!("expected an XML error for {input:?}");
+        };
+        assert_eq!(e.message(), message, "{input:?}");
+        assert_eq!(e.position(), position, "{input:?}");
+    }
+}
+
+#[test]
 fn deeply_nested_documents() -> Result<(), Box<dyn Error>> {
     // The parser iterates over the axes where a document can nest arbitrarily deep, and the cap
     // keeps what recurses over a tree afterwards shallow, so a document as deep as the cap is

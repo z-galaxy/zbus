@@ -55,11 +55,11 @@ pub(crate) fn token<'i>(input: &mut Input<'i>) -> Result<Token<'i>, XmlError> {
 
         Ok(Token::Text)
     } else if input.starts_with("<!--") {
-        enclosed(input, "<!--", "-->").map(|()| Token::Ignored)
+        enclosed(input, "<!--", "-->", "comment").map(|()| Token::Ignored)
     } else if input.starts_with("<![CDATA[") {
-        enclosed(input, "<![CDATA[", "]]>").map(|()| Token::Cdata)
+        enclosed(input, "<![CDATA[", "]]>", "CDATA section").map(|()| Token::Cdata)
     } else if input.starts_with("<?") {
-        enclosed(input, "<?", "?>").map(|()| Token::Ignored)
+        enclosed(input, "<?", "?>", "processing instruction").map(|()| Token::Ignored)
     } else if input.starts_with("<!") {
         doctype(input).map(|()| Token::Ignored)
     } else if input.starts_with("</") {
@@ -79,28 +79,30 @@ pub(crate) fn token<'i>(input: &mut Input<'i>) -> Result<Token<'i>, XmlError> {
 fn doctype(input: &mut Input<'_>) -> Result<(), XmlError> {
     const DOCTYPE: &str = "<!DOCTYPE";
 
+    let offset = input.current_token_start();
     let is_doctype = input
         .get(..DOCTYPE.len())
         .is_some_and(|keyword| keyword.eq_ignore_ascii_case(DOCTYPE));
     if !is_doctype {
         // The other markup declarations, such as `<!ELEMENT …>`, stand only in a doctype.
-        return Err(malformed(input.current_token_start()));
+        return Err(XmlError::new("malformed markup", offset));
     }
+    let unterminated = || XmlError::new("unterminated doctype", offset);
     let _ = input.next_slice(DOCTYPE.len());
     let mut bracket_depth = 0usize;
     loop {
         if bracket_depth > 0 && input.starts_with("<!--") {
-            enclosed(input, "<!--", "-->")?;
+            enclosed(input, "<!--", "-->", "comment")?;
         } else if bracket_depth > 0 && input.starts_with("<?") {
-            enclosed(input, "<?", "?>")?;
+            enclosed(input, "<?", "?>", "processing instruction")?;
         } else {
             let Some(c) = input.next_token() else {
-                return Err(malformed(input.current_token_start()));
+                return Err(unterminated());
             };
             match c {
                 quote @ ('"' | '\'') => {
                     let Some(len) = input.find(quote) else {
-                        return Err(malformed(input.current_token_start()));
+                        return Err(unterminated());
                     };
                     let _ = input.next_slice(len + quote.len_utf8());
                 }
@@ -113,13 +115,13 @@ fn doctype(input: &mut Input<'_>) -> Result<(), XmlError> {
     }
 }
 
-/// Reads the comment, the CDATA section or the processing instruction that `input` starts with,
-/// from its `open` through the first `close`.
-fn enclosed(input: &mut Input<'_>, open: &str, close: &str) -> Result<(), XmlError> {
+/// Reads `what`, the comment, the CDATA section or the processing instruction that `input` starts
+/// with, from its `open` through the first `close`.
+fn enclosed(input: &mut Input<'_>, open: &str, close: &str, what: &str) -> Result<(), XmlError> {
     // `str::find` skips ahead to `close`, where a parser that compares `close` with what stands at
     // every offset makes long comments slow to read.
     let Some(len) = input[open.len()..].find(close) else {
-        return Err(malformed(input.current_token_start() + open.len()));
+        return Err(error(format!("unterminated {what}"), input));
     };
     let _ = input.next_slice(open.len() + len + close.len());
 
@@ -128,13 +130,14 @@ fn enclosed(input: &mut Input<'_>, open: &str, close: &str) -> Result<(), XmlErr
 
 /// An end tag, such as `</node>`, from its `<` on: the name of its element.
 fn end_tag<'i>(input: &mut Input<'i>) -> Result<&'i str, XmlError> {
-    let offset = input.current_token_start();
     let _ = input.next_slice("</".len());
     let name = name(input);
+    if name.is_empty() {
+        return Err(error("malformed end tag", input));
+    }
     let _ = whitespace(input);
-    if name.is_empty() || !input.starts_with('>') {
-        // Malformed where a start tag is malformed that has no name: after its `<`.
-        return Err(malformed(offset + "<".len()));
+    if !input.starts_with('>') {
+        return Err(error(format!("malformed end tag of `<{name}>`"), input));
     }
     let _ = input.next_slice(">".len());
 
@@ -147,10 +150,9 @@ fn start_tag<'i>(input: &mut Input<'i>) -> Result<Tag<'i>, XmlError> {
     let offset = input.current_token_start();
     let name = name(input);
     if name.is_empty() {
-        return Err(malformed(offset));
+        return Err(XmlError::new("malformed start tag", offset));
     }
     let attributes = attributes(input)?;
-    let _ = whitespace(input);
     let self_closing = if input.starts_with("/>") {
         let _ = input.next_slice("/>".len());
 
@@ -160,7 +162,7 @@ fn start_tag<'i>(input: &mut Input<'i>) -> Result<Tag<'i>, XmlError> {
 
         false
     } else {
-        return Err(malformed(input.current_token_start()));
+        return Err(error(format!("malformed start tag of `<{name}>`"), input));
     };
 
     Ok(Tag {
@@ -172,20 +174,13 @@ fn start_tag<'i>(input: &mut Input<'i>) -> Result<Tag<'i>, XmlError> {
 }
 
 /// The attributes of a start tag, after its name, unescaped and with duplicates rejected.
-///
-/// They are read up to the first one that is malformed, if any, which is left for the end of the
-/// tag to fail on.
 fn attributes<'i>(input: &mut Input<'i>) -> Result<Vec<(&'i str, Cow<'i, str>)>, XmlError> {
-    let mut raw = Vec::new();
-    while let Some(attribute) = attribute(input) {
-        raw.push(attribute);
-    }
-    let mut pairs: Vec<(&'i str, Cow<'i, str>)> = Vec::with_capacity(raw.len());
+    let mut pairs: Vec<(&'i str, Cow<'i, str>)> = Vec::new();
     // Real elements carry only a few attributes, for which a linear duplicate scan is cheapest;
     // but that scan is O(n²), so once a (only ever hostile) tag grows past a threshold, track the
     // names in a set to keep the work linear.
     let mut seen: Option<HashSet<&'i str>> = None;
-    for attr in raw {
+    while let Some(attr) = attribute(input)? {
         let duplicate = match seen {
             Some(ref mut seen) => !seen.insert(attr.name),
             None => {
@@ -222,48 +217,43 @@ struct Attribute<'i> {
 }
 
 /// The attribute that `input` starts with, such as `name="foo"`, along with the whitespace that
-/// XML requires before it, or `None`, with `input` left as it was, where none does.
+/// XML requires before it. Where `input` starts with no whitespace, or with whitespace that no
+/// name follows, it is `None`, and only that whitespace is read. An attribute whose name is
+/// followed by no `=` and quoted value is malformed.
 ///
 /// The leading whitespace is what rejects run-together attributes like `name="a"type="s"`.
-fn attribute<'i>(input: &mut Input<'i>) -> Option<Attribute<'i>> {
-    let start = input.checkpoint();
-    let attribute = attribute_unchecked(input);
-    if attribute.is_none() {
-        input.reset(&start);
-    }
-
-    attribute
-}
-
-/// Like [`attribute`], but leaves `input` where the attribute turns out malformed, if it does.
-fn attribute_unchecked<'i>(input: &mut Input<'i>) -> Option<Attribute<'i>> {
+fn attribute<'i>(input: &mut Input<'i>) -> Result<Option<Attribute<'i>>, XmlError> {
     if whitespace(input).is_empty() {
-        return None;
+        return Ok(None);
     }
     let name_offset = input.current_token_start();
     let name = name(input);
     if name.is_empty() {
-        return None;
+        return Ok(None);
     }
+    let malformed = || XmlError::new(format!("malformed attribute `{name}`"), name_offset);
     let _ = whitespace(input);
     if !input.starts_with('=') {
-        return None;
+        return Err(malformed());
     }
     let _ = input.next_slice("=".len());
     let _ = whitespace(input);
-    let quote = input.peek_token().filter(|c| matches!(c, '"' | '\''))?;
+    let quote = input
+        .peek_token()
+        .filter(|c| matches!(c, '"' | '\''))
+        .ok_or_else(malformed)?;
     let _ = input.next_slice(quote.len_utf8());
     let value_offset = input.current_token_start();
-    let len = input.find(quote)?;
+    let len = input.find(quote).ok_or_else(malformed)?;
     let value = input.next_slice(len);
     let _ = input.next_slice(quote.len_utf8());
 
-    Some(Attribute {
+    Ok(Some(Attribute {
         name,
         name_offset,
         value,
         value_offset,
-    })
+    }))
 }
 
 /// An element or attribute name: everything up to a delimiter, which may be nothing.
@@ -290,9 +280,9 @@ fn is_whitespace(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r')
 }
 
-/// The error of markup that is malformed at `offset`.
-fn malformed(offset: usize) -> XmlError {
-    XmlError::new("malformed markup", offset)
+/// An XML error at the current input position.
+fn error(message: impl Into<String>, input: &Input<'_>) -> XmlError {
+    XmlError::new(message, input.current_token_start())
 }
 
 /// Resolve entity and character references in an attribute value and normalize whitespace.
