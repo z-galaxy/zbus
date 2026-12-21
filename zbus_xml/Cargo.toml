@@ -37,6 +37,11 @@ bench = false
 name = "benchmarks"
 harness = false
 
+[[bench]]
+name = "bus_config"
+harness = false
+required-features = ["bus-config"]
+
 [package.metadata.docs.rs]
 all-features = true
 targets = [

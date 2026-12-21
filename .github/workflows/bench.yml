@@ -26,10 +26,10 @@ jobs:
   # only the walltime ones skip releases, which a job's `if` can't tell apart by its matrix entry.
   #
   # Each job builds the features that its targets need between them beyond the default ones, as
-  # their `required-features` say (`connection` needs `bus-impl` and `serde_bytes`), and
-  # `bus-impl`, which the `message-with-sender` benchmarks of `benchmarks` need, so that
-  # `serde_bytes` turns on none of the benchmarks of the simulation, such as those of byte arrays
-  # in `wire`.
+  # their `required-features` say (`connection` needs `bus-impl` and `serde_bytes`, and zbus_xml's
+  # `bus_config` needs its `bus-config`), and `bus-impl`, which the `message-with-sender`
+  # benchmarks of `benchmarks` need, so that `serde_bytes` turns on none of the benchmarks of the
+  # simulation, such as those of byte arrays in `wire`.
   #
   # Each function starts on a cache line of 64 bytes of its own. The simulation counts cache
   # misses, so the lines that the code of a function spans move the numbers of the benchmarks that
@@ -72,13 +72,15 @@ jobs:
         env: &rustflags
           RUSTFLAGS: -C llvm-args=-align-all-functions=6
         run: >-
-          cargo codspeed build -m simulation --features zbus/bus-impl
-          --bench benchmarks --bench names --bench wire
+          cargo codspeed build -m simulation --features zbus/bus-impl,zbus_xml/bus-config
+          --bench benchmarks --bench names --bench wire --bench bus_config
       - name: Run the benchmarks
         uses: CodSpeedHQ/action@v5
         with:
           mode: simulation
-          run: cargo codspeed run -m simulation --bench benchmarks --bench names --bench wire
+          run: >-
+            cargo codspeed run -m simulation --bench benchmarks --bench names --bench wire
+            --bench bus_config
           token: ${{ secrets.CODSPEED_TOKEN }} # optional for public repos
 
   # Whether the walltime benchmarks are worth the macro runner for this run: they are not for a
