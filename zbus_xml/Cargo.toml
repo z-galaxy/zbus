@@ -5,7 +5,7 @@ authors = ["Zeeshan Ali Khan <zeenix@z-gala.xyz>"]
 edition = { workspace = true }
 rust-version = { workspace = true }
 
-description = "API to handle D-Bus introspection XML"
+description = "API to handle D-Bus introspection and bus configuration XML"
 repository = { workspace = true }
 keywords = ["D-Bus", "DBus", "IPC", "XML"]
 license = { workspace = true }
@@ -13,6 +13,8 @@ categories = ["parsing"]
 readme = "README.md"
 
 [features]
+# The bus configuration files of D-Bus message buses (`zbus_xml::bus_config`).
+bus-config = []
 # Logging through `tracing`.
 tracing = ["dep:tracing"]
 
@@ -24,6 +26,7 @@ tracing = { workspace = true, optional = true }
 [dev-dependencies]
 doc-comment.workspace = true
 criterion.workspace = true
+tracing.workspace = true
 
 [lib]
 bench = false

@@ -17,7 +17,7 @@ The project is divided into the following subcrates:
   types alone, without any of the D-Bus API.
 * [`zbus_macros`]: The procedural macros behind `#[proxy]`, `#[interface]`, `#[derive(DBusError)]`
   and the wire-format derives. `zbus` re-exports all of them, so you rarely depend on it directly.
-* [`zbus_xml`]: API to handle D-Bus introspection description XML.
+* [`zbus_xml`]: API to handle D-Bus introspection description XML, and bus configuration files.
 * [`zbus_xmlgen`]: A developer tool to generate Rust code from D-Bus interface description XML.
 * [`zbus_utils`]: The D-Bus signature parser, name validators and derive-macro plumbing
   shared by `zbus` and `zbus_macros`.

@@ -282,14 +282,14 @@ fn whitespace<'i>(input: &mut Input<'i>) -> &'i str {
 }
 
 /// The length of the run of whitespace that `text` starts with, which may be empty.
-fn whitespace_len(text: &str) -> usize {
+pub(crate) fn whitespace_len(text: &str) -> usize {
     text.bytes()
         .position(|b| !is_whitespace(b))
         .unwrap_or(text.len())
 }
 
 /// Whether `b` is whitespace, as XML has it: a space, a tab or a line end, but no form feed.
-fn is_whitespace(b: u8) -> bool {
+pub(crate) fn is_whitespace(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r')
 }
 
@@ -339,7 +339,7 @@ fn unescape(value: &str) -> Result<Cow<'_, str>, (String, usize)> {
 
 /// Resolve the entity or character reference that `rest` starts with, after its `&`: the
 /// character that it stands for, and its length through its `;`.
-fn reference(rest: &str) -> Result<(char, usize), String> {
+pub(crate) fn reference(rest: &str) -> Result<(char, usize), String> {
     let end = rest.find(';').ok_or("unterminated entity reference")?;
     let entity = &rest[..end];
     let c = match entity {

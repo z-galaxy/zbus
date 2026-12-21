@@ -20,6 +20,9 @@ use xml::escape;
 
 pub mod telepathy;
 
+#[cfg(feature = "bus-config")]
+pub mod bus_config;
+
 use std::{
     fmt,
     io::{BufWriter, Read, Write},

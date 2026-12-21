@@ -20,6 +20,7 @@ cargo test --all-features
 cargo test -p zbus
 cargo test -p zbus_macros
 cargo test -p zbus_xml
+cargo test -p zbus_xml --features bus-config,tracing
 
 # Test the wire-format-only build (the D-Bus API, i.e. the `comms` feature, off)
 cargo test -p zbus --no-default-features
@@ -102,7 +103,8 @@ threads. A target holds benchmarks of one kind only, and a new one goes in the l
   wire derives (`Type`, `Variant`, `OwnedVariant`, `SerializeDict`, `DeserializeDict`, `signature!`)
 - **zbus_utils**: Signature parser, D-Bus name validators and the derive codegen shared by zbus
   and zbus_macros; the sibling zgvariant project shares it from its 2.0 release
-- **zbus_xml**: D-Bus introspection XML handling
+- **zbus_xml**: D-Bus introspection XML handling, and bus configuration files (the XML that
+  configures a bus, such as dbus-daemon or busd) behind its `bus-config` feature
 - **zbus_xmlgen**: Code generation from D-Bus interface XML
 
 GVariant is not supported; it lives in the separate zgvariant crate.
