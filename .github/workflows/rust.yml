@@ -161,6 +161,11 @@ jobs:
           cargo --locked clippy -p geoclue_service_fixture -p geoclue_client_fixture
           cargo --locked clippy -p geoclue_service_fixture -p geoclue_client_fixture \
             --no-default-features --features tokio
+          # zbus_xml's bus configuration files, which nothing else in the workspace turns on, with
+          # its tests and benchmarks, with its logging and without it: its tests count the warnings
+          # of the parser with the `tracing` feature, and check that there are none without it.
+          cargo --locked clippy -p zbus_xml --all-targets --features bus-config,tracing
+          cargo --locked clippy -p zbus_xml --all-targets --features bus-config
       - name: Check that zbus builds syn for the host alone
         run: |
           # zbus takes zbus_utils without its `codegen` feature, so that syn, quote and
