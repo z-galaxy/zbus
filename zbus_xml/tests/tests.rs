@@ -165,6 +165,15 @@ fn doctype_with_quoted_literals() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn doctype_keyword_in_any_case() -> Result<(), Box<dyn Error>> {
+    // The keyword of a doctype is taken in any case, as in HTML's `<!doctype html>`.
+    let node = Node::try_from("<!doctype node><node name=\"/org/test\"/>")?;
+    assert_eq!(node.name(), Some("/org/test"));
+
+    Ok(())
+}
+
+#[test]
 fn ignores_unknown_elements_and_text() -> Result<(), Box<dyn Error>> {
     // Documents in the wild carry foreign elements (with text content, CDATA and comments) that
     // must be skipped, e.g. Telepathy's `tp:docstring`.
@@ -607,6 +616,9 @@ fn malformed_documents() {
         "<node name=\"a\" name=\"b\"/>",
         // Missing whitespace between attributes.
         "<node name=\"a\"name=\"b\"/>",
+        // A markup declaration other than a doctype, which may stand only in a doctype.
+        "<!ELEMENT node ANY><node/>",
+        "<node><!ELEMENT node ANY></node>",
         // A form feed, which XML doesn't take for whitespace, between attributes or before the end
         // of a tag.
         "<node name=\"a\"\x0Cxmlns=\"b\"/>",

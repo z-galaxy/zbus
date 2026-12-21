@@ -3,8 +3,8 @@
 //!
 //! The lexer tells the pieces apart and reads the attributes of start tags, and no more. Names are
 //! read up to the next delimiter, unchecked against the grammar of XML: the parsers only ever
-//! compare them with the names that they know. What comments, processing instructions and markup
-//! declarations hold is skipped unchecked, and character data is left as it stands.
+//! compare them with the names that they know. What comments, processing instructions and the
+//! doctype hold is skipped unchecked, and character data is left as it stands.
 
 use std::{borrow::Cow, collections::HashSet};
 
@@ -24,7 +24,7 @@ pub(crate) enum Token<'i> {
     Text,
     /// A CDATA section.
     Cdata,
-    /// A comment, a processing instruction or a markup declaration, such as a doctype.
+    /// A comment, a processing instruction or a doctype.
     Ignored,
     StartTag(Tag<'i>),
     /// An end tag, of the element of this name.
@@ -61,7 +61,7 @@ pub(crate) fn token<'i>(input: &mut Input<'i>) -> Result<Token<'i>, XmlError> {
     } else if input.starts_with("<?") {
         enclosed(input, "<?", "?>").map(|()| Token::Ignored)
     } else if input.starts_with("<!") {
-        markup_declaration(input).map(|()| Token::Ignored)
+        doctype(input).map(|()| Token::Ignored)
     } else if input.starts_with("</") {
         end_tag(input).map(Token::EndTag)
     } else {
@@ -82,11 +82,23 @@ fn enclosed(input: &mut Input<'_>, open: &str, close: &str) -> Result<(), XmlErr
     Ok(())
 }
 
-/// Reads the markup declaration that `input` starts with, such as `<!DOCTYPE …>`, from its `<!`
-/// on. It ends at the first `>` that stands outside of its quoted literals and of its internal
-/// subset (`[ … ]`, which may itself hold `>`s).
-fn markup_declaration(input: &mut Input<'_>) -> Result<(), XmlError> {
-    let _ = input.next_slice("<!".len());
+/// Reads the document type declaration that `input` starts with, such as
+/// `<!DOCTYPE node PUBLIC "…" "…">`, from its `<!` on. It ends at the first `>` that stands outside
+/// of its quoted literals and of its internal subset (`[ … ]`, which may itself hold `>`s).
+///
+/// The keyword is taken in any case, as in HTML's `<!doctype html>`, as earlier versions of this
+/// crate took it.
+fn doctype(input: &mut Input<'_>) -> Result<(), XmlError> {
+    const DOCTYPE: &str = "<!DOCTYPE";
+
+    let is_doctype = input
+        .get(..DOCTYPE.len())
+        .is_some_and(|keyword| keyword.eq_ignore_ascii_case(DOCTYPE));
+    if !is_doctype {
+        // The other markup declarations, such as `<!ELEMENT …>`, stand only in a doctype.
+        return Err(malformed(input.current_token_start()));
+    }
+    let _ = input.next_slice(DOCTYPE.len());
     let mut bracket_depth = 0usize;
     loop {
         let Some(c) = input.next_token() else {
