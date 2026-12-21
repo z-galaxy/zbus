@@ -174,6 +174,27 @@ fn doctype_keyword_in_any_case() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn doctype_with_internal_subset() -> Result<(), Box<dyn Error>> {
+    // The internal subset of a doctype holds declarations, comments and processing instructions,
+    // whose quotes and brackets are their own.
+    let input = r#"
+        <!DOCTYPE node [
+            <!-- Don't end the subset here: ] -->
+            <?pi It's [ here?>
+            <!ENTITY name "a ] > b">
+        ]>
+        <node>
+            <interface name="org.test.testinterface"/>
+        </node>
+    "#;
+
+    let node = Node::try_from(input)?;
+    assert_eq!(node.interfaces().len(), 1);
+
+    Ok(())
+}
+
+#[test]
 fn ignores_unknown_elements_and_text() -> Result<(), Box<dyn Error>> {
     // Documents in the wild carry foreign elements (with text content, CDATA and comments) that
     // must be skipped, e.g. Telepathy's `tp:docstring`.
@@ -619,6 +640,8 @@ fn malformed_documents() {
         // A markup declaration other than a doctype, which may stand only in a doctype.
         "<!ELEMENT node ANY><node/>",
         "<node><!ELEMENT node ANY></node>",
+        // A doctype whose internal subset is opened twice and closed once.
+        "<!DOCTYPE node [[ ]><node/>",
         // A form feed, which XML doesn't take for whitespace, between attributes or before the end
         // of a tag.
         "<node name=\"a\"\x0Cxmlns=\"b\"/>",

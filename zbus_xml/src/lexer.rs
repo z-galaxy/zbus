@@ -69,22 +69,10 @@ pub(crate) fn token<'i>(input: &mut Input<'i>) -> Result<Token<'i>, XmlError> {
     }
 }
 
-/// Reads the comment, the CDATA section or the processing instruction that `input` starts with,
-/// from its `open` through the first `close`.
-fn enclosed(input: &mut Input<'_>, open: &str, close: &str) -> Result<(), XmlError> {
-    // `str::find` skips ahead to `close`, where a parser that compares `close` with what stands at
-    // every offset makes long comments slow to read.
-    let Some(len) = input[open.len()..].find(close) else {
-        return Err(malformed(input.current_token_start() + open.len()));
-    };
-    let _ = input.next_slice(open.len() + len + close.len());
-
-    Ok(())
-}
-
 /// Reads the document type declaration that `input` starts with, such as
 /// `<!DOCTYPE node PUBLIC "…" "…">`, from its `<!` on. It ends at the first `>` that stands outside
-/// of its quoted literals and of its internal subset (`[ … ]`, which may itself hold `>`s).
+/// of its quoted literals and of its internal subset (`[…]`), which holds declarations, comments
+/// and processing instructions of its own.
 ///
 /// The keyword is taken in any case, as in HTML's `<!doctype html>`, as earlier versions of this
 /// crate took it.
@@ -101,22 +89,41 @@ fn doctype(input: &mut Input<'_>) -> Result<(), XmlError> {
     let _ = input.next_slice(DOCTYPE.len());
     let mut bracket_depth = 0usize;
     loop {
-        let Some(c) = input.next_token() else {
-            return Err(malformed(input.current_token_start()));
-        };
-        match c {
-            quote @ ('"' | '\'') => {
-                let Some(len) = input.find(quote) else {
-                    return Err(malformed(input.current_token_start()));
-                };
-                let _ = input.next_slice(len + quote.len_utf8());
+        if bracket_depth > 0 && input.starts_with("<!--") {
+            enclosed(input, "<!--", "-->")?;
+        } else if bracket_depth > 0 && input.starts_with("<?") {
+            enclosed(input, "<?", "?>")?;
+        } else {
+            let Some(c) = input.next_token() else {
+                return Err(malformed(input.current_token_start()));
+            };
+            match c {
+                quote @ ('"' | '\'') => {
+                    let Some(len) = input.find(quote) else {
+                        return Err(malformed(input.current_token_start()));
+                    };
+                    let _ = input.next_slice(len + quote.len_utf8());
+                }
+                '[' => bracket_depth += 1,
+                ']' => bracket_depth = bracket_depth.saturating_sub(1),
+                '>' if bracket_depth == 0 => return Ok(()),
+                _ => (),
             }
-            '[' => bracket_depth += 1,
-            ']' => bracket_depth = bracket_depth.saturating_sub(1),
-            '>' if bracket_depth == 0 => return Ok(()),
-            _ => (),
         }
     }
+}
+
+/// Reads the comment, the CDATA section or the processing instruction that `input` starts with,
+/// from its `open` through the first `close`.
+fn enclosed(input: &mut Input<'_>, open: &str, close: &str) -> Result<(), XmlError> {
+    // `str::find` skips ahead to `close`, where a parser that compares `close` with what stands at
+    // every offset makes long comments slow to read.
+    let Some(len) = input[open.len()..].find(close) else {
+        return Err(malformed(input.current_token_start() + open.len()));
+    };
+    let _ = input.next_slice(open.len() + len + close.len());
+
+    Ok(())
 }
 
 /// An end tag, such as `</node>`, from its `<` on: the name of its element.
