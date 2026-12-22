@@ -1128,9 +1128,9 @@ fn whitespace<'i>(input: &mut Input<'i>) -> PResult<&'i [u8]> {
     take_while(0.., is_whitespace).parse_next(input)
 }
 
-/// Whether `byte` is whitespace.
+/// Whether `byte` is whitespace to XML, which doesn't take a form feed for it.
 fn is_whitespace(byte: u8) -> bool {
-    byte.is_ascii_whitespace()
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
 }
 
 /// The value of an attribute, in quotes: its references are resolved and its whitespace is
