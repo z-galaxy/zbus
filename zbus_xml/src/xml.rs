@@ -20,7 +20,7 @@ use winnow::{
     },
     error::{AddContext, ErrMode, FromExternalError, ParserError},
     stream::{Location, Offset, Stateful, Stream},
-    token::{any, one_of, rest, take_till, take_until, take_while},
+    token::{any, one_of, rest, take_till, take_while},
 };
 use zbus::{
     Signature, Str,
@@ -872,12 +872,12 @@ fn next_child<'i>(
 /// sections, processing instructions and markup declarations. Stops at the next element boundary.
 fn ignorable<'i>(input: &mut Input<'i>) -> PResult<()> {
     let part = dispatch! {ahead;
-        [b'<', b'!' | b'?', ..] => alt((
+        [b'<', b'!' | b'?', ..] => cut_err(alt((
             comment,
             cdata,
             processing_instruction,
             markup_declaration,
-        )),
+        ))),
         _ => text,
     };
 
@@ -887,6 +887,32 @@ fn ignorable<'i>(input: &mut Input<'i>) -> PResult<()> {
 /// What is left of the document.
 fn ahead<'i>(input: &mut Input<'i>) -> PResult<&'i [u8]> {
     peek(rest).parse_next(input)
+}
+
+/// A markup declaration such as `<!DOCTYPE …>`.
+///
+/// Tried after [`comment`] and [`cdata`], which also open with `<!`.
+fn markup_declaration<'i>(input: &mut Input<'i>) -> PResult<()> {
+    let part = alt((
+        take_till(1.., (b'"', b'\'', b'[', b'>')).void(),
+        quoted,
+        internal_subset,
+    ));
+
+    delimited("<!", repeat(0.., part), b'>')
+        .context("malformed markup declaration")
+        .parse_next(input)
+}
+
+/// The internal subset of a doctype, `[ … ]`: declarations, comments and processing instructions.
+fn internal_subset<'i>(input: &mut Input<'i>) -> PResult<()> {
+    let part = dispatch! {peek(any);
+        b'"' | b'\'' => quoted,
+        b'<' => alt((comment, processing_instruction, b'<'.void())),
+        _ => take_till(1.., (b'"', b'\'', b'[', b']', b'<')).void(),
+    };
+
+    delimited(b'[', repeat(0.., part), b']').parse_next(input)
 }
 
 /// An XML comment: `<!-- … -->`.
@@ -910,32 +936,9 @@ fn processing_instruction<'i>(input: &mut Input<'i>) -> PResult<()> {
         .parse_next(input)
 }
 
-/// A markup declaration such as `<!DOCTYPE …>`.
-///
-/// Tried after [`comment`] and [`cdata`], which also open with `<!`.
-fn markup_declaration<'i>(input: &mut Input<'i>) -> PResult<()> {
-    preceded("<!", cut_err(markup_body))
-        .context("malformed markup declaration")
-        .parse_next(input)
-}
-
-/// The body of a markup declaration, up to and including the terminating `>`.
-///
-/// A `>` inside a quoted literal or an internal subset (`[ … ]`, which may itself contain `>`s)
-/// does not terminate the declaration.
-fn markup_body<'i>(input: &mut Input<'i>) -> PResult<()> {
-    let mut bracket_depth = 0usize;
-    loop {
-        match any.parse_next(input)? {
-            quote @ (b'"' | b'\'') => {
-                (take_until(0.., quote), any).void().parse_next(input)?;
-            }
-            b'[' => bracket_depth += 1,
-            b']' => bracket_depth = bracket_depth.saturating_sub(1),
-            b'>' if bracket_depth == 0 => return Ok(()),
-            _ => (),
-        }
-    }
+/// A quoted literal of a doctype.
+fn quoted<'i>(input: &mut Input<'i>) -> PResult<()> {
+    alt((enclosed("\"", "\""), enclosed("'", "'"))).parse_next(input)
 }
 
 /// What starts with `open` and ends with the first `close` after it.

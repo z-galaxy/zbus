@@ -165,6 +165,27 @@ fn doctype_with_quoted_literals() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn doctype_with_internal_subset() -> Result<(), Box<dyn Error>> {
+    // The internal subset of a doctype holds declarations, comments and processing instructions,
+    // whose quotes and brackets are their own.
+    let input = r#"
+        <!DOCTYPE node [
+            <!-- Don't end the subset here: ] -->
+            <?pi It's [ here?>
+            <!ENTITY name "a ] > b">
+        ]>
+        <node>
+            <interface name="org.test.testinterface"/>
+        </node>
+    "#;
+
+    let node = Node::try_from(input)?;
+    assert_eq!(node.interfaces().len(), 1);
+
+    Ok(())
+}
+
+#[test]
 fn starts_of_closing_delimiters() -> Result<(), Box<dyn Error>> {
     // Only the whole of its closing delimiter ends a comment, a CDATA section or a processing
     // instruction, not a part of it, so none of the interfaces inside of these is read.
@@ -625,6 +646,10 @@ fn malformed_documents() {
         "<node name=\"a\" name=\"b\"/>",
         // Missing whitespace between attributes.
         "<node name=\"a\"name=\"b\"/>",
+        // A doctype with a bracket in its internal subset, where it may stand only in a literal, a
+        // comment or a processing instruction.
+        "<!DOCTYPE node [[ ]]><node/>",
+        "<!DOCTYPE node [[ ]><node/>",
     ] {
         assert!(matches!(
             Node::try_from(input),
@@ -683,6 +708,11 @@ fn markup_errors() {
         ("<node><![CDATA[ data", "unterminated CDATA section", 6),
         ("<node><?pi data", "unterminated processing instruction", 6),
         ("<!DOCTYPE node", "malformed markup declaration", 0),
+        (
+            "<!DOCTYPE node [ <!-- ] -->",
+            "malformed markup declaration",
+            0,
+        ),
         ("< node/>", "malformed start tag", 1),
         ("<node><", "malformed start tag", 7),
         ("<node name='a' / >", "malformed start tag", 15),
