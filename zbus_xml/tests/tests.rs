@@ -654,6 +654,22 @@ fn error_position() {
 }
 
 #[test]
+fn markup_errors() {
+    // An invalid reference is reported at its `&`.
+    for (input, message, position) in [
+        ("<node name='&foo;'/>", "invalid entity reference", 12),
+        ("<node name='&amp'/>", "invalid entity reference", 12),
+        ("<node name='&#0;'/>", "invalid character reference", 12),
+    ] {
+        let Err(zbus_xml::Error::Xml(e)) = Node::try_from(input) else {
+            panic!("expected an XML error for {input:?}");
+        };
+        assert_eq!(e.message(), message, "{input:?}");
+        assert_eq!(e.position(), position, "{input:?}");
+    }
+}
+
+#[test]
 fn deeply_nested_documents() -> Result<(), Box<dyn Error>> {
     // The parser iterates over the axes where a document can nest arbitrarily deep, and the cap
     // keeps what recurses over a tree afterwards shallow, so a document as deep as the cap is

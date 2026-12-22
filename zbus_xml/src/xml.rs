@@ -13,10 +13,13 @@ use std::{borrow::Cow, collections::HashSet};
 
 use winnow::{
     LocatingSlice, ModalResult, Parser,
-    combinator::{alt, cut_err, delimited, dispatch, eof, opt, peek, preceded, repeat},
-    error::{ErrMode, ParserError},
-    stream::{Location, Stateful},
-    token::{any, rest, take_till, take_until, take_while},
+    ascii::{Caseless, digit1, hex_digit1},
+    combinator::{
+        alt, cut_err, delimited, dispatch, eof, opt, peek, preceded, repeat, seq, terminated,
+    },
+    error::{AddContext, ErrMode, FromExternalError, ParserError},
+    stream::{Location, Offset, Stateful, Stream},
+    token::{any, one_of, rest, take_till, take_until, take_while},
 };
 use zbus::{
     Signature, Str,
@@ -108,6 +111,8 @@ type PResult<O> = ModalResult<O, ParseError>;
 /// name or signature) that carries the matching [`Error`] variant.
 #[derive(Debug)]
 enum ParseError {
+    /// Markup that a parser doesn't take, at this offset: its context says what is wrong.
+    Unexpected(usize),
     Xml {
         message: Cow<'static, str>,
         offset: usize,
@@ -131,6 +136,7 @@ impl ParseError {
 
     fn into_error(self) -> Error {
         match self {
+            ParseError::Unexpected(offset) => Error::Xml(XmlError::new("malformed markup", offset)),
             ParseError::Xml { message, offset } => Error::Xml(XmlError::new(message, offset)),
             ParseError::Domain(error) => error,
         }
@@ -141,14 +147,39 @@ impl<'i> ParserError<Input<'i>> for ParseError {
     type Inner = Self;
 
     fn from_input(input: &Input<'i>) -> Self {
-        ParseError::Xml {
-            message: Cow::Borrowed("malformed markup"),
-            offset: input.current_token_start(),
-        }
+        ParseError::Unexpected(input.current_token_start())
     }
 
     fn into_inner(self) -> std::result::Result<Self::Inner, Self> {
         Ok(self)
+    }
+}
+
+impl<'i, C> AddContext<Input<'i>, C> for ParseError
+where
+    C: Into<Cow<'static, str>>,
+{
+    /// The error of the markup that starts at `start`: `context` says what is wrong with it, unless
+    /// the context of a part of it has said so already.
+    fn add_context(
+        self,
+        input: &Input<'i>,
+        start: &<Input<'i> as Stream>::Checkpoint,
+        context: C,
+    ) -> Self {
+        match self {
+            ParseError::Unexpected(_) => ParseError::Xml {
+                message: context.into(),
+                offset: input.current_token_start() - input.offset_from(start),
+            },
+            error => error,
+        }
+    }
+}
+
+impl<'i> FromExternalError<Input<'i>, Self> for ParseError {
+    fn from_external_error(_: &Input<'i>, error: Self) -> Self {
+        error
     }
 }
 
@@ -1015,20 +1046,17 @@ fn closing_tag<'i>(input: &mut Input<'i>) -> PResult<&'i str> {
 /// A start tag such as `<arg name="foo" type="s">`, or the self-closing `<arg … />`, yielding
 /// the element name, its [`Attrs`] and whether it is self-closing.
 fn start_element<'i>(input: &mut Input<'i>) -> PResult<(&'i str, Attrs<'i>, bool)> {
-    let (name, span) = preceded(b'<', xml_name.with_span()).parse_next(input)?;
-    let pairs = attributes(input)?;
-    let self_closing =
-        preceded(whitespace, alt(("/>".value(true), b'>'.value(false)))).parse_next(input)?;
+    let attrs = seq! {Attrs {
+        offset: offset,
+        element: xml_name,
+        attributes: attributes,
+        _: whitespace,
+    }};
+    let self_closing = alt(("/>".value(true), b'>'.value(false)));
 
-    Ok((
-        name,
-        Attrs {
-            element: name,
-            offset: span.start,
-            pairs,
-        },
-        self_closing,
-    ))
+    preceded(b'<', (attrs, self_closing))
+        .map(|(attrs, self_closing)| (attrs.element, attrs, self_closing))
+        .parse_next(input)
 }
 
 /// The attributes of an element: names paired with their unescaped values, in document order.
@@ -1037,16 +1065,13 @@ struct Attrs<'i> {
     element: &'i str,
     /// The byte offset of the element name, for missing-attribute errors.
     offset: usize,
-    pairs: Vec<(&'i str, Cow<'i, str>)>,
+    attributes: Vec<Attribute<'i>>,
 }
 
 impl<'i> Attrs<'i> {
     /// The value of `key`, if present.
     fn optional(&self, key: &str) -> Option<&str> {
-        self.pairs
-            .iter()
-            .find(|(name, _)| *name == key)
-            .map(|(_, value)| value.as_ref())
+        self.find(|name| name == key).map(|value| value.as_ref())
     }
 
     /// The value of `key`, or a "missing attribute" error anchored at the element.
@@ -1061,10 +1086,7 @@ impl<'i> Attrs<'i> {
 
     /// The value of `key` as a string that borrows from the document where possible.
     fn optional_str(&self, key: &str) -> Option<Str<'i>> {
-        self.pairs
-            .iter()
-            .find(|(name, _)| *name == key)
-            .map(|(_, value)| Str::from(value.clone()))
+        self.find(|name| name == key).cloned().map(Str::from)
     }
 
     /// Like [`Self::required`], but as a string that borrows from the document where possible.
@@ -1090,72 +1112,74 @@ impl<'i> Attrs<'i> {
 
     /// The value of the Telepathy `tp:type` attribute, if present.
     fn tp_type(&self) -> Option<Str<'i>> {
-        self.pairs
+        self.find(is_tp_type).cloned().map(Str::from)
+    }
+
+    /// The value of the first attribute whose name `is_it` accepts.
+    fn find(&self, is_it: impl Fn(&str) -> bool) -> Option<&Cow<'i, str>> {
+        self.attributes
             .iter()
-            .find(|(name, _)| is_tp_type(name))
-            .map(|(_, value)| Str::from(value.clone()))
+            .find(|attribute| is_it(attribute.name))
+            .map(|attribute| &attribute.value)
     }
 }
 
-/// The attributes of an element, unescaped and with duplicates rejected.
-fn attributes<'i>(input: &mut Input<'i>) -> PResult<Vec<(&'i str, Cow<'i, str>)>> {
-    let raw: Vec<Attribute<'i>> = repeat(0.., attribute).parse_next(input)?;
-    let mut pairs: Vec<(&'i str, Cow<'i, str>)> = Vec::with_capacity(raw.len());
-    // Real elements carry only a few attributes, for which a linear duplicate scan is cheapest;
-    // but that scan is O(n²), so once a (only ever hostile) tag grows past a threshold, track the
-    // names in a set to keep the work linear.
-    let mut seen: Option<HashSet<&'i str>> = None;
-    for attr in raw {
-        let duplicate = match seen {
-            Some(ref mut seen) => !seen.insert(attr.name),
-            None => {
-                let duplicate = pairs.iter().any(|(name, _)| *name == attr.name);
-                if !duplicate && pairs.len() >= 32 {
-                    let mut set: HashSet<&'i str> = pairs.iter().map(|(name, _)| *name).collect();
-                    set.insert(attr.name);
-                    seen = Some(set);
-                }
-                duplicate
-            }
-        };
-        if duplicate {
-            return Err(ParseError::xml(
-                format!("duplicate attribute `{}`", attr.name),
-                attr.name_offset,
-            ));
-        }
-        let value = unescape(attr.value)
-            .map_err(|(message, at)| ParseError::xml(message, attr.value_offset + at))?;
-        pairs.push((attr.name, value));
-    }
-
-    Ok(pairs)
+/// The attributes of an element, no two of which may have the same name.
+fn attributes<'i>(input: &mut Input<'i>) -> PResult<Vec<Attribute<'i>>> {
+    repeat(0.., attribute).try_map(unique).parse_next(input)
 }
 
-/// A single attribute with the byte offsets needed to anchor errors precisely.
+/// `attributes`, unless two of them have the same name.
+fn unique(attributes: Vec<Attribute<'_>>) -> std::result::Result<Vec<Attribute<'_>>, ParseError> {
+    // Elements carry few attributes, for which it's cheapest to compare each with those before it.
+    // That is O(n²), though, so where there are many, their names are kept in a set instead.
+    let duplicate = if attributes.len() > 32 {
+        let mut names = HashSet::new();
+
+        attributes.iter().find(|a| !names.insert(a.name))
+    } else {
+        let mut later = attributes.iter().enumerate();
+        let duplicate = later.find(|(i, a)| attributes[..*i].iter().any(|b| b.name == a.name));
+
+        duplicate.map(|(_, attribute)| attribute)
+    };
+
+    match duplicate {
+        Some(Attribute { name, offset, .. }) => Err(ParseError::Xml {
+            message: format!("duplicate attribute `{name}`").into(),
+            offset: *offset,
+        }),
+        None => Ok(attributes),
+    }
+}
+
+/// A single attribute, e. g. `name="foo"`.
 struct Attribute<'i> {
     name: &'i str,
-    name_offset: usize,
-    /// The raw (still escaped) value.
-    value: &'i str,
-    value_offset: usize,
+    /// The value, unescaped.
+    value: Cow<'i, str>,
+    /// The offset in the document of the attribute.
+    offset: usize,
 }
 
-/// A single attribute, e. g. `name="foo"`, along with the whitespace XML requires before it.
+/// A single attribute, along with the whitespace XML requires before it.
 ///
 /// The mandatory leading whitespace is what rejects run-together attributes like
 /// `name="a"type="s"`.
 fn attribute<'i>(input: &mut Input<'i>) -> PResult<Attribute<'i>> {
-    let (name, name_span) = preceded(whitespace1, xml_name.with_span()).parse_next(input)?;
-    (whitespace, b'=', whitespace).parse_next(input)?;
-    let (value, value_offset) = quoted_value(input)?;
+    let attribute = seq! {Attribute {
+        offset: offset,
+        name: xml_name,
+        _: (whitespace, b'=', whitespace),
+        value: attribute_value,
+    }};
 
-    Ok(Attribute {
-        name,
-        name_offset: name_span.start,
-        value,
-        value_offset,
-    })
+    preceded(whitespace1, attribute).parse_next(input)
+}
+
+/// The offset in the document of what comes next.
+fn offset<'i>(input: &mut Input<'i>) -> PResult<usize> {
+    Ok(input.current_token_start())
 }
 
 /// An element or attribute name: everything up to a delimiter.
@@ -1169,16 +1193,6 @@ fn xml_name<'i>(input: &mut Input<'i>) -> PResult<&'i str> {
     .parse_next(input)
 }
 
-/// A quoted attribute value, returning its raw (still escaped) contents and their byte offset.
-fn quoted_value<'i>(input: &mut Input<'i>) -> PResult<(&'i str, usize)> {
-    alt((
-        delimited(b'"', text_of(take_until(0.., b'"')).with_span(), b'"'),
-        delimited(b'\'', text_of(take_until(0.., b'\'')).with_span(), b'\''),
-    ))
-    .map(|(value, span)| (value, span.start))
-    .parse_next(input)
-}
-
 /// Optional run of XML whitespace.
 fn whitespace<'i>(input: &mut Input<'i>) -> PResult<&'i [u8]> {
     take_while(0.., |b: u8| b.is_ascii_whitespace()).parse_next(input)
@@ -1189,79 +1203,63 @@ fn whitespace1<'i>(input: &mut Input<'i>) -> PResult<&'i [u8]> {
     take_while(1.., |b: u8| b.is_ascii_whitespace()).parse_next(input)
 }
 
-/// Resolve entity and character references in an attribute value and normalize whitespace.
+/// The value of an attribute, in quotes: its references are resolved and its whitespace is
+/// normalized.
 ///
 /// Per the XML attribute-value normalization rules, literal whitespace characters are replaced
 /// with spaces, while whitespace escaped through character references (e.g. `&#10;`) is kept. A
 /// literal `\r\n` collapses to a single space, as line-ending normalization (which folds it to a
-/// lone `\n`) precedes attribute-value normalization. On failure, the error carries the byte
-/// offset of the offending reference within `value`.
-fn unescape(value: &str) -> std::result::Result<Cow<'_, str>, (String, usize)> {
-    if !value.contains(['&', '\t', '\n', '\r']) {
-        return Ok(Cow::Borrowed(value));
-    }
-
-    let mut unescaped = String::with_capacity(value.len());
-    let mut rest = value;
-    while let Some(i) = rest.find(['&', '\t', '\n', '\r']) {
-        unescaped.push_str(&rest[..i]);
-        let reference = value.len() - rest.len() + i;
-        if rest.as_bytes()[i] != b'&' {
-            unescaped.push(' ');
-            // A `\r\n` pair is a single line ending, so it normalizes to one space, not two.
-            let width = if rest.as_bytes()[i] == b'\r' && rest.as_bytes().get(i + 1) == Some(&b'\n')
-            {
-                2
-            } else {
-                1
-            };
-            rest = &rest[i + width..];
-            continue;
-        }
-        rest = &rest[i + 1..];
-        let end = rest
-            .find(';')
-            .ok_or(("unterminated entity reference".to_string(), reference))?;
-        let entity = &rest[..end];
-        match entity {
-            "amp" => unescaped.push('&'),
-            "lt" => unescaped.push('<'),
-            "gt" => unescaped.push('>'),
-            "quot" => unescaped.push('"'),
-            "apos" => unescaped.push('\''),
-            _ => unescaped.push(char_reference(entity).map_err(|e| (e, reference))?),
-        }
-        rest = &rest[end + 1..];
-    }
-    unescaped.push_str(rest);
-
-    Ok(Cow::Owned(unescaped))
+/// lone `\n`) precedes attribute-value normalization.
+fn attribute_value<'i>(input: &mut Input<'i>) -> PResult<Cow<'i, str>> {
+    one_of((b'"', b'\'')).flat_map(value_in).parse_next(input)
 }
 
-/// Resolve a numeric character reference (the part of `&#...;` between `&` and `;`).
-fn char_reference(entity: &str) -> std::result::Result<char, String> {
-    let invalid = || format!("invalid character reference `&{entity};`");
-
-    let code = if let Some(hex) = entity
-        .strip_prefix("#x")
-        .or_else(|| entity.strip_prefix("#X"))
-    {
-        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(invalid());
-        }
-        u32::from_str_radix(hex, 16).ok()
-    } else if let Some(dec) = entity.strip_prefix('#') {
-        if dec.is_empty() || !dec.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(invalid());
-        }
-        dec.parse().ok()
-    } else {
-        return Err(format!("unknown entity `&{entity};`"));
+/// An attribute value in quotes of this kind.
+fn value_in<'i>(quote: u8) -> impl Parser<Input<'i>, Cow<'i, str>, ErrMode<ParseError>> {
+    let special = move |b| b == quote || matches!(b, b'&' | b'\t' | b'\n' | b'\r');
+    // Most values have nothing to resolve or to normalize.
+    let plain = terminated(text_of(take_till(0.., special)).map(Cow::Borrowed), quote);
+    let part = dispatch! {peek(any);
+        b'&' => reference.map(|c| Cow::Owned(c.into())),
+        b'\r' => (b'\r', opt(b'\n')).value(Cow::Borrowed(" ")),
+        b'\n' | b'\t' => any.value(Cow::Borrowed(" ")),
+        _ => text_of(take_till(1.., special)).map(Cow::Borrowed),
     };
 
-    code.and_then(char::from_u32)
-        .filter(|c| is_xml_char(*c))
-        .ok_or_else(invalid)
+    alt((plain, terminated(repeat(0.., part), quote)))
+}
+
+/// A reference, such as `&amp;`, `&#65;` or `&#x41;`: the character that it stands for.
+fn reference<'i>(input: &mut Input<'i>) -> PResult<char> {
+    let character = delimited("&#", cut_err(character_number), cut_err(b';'))
+        .context("invalid character reference");
+    let entity =
+        delimited(b'&', cut_err(entity), cut_err(b';')).context("invalid entity reference");
+
+    alt((character, entity)).parse_next(input)
+}
+
+/// The name of an entity that XML predefines, such as `amp`: the character that it stands for.
+fn entity<'i>(input: &mut Input<'i>) -> PResult<char> {
+    alt((
+        "amp".value('&'),
+        "lt".value('<'),
+        "gt".value('>'),
+        "quot".value('"'),
+        "apos".value('\''),
+    ))
+    .parse_next(input)
+}
+
+/// The number of a character reference, such as `65` or, in hexadecimal, `x41`: the character that
+/// it stands for.
+fn character_number<'i>(input: &mut Input<'i>) -> PResult<char> {
+    let hexadecimal = text_of(hex_digit1).verify_map(|n| u32::from_str_radix(n, 16).ok());
+
+    alt((preceded(Caseless("x"), hexadecimal), digit1.parse_to()))
+        .verify_map(char::from_u32)
+        .verify(|c| is_xml_char(*c))
+        .parse_next(input)
 }
 
 /// The part of the document that `parser` reads, as text.
