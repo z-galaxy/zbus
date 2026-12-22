@@ -165,6 +165,56 @@ fn doctype_with_quoted_literals() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn doctype_keyword_in_any_case() -> Result<(), Box<dyn Error>> {
+    // The keyword of a doctype is taken in any case, as in HTML's `<!doctype html>`.
+    let node = Node::try_from("<!doctype node><node name=\"/org/test\"/>")?;
+    assert_eq!(node.name(), Some("/org/test"));
+
+    Ok(())
+}
+
+#[test]
+fn doctype_with_internal_subset() -> Result<(), Box<dyn Error>> {
+    // The internal subset of a doctype holds declarations, comments and processing instructions,
+    // whose quotes and brackets are their own.
+    let input = r#"
+        <!DOCTYPE node [
+            <!-- Don't end the subset here: ] -->
+            <?pi It's [ here?>
+            <!ENTITY name "a ] > b">
+        ]>
+        <node>
+            <interface name="org.test.testinterface"/>
+        </node>
+    "#;
+
+    let node = Node::try_from(input)?;
+    assert_eq!(node.interfaces().len(), 1);
+
+    Ok(())
+}
+
+#[test]
+fn starts_of_closing_delimiters() -> Result<(), Box<dyn Error>> {
+    // Only the whole of its closing delimiter ends a comment, a CDATA section or a processing
+    // instruction, not a part of it, so none of the interfaces inside of these is read.
+    let input = r#"
+        <node>
+            <!-- - > -> <interface name="org.test.comment"/> -->
+            <![CDATA[ ] > ]> ]] > <interface name="org.test.cdata"/> ]]]>
+            <?pi ? > <interface name="org.test.pi"/> ??>
+            <interface name="org.test.testinterface"/>
+        </node>
+    "#;
+
+    let node = Node::try_from(input)?;
+    assert_eq!(node.interfaces().len(), 1);
+    assert_eq!(node.interfaces()[0].name(), "org.test.testinterface");
+
+    Ok(())
+}
+
+#[test]
 fn ignores_unknown_elements_and_text() -> Result<(), Box<dyn Error>> {
     // Documents in the wild carry foreign elements (with text content, CDATA and comments) that
     // must be skipped, e.g. Telepathy's `tp:docstring`.
@@ -601,10 +651,23 @@ fn malformed_documents() {
         // Signed character references.
         "<node name=\"&#+65;\"/>",
         "<node name=\"&#x+41;\"/>",
+        // A character reference with an uppercase `X`, which XML doesn't take for one.
+        "<node name=\"&#X41;\"/>",
         // Duplicate attribute.
         "<node name=\"a\" name=\"b\"/>",
         // Missing whitespace between attributes.
         "<node name=\"a\"name=\"b\"/>",
+        // A markup declaration other than a doctype, which may stand only in a doctype.
+        "<!ELEMENT node ANY><node/>",
+        "<node><!ELEMENT node ANY></node>",
+        // A doctype with a bracket in its internal subset, where it may stand only in a literal, a
+        // comment or a processing instruction.
+        "<!DOCTYPE node [[ ]]><node/>",
+        "<!DOCTYPE node [[ ]><node/>",
+        // A form feed, which XML doesn't take for whitespace, between attributes or before the end
+        // of a tag.
+        "<node name=\"a\"\x0Cxmlns=\"b\"/>",
+        "<node name=\"a\"\x0C/>",
     ] {
         assert!(matches!(
             Node::try_from(input),
@@ -651,6 +714,51 @@ fn error_position() {
         panic!("expected an XML error");
     };
     assert_eq!(e.position(), input.find("property").unwrap());
+}
+
+#[test]
+fn markup_errors() {
+    // Errors in markup name what is wrong. Markup that is unterminated or out of place is reported
+    // at its opening delimiter, a malformed attribute at its name, and the rest at the first
+    // character that doesn't fit.
+    for (input, message, position) in [
+        ("<node><!-- a comment", "unterminated comment", 6),
+        ("<node><![CDATA[ data", "unterminated CDATA section", 6),
+        ("<node><?pi data", "unterminated processing instruction", 6),
+        ("<!DOCTYPE node", "malformed doctype", 0),
+        ("<!DOCTYPE node [ <!-- ] -->", "malformed doctype", 0),
+        ("<!ELEMENT node ANY><node/>", "malformed doctype", 0),
+        ("< node/>", "malformed start tag", 1),
+        ("<node><", "malformed start tag", 7),
+        ("<node name='a' / >", "malformed start tag", 15),
+        ("<node name=a/>", "malformed attribute", 6),
+        ("<node name='&foo;'/>", "invalid entity reference", 12),
+        ("<node name='&amp'/>", "invalid entity reference", 12),
+        ("<node name='&#0;'/>", "invalid character reference", 12),
+        ("<node></arg>", "expected `</node>`", 6),
+        (
+            "<node><interface name='a.b'></node>",
+            "expected `</interface>`",
+            28,
+        ),
+        // In an element that the parser skips.
+        (
+            "<node><interface name='a.b'><x><y></x></interface></node>",
+            "expected `</y>`",
+            34,
+        ),
+        ("<node><interface name='a.b'><x>", "expected `</x>`", 31),
+        ("<node></node x>", "expected `</node>`", 6),
+        ("<node>", "expected `</node>`", 6),
+        ("</node>", "missing root element", 0),
+        (" ", "missing root element", 1),
+    ] {
+        let Err(zbus_xml::Error::Xml(e)) = Node::try_from(input) else {
+            panic!("expected an XML error for {input:?}");
+        };
+        assert_eq!(e.message(), message, "{input:?}");
+        assert_eq!(e.position(), position, "{input:?}");
+    }
 }
 
 #[test]
