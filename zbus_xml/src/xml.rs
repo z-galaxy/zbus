@@ -13,7 +13,7 @@ use std::{borrow::Cow, collections::HashSet, iter};
 
 use winnow::{
     LocatingSlice, ModalResult, Parser,
-    ascii::{Caseless, digit1, hex_digit1},
+    ascii::{digit1, hex_digit1},
     combinator::{
         alt, cond, cut_err, delimited, dispatch, not, opt, peek, preceded, repeat, repeat_till,
         seq, terminated,
@@ -1180,7 +1180,7 @@ fn entity<'i>(input: &mut Input<'i>) -> PResult<char> {
 fn character_number<'i>(input: &mut Input<'i>) -> PResult<char> {
     let hexadecimal = text_of(hex_digit1).verify_map(|n| u32::from_str_radix(n, 16).ok());
 
-    alt((preceded(Caseless("x"), hexadecimal), digit1.parse_to()))
+    alt((preceded(b'x', hexadecimal), digit1.parse_to()))
         .verify_map(char::from_u32)
         .verify(|c| is_xml_char(*c))
         .parse_next(input)
