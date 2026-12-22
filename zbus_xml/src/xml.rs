@@ -292,39 +292,24 @@ fn interface<'i>(
     let mut children = Vec::<crate::Child<'i>>::new();
     let mut docstring = None;
     let mut telepathy_types = Vec::new();
-    self::children(
-        input,
-        tag,
-        self_closing,
-        |input, child, attrs, sc| match child {
-            "method" => {
-                children.push(method(input, child, attrs, sc)?.into());
-                Ok(true)
-            }
-            "property" => {
-                children.push(property(input, child, attrs, sc)?.into());
-                Ok(true)
-            }
-            "signal" => {
-                children.push(signal(input, child, attrs, sc)?.into());
-                Ok(true)
-            }
-            "annotation" => {
-                children.push(annotation(input, child, attrs, sc)?.into());
-                Ok(true)
-            }
+    self::children(input, tag, self_closing, |input, child, attrs, sc| {
+        match child {
+            "method" => children.push(method(input, child, attrs, sc)?.into()),
+            "property" => children.push(property(input, child, attrs, sc)?.into()),
+            "signal" => children.push(signal(input, child, attrs, sc)?.into()),
+            "annotation" => children.push(annotation(input, child, attrs, sc)?.into()),
             other if is_docstring(other) => {
                 docstring = capture_docstring(input, other, sc)?.or(docstring.take());
-                Ok(true)
             }
             other => {
                 if let Some(def) = telepathy_type_def(input, other, &attrs, sc)? {
                     telepathy_types.push(def);
                 }
-                Ok(true)
             }
-        },
-    )?;
+        }
+
+        Ok(())
+    })?;
 
     Ok(Interface {
         name,
@@ -345,22 +330,15 @@ fn method<'i>(
     let mut args = Vec::new();
     let mut annotations = Vec::new();
     let mut docstring = None;
-    children(
-        input,
-        tag,
-        self_closing,
-        |input, child, attrs, sc| match child {
-            "arg" => {
-                args.push(arg(input, child, attrs, sc)?);
-                Ok(true)
-            }
-            "annotation" => {
-                annotations.push(annotation(input, child, attrs, sc)?);
-                Ok(true)
-            }
-            other => docstring_or_skip(input, other, &attrs, sc, &mut docstring),
-        },
-    )?;
+    children(input, tag, self_closing, |input, child, attrs, sc| {
+        match child {
+            "arg" => args.push(arg(input, child, attrs, sc)?),
+            "annotation" => annotations.push(annotation(input, child, attrs, sc)?),
+            other => docstring_or_skip(input, other, &attrs, sc, &mut docstring)?,
+        }
+
+        Ok(())
+    })?;
 
     Ok(Method {
         name,
@@ -381,22 +359,15 @@ fn signal<'i>(
     let mut args = Vec::new();
     let mut annotations = Vec::new();
     let mut docstring = None;
-    children(
-        input,
-        tag,
-        self_closing,
-        |input, child, attrs, sc| match child {
-            "arg" => {
-                args.push(arg(input, child, attrs, sc)?);
-                Ok(true)
-            }
-            "annotation" => {
-                annotations.push(annotation(input, child, attrs, sc)?);
-                Ok(true)
-            }
-            other => docstring_or_skip(input, other, &attrs, sc, &mut docstring),
-        },
-    )?;
+    children(input, tag, self_closing, |input, child, attrs, sc| {
+        match child {
+            "arg" => args.push(arg(input, child, attrs, sc)?),
+            "annotation" => annotations.push(annotation(input, child, attrs, sc)?),
+            other => docstring_or_skip(input, other, &attrs, sc, &mut docstring)?,
+        }
+
+        Ok(())
+    })?;
 
     Ok(Signal {
         name,
@@ -424,18 +395,14 @@ fn property<'i>(
     let tp_type = attrs.tp_type();
     let mut annotations = Vec::new();
     let mut docstring = None;
-    children(
-        input,
-        tag,
-        self_closing,
-        |input, child, attrs, sc| match child {
-            "annotation" => {
-                annotations.push(annotation(input, child, attrs, sc)?);
-                Ok(true)
-            }
-            other => docstring_or_skip(input, other, &attrs, sc, &mut docstring),
-        },
-    )?;
+    children(input, tag, self_closing, |input, child, attrs, sc| {
+        match child {
+            "annotation" => annotations.push(annotation(input, child, attrs, sc)?),
+            other => docstring_or_skip(input, other, &attrs, sc, &mut docstring)?,
+        }
+
+        Ok(())
+    })?;
 
     Ok(Property {
         name,
@@ -470,18 +437,14 @@ fn arg<'i>(
     let tp_type = attrs.tp_type();
     let mut annotations = Vec::new();
     let mut docstring = None;
-    children(
-        input,
-        tag,
-        self_closing,
-        |input, child, attrs, sc| match child {
-            "annotation" => {
-                annotations.push(annotation(input, child, attrs, sc)?);
-                Ok(true)
-            }
-            other => docstring_or_skip(input, other, &attrs, sc, &mut docstring),
-        },
-    )?;
+    children(input, tag, self_closing, |input, child, attrs, sc| {
+        match child {
+            "annotation" => annotations.push(annotation(input, child, attrs, sc)?),
+            other => docstring_or_skip(input, other, &attrs, sc, &mut docstring)?,
+        }
+
+        Ok(())
+    })?;
 
     Ok(Arg {
         name,
@@ -503,23 +466,19 @@ fn annotation<'i>(
     let name = attrs.required_str("name")?;
     let value = attrs.required_str("value")?;
     children(input, tag, self_closing, |input, child, attrs, sc| {
-        skip_unsupported(input, child, &attrs, sc)?;
-        Ok(true)
+        skip_unsupported(input, child, &attrs, sc)
     })?;
 
     Ok(Annotation { name, value })
 }
 
-/// Dispatch each child element of the just-opened `<tag>` to `handle`, skipping over content it
-/// does not claim, until the matching `</tag>`.
-///
-/// `handle` returns whether it consumed the element's body; elements it declines (returns
-/// `Ok(false)` for) are skipped along with their subtree.
+/// The content of the just-opened `<tag>`, up to its closing tag: `handle` reads what follows the
+/// start tag of each child element.
 fn children<'i>(
     input: &mut Input<'i>,
     tag: &'i str,
     self_closing: bool,
-    mut handle: impl FnMut(&mut Input<'i>, &'i str, Attrs<'i>, bool) -> PResult<bool>,
+    mut handle: impl FnMut(&mut Input<'i>, &'i str, Attrs<'i>, bool) -> PResult<()>,
 ) -> PResult<()> {
     if self_closing {
         return Ok(());
@@ -539,9 +498,7 @@ fn children<'i>(
             return Ok(());
         }
         let (child, attrs, self_closing) = start_element(input)?;
-        if !handle(input, child, attrs, self_closing)? {
-            skip_element(input, child, self_closing)?;
-        }
+        handle(input, child, attrs, self_closing)?;
     }
 }
 
@@ -594,20 +551,21 @@ fn skip_unsupported<'i>(
 
 /// The fallback child handler for an element with no type definitions of its own: capture a
 /// Telepathy docstring into `slot` (last non-empty wins), or skip an unknown element with a
-/// warning. Always reports the child consumed.
+/// warning.
 fn docstring_or_skip<'i>(
     input: &mut Input<'i>,
     child: &'i str,
     attrs: &Attrs<'i>,
     self_closing: bool,
     slot: &mut Option<Str<'i>>,
-) -> PResult<bool> {
+) -> PResult<()> {
     if is_docstring(child) {
         *slot = capture_docstring(input, child, self_closing)?.or(slot.take());
+
+        Ok(())
     } else {
-        skip_unsupported(input, child, attrs, self_closing)?;
+        skip_unsupported(input, child, attrs, self_closing)
     }
-    Ok(true)
 }
 
 /// Consume a Telepathy docstring element, returning its content.
@@ -792,7 +750,8 @@ fn enum_def<'i>(
                 Some(value) => values.push(value),
                 None => incomplete_value = true,
             }
-            Ok(true)
+
+            Ok(())
         } else {
             docstring_or_skip(input, child, &attrs, sc, &mut docstring)
         }
@@ -928,7 +887,8 @@ fn members<'i>(
                 Some(member) => members.push(member),
                 None => incomplete_member = true,
             }
-            Ok(true)
+
+            Ok(())
         } else {
             docstring_or_skip(input, child, &attrs, sc, &mut docstring)
         }
