@@ -48,7 +48,7 @@ pub(crate) fn parse<'i>(document: &'i str) -> Result<Node<'i>> {
 /// Parse a D-Bus introspection document, also returning the warnings collected on the way.
 pub(crate) fn parse_with_warnings<'i>(document: &'i str) -> Result<(Node<'i>, Vec<Warning>)> {
     let mut input = Input {
-        input: LocatingSlice::new(document),
+        input: LocatingSlice::new(document.as_bytes()),
         state: State {
             document,
             warnings: Vec::new(),
@@ -78,14 +78,19 @@ fn document_node<'i>(input: &mut Input<'i>) -> PResult<Node<'i>> {
     node(input, tag, attrs, self_closing)
 }
 
-/// The input stream: a [`LocatingSlice`] (byte offsets for error reporting) wrapped in the
-/// parser [`State`], so the whole document and the collected warnings are reachable anywhere.
-type Input<'i> = Stateful<LocatingSlice<&'i str>, State<'i>>;
+/// The input stream: the bytes of the document in a [`LocatingSlice`] (byte offsets for error
+/// reporting), wrapped in the parser [`State`], so the whole document and the collected warnings
+/// are reachable anywhere.
+///
+/// All that the parsers look for is ASCII, which is cheaper to find among bytes than among `char`s.
+/// What they return as text, [`text_of`] slices out of the document.
+type Input<'i> = Stateful<LocatingSlice<&'i [u8]>, State<'i>>;
 
 /// The ambient state threaded through the parser.
 #[derive(Debug)]
 struct State<'i> {
-    /// The whole document, for slicing out the raw content of captured elements.
+    /// The whole document as text, for slicing names, values and the raw content of captured
+    /// elements out of it.
     document: &'i str,
     /// Warnings about ignored content, handed back by [`parse_with_warnings`].
     warnings: Vec<Warning>,
@@ -947,7 +952,7 @@ fn ignorable<'i>(input: &mut Input<'i>) -> PResult<()> {
 
 /// What is left of the document.
 fn ahead<'i>(input: &mut Input<'i>) -> PResult<&'i [u8]> {
-    peek(rest.map(str::as_bytes)).parse_next(input)
+    peek(rest).parse_next(input)
 }
 
 /// An XML comment: `<!-- … -->`.
@@ -986,12 +991,12 @@ fn markup_body<'i>(input: &mut Input<'i>) -> PResult<()> {
     let mut bracket_depth = 0usize;
     loop {
         match any.parse_next(input)? {
-            quote @ ('"' | '\'') => {
+            quote @ (b'"' | b'\'') => {
                 (take_until(0.., quote), any).void().parse_next(input)?;
             }
-            '[' => bracket_depth += 1,
-            ']' => bracket_depth = bracket_depth.saturating_sub(1),
-            '>' if bracket_depth == 0 => return Ok(()),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'>' if bracket_depth == 0 => return Ok(()),
             _ => (),
         }
     }
@@ -999,21 +1004,21 @@ fn markup_body<'i>(input: &mut Input<'i>) -> PResult<()> {
 
 /// A run of character data between tags (carries no introspection data, so ignored).
 fn text<'i>(input: &mut Input<'i>) -> PResult<()> {
-    take_till(1.., '<').void().parse_next(input)
+    take_till(1.., b'<').void().parse_next(input)
 }
 
 /// A closing tag such as `</node>`, yielding the element name.
 fn closing_tag<'i>(input: &mut Input<'i>) -> PResult<&'i str> {
-    delimited("</", xml_name, (whitespace, '>')).parse_next(input)
+    delimited("</", xml_name, (whitespace, b'>')).parse_next(input)
 }
 
 /// A start tag such as `<arg name="foo" type="s">`, or the self-closing `<arg … />`, yielding
 /// the element name, its [`Attrs`] and whether it is self-closing.
 fn start_element<'i>(input: &mut Input<'i>) -> PResult<(&'i str, Attrs<'i>, bool)> {
-    let (name, span) = preceded('<', xml_name.with_span()).parse_next(input)?;
+    let (name, span) = preceded(b'<', xml_name.with_span()).parse_next(input)?;
     let pairs = attributes(input)?;
     let self_closing =
-        preceded(whitespace, alt(("/>".value(true), ">".value(false)))).parse_next(input)?;
+        preceded(whitespace, alt(("/>".value(true), b'>'.value(false)))).parse_next(input)?;
 
     Ok((
         name,
@@ -1142,7 +1147,7 @@ struct Attribute<'i> {
 /// `name="a"type="s"`.
 fn attribute<'i>(input: &mut Input<'i>) -> PResult<Attribute<'i>> {
     let (name, name_span) = preceded(whitespace1, xml_name.with_span()).parse_next(input)?;
-    (whitespace, '=', whitespace).parse_next(input)?;
+    (whitespace, b'=', whitespace).parse_next(input)?;
     let (value, value_offset) = quoted_value(input)?;
 
     Ok(Attribute {
@@ -1158,30 +1163,30 @@ fn attribute<'i>(input: &mut Input<'i>) -> PResult<Attribute<'i>> {
 /// Names are only tokenized here, not validated against the XML grammar: the parser only ever
 /// compares them against the fixed set of introspection names.
 fn xml_name<'i>(input: &mut Input<'i>) -> PResult<&'i str> {
-    take_while(1.., |c: char| {
-        !c.is_ascii_whitespace() && !matches!(c, '=' | '/' | '>' | '<')
-    })
+    text_of(take_till(1.., |b: u8| {
+        b.is_ascii_whitespace() || matches!(b, b'=' | b'/' | b'>' | b'<')
+    }))
     .parse_next(input)
 }
 
 /// A quoted attribute value, returning its raw (still escaped) contents and their byte offset.
 fn quoted_value<'i>(input: &mut Input<'i>) -> PResult<(&'i str, usize)> {
     alt((
-        delimited('"', take_until(0.., '"').with_span(), '"'),
-        delimited('\'', take_until(0.., '\'').with_span(), '\''),
+        delimited(b'"', text_of(take_until(0.., b'"')).with_span(), b'"'),
+        delimited(b'\'', text_of(take_until(0.., b'\'')).with_span(), b'\''),
     ))
     .map(|(value, span)| (value, span.start))
     .parse_next(input)
 }
 
 /// Optional run of XML whitespace.
-fn whitespace<'i>(input: &mut Input<'i>) -> PResult<&'i str> {
-    take_while(0.., |c: char| c.is_ascii_whitespace()).parse_next(input)
+fn whitespace<'i>(input: &mut Input<'i>) -> PResult<&'i [u8]> {
+    take_while(0.., |b: u8| b.is_ascii_whitespace()).parse_next(input)
 }
 
 /// At least one XML whitespace character.
-fn whitespace1<'i>(input: &mut Input<'i>) -> PResult<&'i str> {
-    take_while(1.., |c: char| c.is_ascii_whitespace()).parse_next(input)
+fn whitespace1<'i>(input: &mut Input<'i>) -> PResult<&'i [u8]> {
+    take_while(1.., |b: u8| b.is_ascii_whitespace()).parse_next(input)
 }
 
 /// Resolve entity and character references in an attribute value and normalize whitespace.
@@ -1257,6 +1262,22 @@ fn char_reference(entity: &str) -> std::result::Result<char, String> {
     code.and_then(char::from_u32)
         .filter(|c| is_xml_char(*c))
         .ok_or_else(invalid)
+}
+
+/// The part of the document that `parser` reads, as text.
+///
+/// Both of its ends must be character boundaries, as those next to ASCII characters are, or this
+/// panics.
+fn text_of<'i, O>(
+    parser: impl Parser<Input<'i>, O, ErrMode<ParseError>>,
+) -> impl Parser<Input<'i>, &'i str, ErrMode<ParseError>> {
+    let mut parser = parser.span();
+
+    move |input: &mut Input<'i>| {
+        let span = parser.parse_next(input)?;
+
+        Ok(&input.state.document[span])
+    }
 }
 
 /// Whether `c` is a valid XML 1.0 character (the `Char` production).
