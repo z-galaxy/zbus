@@ -655,11 +655,26 @@ fn error_position() {
 
 #[test]
 fn markup_errors() {
-    // An invalid reference is reported at its `&`.
+    // An invalid reference is reported at its `&`, and a missing closing tag where it should be.
     for (input, message, position) in [
         ("<node name='&foo;'/>", "invalid entity reference", 12),
         ("<node name='&amp'/>", "invalid entity reference", 12),
         ("<node name='&#0;'/>", "invalid character reference", 12),
+        ("<node></arg>", "expected `</node>`", 6),
+        (
+            "<node><interface name='a.b'></node>",
+            "expected `</interface>`",
+            28,
+        ),
+        // In an element that the parser skips.
+        (
+            "<node><interface name='a.b'><x><y></x></interface></node>",
+            "expected `</y>`",
+            34,
+        ),
+        ("<node><interface name='a.b'><x>", "expected `</x>`", 31),
+        ("<node></node x>", "expected `</node>`", 6),
+        ("<node>", "expected `</node>`", 6),
     ] {
         let Err(zbus_xml::Error::Xml(e)) = Node::try_from(input) else {
             panic!("expected an XML error for {input:?}");

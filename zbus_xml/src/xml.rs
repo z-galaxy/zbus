@@ -9,13 +9,14 @@
 //! comments, processing instructions, CDATA and foreign elements such as Telepathy's
 //! `<tp:docstring>`) is recognised only well enough to skip over it.
 
-use std::{borrow::Cow, collections::HashSet};
+use std::{borrow::Cow, collections::HashSet, iter};
 
 use winnow::{
     LocatingSlice, ModalResult, Parser,
     ascii::{Caseless, digit1, hex_digit1},
     combinator::{
-        alt, cut_err, delimited, dispatch, eof, opt, peek, preceded, repeat, seq, terminated,
+        alt, cond, cut_err, delimited, dispatch, eof, not, opt, peek, preceded, repeat, seq,
+        terminated,
     },
     error::{AddContext, ErrMode, FromExternalError, ParserError},
     stream::{Location, Offset, Stateful, Stream},
@@ -207,27 +208,16 @@ fn node<'i>(
 
     let mut open: Vec<(&'i str, Node<'i>)> = vec![(tag, root)];
     loop {
-        ignorable(input)?;
         let tag = open.last().expect("the root is popped only by returning").0;
-        if opt(eof).parse_next(input)?.is_some() {
-            return Err(error(format!("missing `</{tag}>`"), input));
-        }
-        if let Some(close) = opt(closing_tag).parse_next(input)? {
-            if close != tag {
-                return Err(error(
-                    format!("unexpected `</{close}>` while parsing `<{tag}>`"),
-                    input,
-                ));
-            }
+        let Some((child, child_attrs, child_self_closing)) = next_child(tag).parse_next(input)?
+        else {
             let (_, finished) = open.pop().expect("a close tag was just matched");
             match open.last_mut() {
                 Some((_, parent)) => parent.nodes.push(finished),
                 None => return Ok(finished),
             }
             continue;
-        }
-
-        let (child, child_attrs, child_self_closing) = start_element(input)?;
+        };
         match child {
             "interface" => {
                 let interface = interface(input, child, child_attrs, child_self_closing)?;
@@ -480,26 +470,20 @@ fn children<'i>(
     self_closing: bool,
     mut handle: impl FnMut(&mut Input<'i>, &'i str, Attrs<'i>, bool) -> PResult<()>,
 ) -> PResult<()> {
-    if self_closing {
-        return Ok(());
-    }
-    loop {
-        ignorable(input)?;
-        if opt(eof).parse_next(input)?.is_some() {
-            return Err(error(format!("missing `</{tag}>`"), input));
-        }
-        if let Some(close) = opt(closing_tag).parse_next(input)? {
-            if close != tag {
-                return Err(error(
-                    format!("unexpected `</{close}>` while parsing `<{tag}>`"),
-                    input,
-                ));
-            }
-            return Ok(());
-        }
+    let child = |input: &mut Input<'i>| {
         let (child, attrs, self_closing) = start_element(input)?;
-        handle(input, child, attrs, self_closing)?;
-    }
+
+        handle(input, child, attrs, self_closing)
+    };
+    let content = delimited(
+        ignorable,
+        repeat(0.., terminated(child, ignorable)),
+        cut_err(closing_tag(tag)),
+    );
+
+    cond(!self_closing, content)
+        .map(Option::unwrap_or_default)
+        .parse_next(input)
 }
 
 /// Skip an element that has no place in the introspection format, recording a warning.
@@ -561,27 +545,14 @@ fn skip_element<'i>(input: &mut Input<'i>, tag: &'i str, self_closing: bool) -> 
         return Ok(());
     }
     let mut open = vec![tag];
-    while let Some(&expected) = open.last() {
-        ignorable(input)?;
-        if opt(eof).parse_next(input)?.is_some() {
-            return Err(error(format!("missing `</{expected}>`"), input));
-        }
-        if let Some(close) = opt(closing_tag).parse_next(input)? {
-            if close != expected {
-                return Err(error(
-                    format!("unexpected `</{close}>` while parsing `<{expected}>`"),
-                    input,
-                ));
-            }
-            open.pop();
-            continue;
-        }
-        let (child, _, self_closing) = start_element(input)?;
-        if !self_closing {
-            if open.len() >= MAX_DEPTH {
+    while let Some(parent) = open.last() {
+        match next_child(parent).parse_next(input)? {
+            None => _ = open.pop(),
+            Some((_, _, true)) => (),
+            Some(_) if open.len() >= MAX_DEPTH => {
                 return Err(error("maximum element nesting depth exceeded", input));
             }
-            open.push(child);
+            Some((child, _, false)) => open.push(child),
         }
     }
 
@@ -890,6 +861,16 @@ fn member<'i>(
     }))
 }
 
+/// The start tag of the next child of the element `parent`, as [`start_element`] gives it, or
+/// `None` if the closing tag of `parent` comes next.
+fn next_child<'i>(
+    parent: &'i str,
+) -> impl Parser<Input<'i>, Option<(&'i str, Attrs<'i>, bool)>, ErrMode<ParseError>> {
+    let next = alt((start_element.map(Some), closing_tag(parent).map(|()| None)));
+
+    preceded(ignorable, cut_err(next))
+}
+
 /// Consume any content that carries no introspection data: whitespace and text, comments, CDATA
 /// sections, processing instructions and markup declarations. Stops at the next element boundary.
 fn ignorable<'i>(input: &mut Input<'i>) -> PResult<()> {
@@ -963,14 +944,17 @@ fn text<'i>(input: &mut Input<'i>) -> PResult<()> {
     take_till(1.., b'<').void().parse_next(input)
 }
 
-/// A closing tag such as `</node>`, yielding the element name.
-fn closing_tag<'i>(input: &mut Input<'i>) -> PResult<&'i str> {
-    delimited("</", xml_name, (whitespace, b'>')).parse_next(input)
+/// The closing tag of `element`, such as `</node>`.
+fn closing_tag<'i>(element: &'i str) -> impl Parser<Input<'i>, (), ErrMode<ParseError>> {
+    ("</", element, whitespace, b'>')
+        .void()
+        .context_with(move || iter::once(format!("expected `</{element}>`")))
 }
 
 /// A start tag such as `<arg name="foo" type="s">`, or the self-closing `<arg … />`, yielding
 /// the element name, its [`Attrs`] and whether it is self-closing.
 fn start_element<'i>(input: &mut Input<'i>) -> PResult<(&'i str, Attrs<'i>, bool)> {
+    let start = (b'<', not(b'/'));
     let attrs = seq! {Attrs {
         offset: offset,
         element: xml_name,
@@ -979,7 +963,7 @@ fn start_element<'i>(input: &mut Input<'i>) -> PResult<(&'i str, Attrs<'i>, bool
     }};
     let self_closing = alt(("/>".value(true), b'>'.value(false)));
 
-    preceded(b'<', (attrs, self_closing))
+    preceded(start, cut_err((attrs, self_closing)))
         .map(|(attrs, self_closing)| (attrs.element, attrs, self_closing))
         .parse_next(input)
 }
