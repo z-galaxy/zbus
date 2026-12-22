@@ -13,10 +13,10 @@ use std::{borrow::Cow, collections::HashSet};
 
 use winnow::{
     LocatingSlice, ModalResult, Parser,
-    combinator::{alt, cut_err, delimited, eof, opt, preceded, repeat},
+    combinator::{alt, cut_err, delimited, dispatch, eof, opt, peek, preceded, repeat},
     error::{ErrMode, ParserError},
     stream::{Location, Stateful},
-    token::{any, take_till, take_until, take_while},
+    token::{any, rest, take_till, take_until, take_while},
 };
 use zbus::{
     Signature, Str,
@@ -932,17 +932,22 @@ fn member<'i>(
 /// Consume any content that carries no introspection data: whitespace and text, comments, CDATA
 /// sections, processing instructions and markup declarations. Stops at the next element boundary.
 fn ignorable<'i>(input: &mut Input<'i>) -> PResult<()> {
-    repeat(
-        0..,
-        alt((
+    let part = dispatch! {ahead;
+        [b'<', b'!' | b'?', ..] => alt((
             comment,
             cdata,
             processing_instruction,
             markup_declaration,
-            text,
         )),
-    )
-    .parse_next(input)
+        _ => text,
+    };
+
+    repeat(0.., part).parse_next(input)
+}
+
+/// What is left of the document.
+fn ahead<'i>(input: &mut Input<'i>) -> PResult<&'i [u8]> {
+    peek(rest.map(str::as_bytes)).parse_next(input)
 }
 
 /// An XML comment: `<!-- … -->`.
