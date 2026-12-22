@@ -15,8 +15,7 @@ use winnow::{
     LocatingSlice, ModalResult, Parser,
     ascii::{Caseless, digit1, hex_digit1},
     combinator::{
-        alt, cond, cut_err, delimited, dispatch, eof, not, opt, peek, preceded, repeat, seq,
-        terminated,
+        alt, cond, cut_err, delimited, dispatch, not, opt, peek, preceded, repeat, seq, terminated,
     },
     error::{AddContext, ErrMode, FromExternalError, ParserError},
     stream::{Location, Offset, Stateful, Stream},
@@ -73,11 +72,8 @@ pub(crate) fn parse_with_warnings<'i>(document: &'i str) -> Result<(Node<'i>, Ve
 /// The root element's name is not checked, for compatibility with servers that don't name it
 /// `node` and with how previous (quick-xml-based) versions of this crate behaved.
 fn document_node<'i>(input: &mut Input<'i>) -> PResult<Node<'i>> {
-    ignorable(input)?;
-    if opt(eof).parse_next(input)?.is_some() {
-        return Err(error("missing root element", input));
-    }
-    let (tag, attrs, self_closing) = start_element(input)?;
+    let (tag, attrs, self_closing) =
+        preceded(ignorable, start_element.context("missing root element")).parse_next(input)?;
 
     node(input, tag, attrs, self_closing)
 }
@@ -896,6 +892,7 @@ fn ahead<'i>(input: &mut Input<'i>) -> PResult<&'i [u8]> {
 fn comment<'i>(input: &mut Input<'i>) -> PResult<()> {
     ("<!--", cut_err((take_until(0.., "-->"), "-->")))
         .void()
+        .context("unterminated comment")
         .parse_next(input)
 }
 
@@ -903,6 +900,7 @@ fn comment<'i>(input: &mut Input<'i>) -> PResult<()> {
 fn cdata<'i>(input: &mut Input<'i>) -> PResult<()> {
     ("<![CDATA[", cut_err((take_until(0.., "]]>"), "]]>")))
         .void()
+        .context("unterminated CDATA section")
         .parse_next(input)
 }
 
@@ -910,6 +908,7 @@ fn cdata<'i>(input: &mut Input<'i>) -> PResult<()> {
 fn processing_instruction<'i>(input: &mut Input<'i>) -> PResult<()> {
     ("<?", cut_err((take_until(0.., "?>"), "?>")))
         .void()
+        .context("unterminated processing instruction")
         .parse_next(input)
 }
 
@@ -917,7 +916,9 @@ fn processing_instruction<'i>(input: &mut Input<'i>) -> PResult<()> {
 ///
 /// Tried after [`comment`] and [`cdata`], which also open with `<!`.
 fn markup_declaration<'i>(input: &mut Input<'i>) -> PResult<()> {
-    preceded("<!", cut_err(markup_body)).parse_next(input)
+    preceded("<!", cut_err(markup_body))
+        .context("malformed markup declaration")
+        .parse_next(input)
 }
 
 /// The body of a markup declaration, up to and including the terminating `>`.
@@ -957,11 +958,11 @@ fn start_element<'i>(input: &mut Input<'i>) -> PResult<(&'i str, Attrs<'i>, bool
     let start = (b'<', not(b'/'));
     let attrs = seq! {Attrs {
         offset: offset,
-        element: xml_name,
+        element: xml_name.context("malformed start tag"),
         attributes: attributes,
         _: whitespace,
     }};
-    let self_closing = alt(("/>".value(true), b'>'.value(false)));
+    let self_closing = alt(("/>".value(true), b'>'.value(false))).context("malformed start tag");
 
     preceded(start, cut_err((attrs, self_closing)))
         .map(|(attrs, self_closing)| (attrs.element, attrs, self_closing))
@@ -1079,11 +1080,11 @@ fn attribute<'i>(input: &mut Input<'i>) -> PResult<Attribute<'i>> {
     let attribute = seq! {Attribute {
         offset: offset,
         name: xml_name,
-        _: (whitespace, b'=', whitespace),
-        value: attribute_value,
+        _: cut_err((whitespace, b'=', whitespace)),
+        value: cut_err(attribute_value),
     }};
 
-    preceded(whitespace1, attribute).parse_next(input)
+    preceded(whitespace1, attribute.context("malformed attribute")).parse_next(input)
 }
 
 /// The offset in the document of what comes next.

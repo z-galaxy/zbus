@@ -655,8 +655,18 @@ fn error_position() {
 
 #[test]
 fn markup_errors() {
-    // An invalid reference is reported at its `&`, and a missing closing tag where it should be.
+    // Errors in markup name what is wrong. Markup that is unterminated or out of place is reported
+    // at its opening delimiter, a malformed attribute at its name, and the rest at the first
+    // character that doesn't fit.
     for (input, message, position) in [
+        ("<node><!-- a comment", "unterminated comment", 6),
+        ("<node><![CDATA[ data", "unterminated CDATA section", 6),
+        ("<node><?pi data", "unterminated processing instruction", 6),
+        ("<!DOCTYPE node", "malformed markup declaration", 0),
+        ("< node/>", "malformed start tag", 1),
+        ("<node><", "malformed start tag", 7),
+        ("<node name='a' / >", "malformed start tag", 15),
+        ("<node name=a/>", "malformed attribute", 6),
         ("<node name='&foo;'/>", "invalid entity reference", 12),
         ("<node name='&amp'/>", "invalid entity reference", 12),
         ("<node name='&#0;'/>", "invalid character reference", 12),
@@ -675,6 +685,8 @@ fn markup_errors() {
         ("<node><interface name='a.b'><x>", "expected `</x>`", 31),
         ("<node></node x>", "expected `</node>`", 6),
         ("<node>", "expected `</node>`", 6),
+        ("</node>", "missing root element", 0),
+        (" ", "missing root element", 1),
     ] {
         let Err(zbus_xml::Error::Xml(e)) = Node::try_from(input) else {
             panic!("expected an XML error for {input:?}");
