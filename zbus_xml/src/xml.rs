@@ -1112,19 +1112,25 @@ fn offset<'i>(input: &mut Input<'i>) -> PResult<usize> {
 /// compares them against the fixed set of introspection names.
 fn xml_name<'i>(input: &mut Input<'i>) -> PResult<&'i str> {
     text_of(take_till(1.., |b: u8| {
-        b.is_ascii_whitespace() || matches!(b, b'=' | b'/' | b'>' | b'<')
+        is_whitespace(b) || matches!(b, b'=' | b'/' | b'>' | b'<')
     }))
     .parse_next(input)
 }
 
-/// Optional run of XML whitespace.
-fn whitespace<'i>(input: &mut Input<'i>) -> PResult<&'i [u8]> {
-    take_while(0.., |b: u8| b.is_ascii_whitespace()).parse_next(input)
+/// At least one XML whitespace character.
+fn whitespace1<'i>(input: &mut Input<'i>) -> PResult<()> {
+    // A second `take_while(…, is_whitespace)` would keep the compiler from inlining either.
+    (one_of(is_whitespace), whitespace).void().parse_next(input)
 }
 
-/// At least one XML whitespace character.
-fn whitespace1<'i>(input: &mut Input<'i>) -> PResult<&'i [u8]> {
-    take_while(1.., |b: u8| b.is_ascii_whitespace()).parse_next(input)
+/// Optional run of XML whitespace.
+fn whitespace<'i>(input: &mut Input<'i>) -> PResult<&'i [u8]> {
+    take_while(0.., is_whitespace).parse_next(input)
+}
+
+/// Whether `byte` is whitespace.
+fn is_whitespace(byte: u8) -> bool {
+    byte.is_ascii_whitespace()
 }
 
 /// The value of an attribute, in quotes: its references are resolved and its whitespace is
