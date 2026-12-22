@@ -13,7 +13,7 @@ use std::{borrow::Cow, collections::HashSet, iter};
 
 use winnow::{
     LocatingSlice, ModalResult, Parser,
-    ascii::{digit1, hex_digit1},
+    ascii::{Caseless, digit1, hex_digit1},
     combinator::{
         alt, cond, cut_err, delimited, dispatch, not, opt, peek, preceded, repeat, repeat_till,
         seq, terminated,
@@ -869,15 +869,10 @@ fn next_child<'i>(
 }
 
 /// Consume any content that carries no introspection data: whitespace and text, comments, CDATA
-/// sections, processing instructions and markup declarations. Stops at the next element boundary.
+/// sections, processing instructions and a doctype. Stops at the next element boundary.
 fn ignorable<'i>(input: &mut Input<'i>) -> PResult<()> {
     let part = dispatch! {ahead;
-        [b'<', b'!' | b'?', ..] => cut_err(alt((
-            comment,
-            cdata,
-            processing_instruction,
-            markup_declaration,
-        ))),
+        [b'<', b'!' | b'?', ..] => cut_err(alt((comment, cdata, processing_instruction, doctype))),
         _ => text,
     };
 
@@ -889,18 +884,16 @@ fn ahead<'i>(input: &mut Input<'i>) -> PResult<&'i [u8]> {
     peek(rest).parse_next(input)
 }
 
-/// A markup declaration such as `<!DOCTYPE …>`.
-///
-/// Tried after [`comment`] and [`cdata`], which also open with `<!`.
-fn markup_declaration<'i>(input: &mut Input<'i>) -> PResult<()> {
+/// A doctype, such as `<!DOCTYPE node PUBLIC "…" "…">`.
+fn doctype<'i>(input: &mut Input<'i>) -> PResult<()> {
     let part = alt((
         take_till(1.., (b'"', b'\'', b'[', b'>')).void(),
         quoted,
         internal_subset,
     ));
 
-    delimited("<!", repeat(0.., part), b'>')
-        .context("malformed markup declaration")
+    delimited(Caseless("<!DOCTYPE"), repeat(0.., part), b'>')
+        .context("malformed doctype")
         .parse_next(input)
 }
 

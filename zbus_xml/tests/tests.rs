@@ -165,6 +165,15 @@ fn doctype_with_quoted_literals() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn doctype_keyword_in_any_case() -> Result<(), Box<dyn Error>> {
+    // The keyword of a doctype is taken in any case, as in HTML's `<!doctype html>`.
+    let node = Node::try_from("<!doctype node><node name=\"/org/test\"/>")?;
+    assert_eq!(node.name(), Some("/org/test"));
+
+    Ok(())
+}
+
+#[test]
 fn doctype_with_internal_subset() -> Result<(), Box<dyn Error>> {
     // The internal subset of a doctype holds declarations, comments and processing instructions,
     // whose quotes and brackets are their own.
@@ -648,6 +657,9 @@ fn malformed_documents() {
         "<node name=\"a\" name=\"b\"/>",
         // Missing whitespace between attributes.
         "<node name=\"a\"name=\"b\"/>",
+        // A markup declaration other than a doctype, which may stand only in a doctype.
+        "<!ELEMENT node ANY><node/>",
+        "<node><!ELEMENT node ANY></node>",
         // A doctype with a bracket in its internal subset, where it may stand only in a literal, a
         // comment or a processing instruction.
         "<!DOCTYPE node [[ ]]><node/>",
@@ -713,12 +725,9 @@ fn markup_errors() {
         ("<node><!-- a comment", "unterminated comment", 6),
         ("<node><![CDATA[ data", "unterminated CDATA section", 6),
         ("<node><?pi data", "unterminated processing instruction", 6),
-        ("<!DOCTYPE node", "malformed markup declaration", 0),
-        (
-            "<!DOCTYPE node [ <!-- ] -->",
-            "malformed markup declaration",
-            0,
-        ),
+        ("<!DOCTYPE node", "malformed doctype", 0),
+        ("<!DOCTYPE node [ <!-- ] -->", "malformed doctype", 0),
+        ("<!ELEMENT node ANY><node/>", "malformed doctype", 0),
         ("< node/>", "malformed start tag", 1),
         ("<node><", "malformed start tag", 7),
         ("<node name='a' / >", "malformed start tag", 15),
