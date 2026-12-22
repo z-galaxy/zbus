@@ -165,6 +165,26 @@ fn doctype_with_quoted_literals() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn starts_of_closing_delimiters() -> Result<(), Box<dyn Error>> {
+    // Only the whole of its closing delimiter ends a comment, a CDATA section or a processing
+    // instruction, not a part of it, so none of the interfaces inside of these is read.
+    let input = r#"
+        <node>
+            <!-- - > -> <interface name="org.test.comment"/> -->
+            <![CDATA[ ] > ]> ]] > <interface name="org.test.cdata"/> ]]]>
+            <?pi ? > <interface name="org.test.pi"/> ??>
+            <interface name="org.test.testinterface"/>
+        </node>
+    "#;
+
+    let node = Node::try_from(input)?;
+    assert_eq!(node.interfaces().len(), 1);
+    assert_eq!(node.interfaces()[0].name(), "org.test.testinterface");
+
+    Ok(())
+}
+
+#[test]
 fn ignores_unknown_elements_and_text() -> Result<(), Box<dyn Error>> {
     // Documents in the wild carry foreign elements (with text content, CDATA and comments) that
     // must be skipped, e.g. Telepathy's `tp:docstring`.

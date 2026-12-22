@@ -15,7 +15,8 @@ use winnow::{
     LocatingSlice, ModalResult, Parser,
     ascii::{Caseless, digit1, hex_digit1},
     combinator::{
-        alt, cond, cut_err, delimited, dispatch, not, opt, peek, preceded, repeat, seq, terminated,
+        alt, cond, cut_err, delimited, dispatch, not, opt, peek, preceded, repeat, repeat_till,
+        seq, terminated,
     },
     error::{AddContext, ErrMode, FromExternalError, ParserError},
     stream::{Location, Offset, Stateful, Stream},
@@ -890,24 +891,21 @@ fn ahead<'i>(input: &mut Input<'i>) -> PResult<&'i [u8]> {
 
 /// An XML comment: `<!-- … -->`.
 fn comment<'i>(input: &mut Input<'i>) -> PResult<()> {
-    ("<!--", cut_err((take_until(0.., "-->"), "-->")))
-        .void()
+    enclosed("<!--", "-->")
         .context("unterminated comment")
         .parse_next(input)
 }
 
 /// A CDATA section: `<![CDATA[ … ]]>`.
 fn cdata<'i>(input: &mut Input<'i>) -> PResult<()> {
-    ("<![CDATA[", cut_err((take_until(0.., "]]>"), "]]>")))
-        .void()
+    enclosed("<![CDATA[", "]]>")
         .context("unterminated CDATA section")
         .parse_next(input)
 }
 
 /// A processing instruction, e. g. the `<?xml … ?>` declaration.
 fn processing_instruction<'i>(input: &mut Input<'i>) -> PResult<()> {
-    ("<?", cut_err((take_until(0.., "?>"), "?>")))
-        .void()
+    enclosed("<?", "?>")
         .context("unterminated processing instruction")
         .parse_next(input)
 }
@@ -938,6 +936,19 @@ fn markup_body<'i>(input: &mut Input<'i>) -> PResult<()> {
             _ => (),
         }
     }
+}
+
+/// What starts with `open` and ends with the first `close` after it.
+fn enclosed<'i>(
+    open: &'static str,
+    close: &'static str,
+) -> impl Parser<Input<'i>, (), ErrMode<ParseError>> {
+    // This goes from one first byte of `close` to the next, where `take_until` would compare
+    // `close` with what stands at every offset, which makes long comments slow to skip.
+    let first = close.as_bytes()[0];
+    let step = (any, take_while(0.., move |byte| byte != first));
+
+    preceded(open, cut_err(repeat_till(0.., step, close))).map(|((), _)| ())
 }
 
 /// A run of character data between tags (carries no introspection data, so ignored).
