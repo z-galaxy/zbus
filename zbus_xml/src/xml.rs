@@ -502,42 +502,6 @@ fn children<'i>(
     }
 }
 
-/// Skip an element whose start tag has been read, along with its whole subtree.
-///
-/// Iterative (tracking the open elements on a `Vec`) so that a deeply nested foreign element
-/// cannot exhaust the call stack.
-fn skip_element<'i>(input: &mut Input<'i>, tag: &'i str, self_closing: bool) -> PResult<()> {
-    if self_closing {
-        return Ok(());
-    }
-    let mut open = vec![tag];
-    while let Some(&expected) = open.last() {
-        ignorable(input)?;
-        if opt(eof).parse_next(input)?.is_some() {
-            return Err(error(format!("missing `</{expected}>`"), input));
-        }
-        if let Some(close) = opt(closing_tag).parse_next(input)? {
-            if close != expected {
-                return Err(error(
-                    format!("unexpected `</{close}>` while parsing `<{expected}>`"),
-                    input,
-                ));
-            }
-            open.pop();
-            continue;
-        }
-        let (child, _, self_closing) = start_element(input)?;
-        if !self_closing {
-            if open.len() >= MAX_DEPTH {
-                return Err(error("maximum element nesting depth exceeded", input));
-            }
-            open.push(child);
-        }
-    }
-
-    Ok(())
-}
-
 /// Skip an element that has no place in the introspection format, recording a warning.
 fn skip_unsupported<'i>(
     input: &mut Input<'i>,
@@ -577,26 +541,28 @@ fn capture_docstring<'i>(
     tag: &'i str,
     self_closing: bool,
 ) -> PResult<Option<Str<'i>>> {
-    if self_closing {
-        return Ok(None);
-    }
     let start = input.current_token_start();
-    let end = skip_to_close(input, tag)?;
-    let content = input.state.document[start..end].trim();
+    skip_element(input, tag, self_closing)?;
+    let element = &input.state.document[start..input.current_token_start()];
+    // The closing tag starts at the last `</`: nothing in the tag itself can hold another.
+    let content = element
+        .rsplit_once("</")
+        .map_or("", |(content, _)| content.trim());
 
     Ok((!content.is_empty()).then(|| Str::from(content)))
 }
 
-/// Consume an element's subtree, returning the byte offset of the `<` of its matching closing
-/// tag. The `tag`'s (non-self-closing) start tag has already been read.
+/// Skip an element whose start tag has been read, along with its whole subtree.
 ///
-/// Iterative, like [`skip_element`], so deeply nested content cannot exhaust the call stack.
-fn skip_to_close<'i>(input: &mut Input<'i>, tag: &'i str) -> PResult<usize> {
+/// Iterative (tracking the open elements on a `Vec`) so that a deeply nested foreign element
+/// cannot exhaust the call stack.
+fn skip_element<'i>(input: &mut Input<'i>, tag: &'i str, self_closing: bool) -> PResult<()> {
+    if self_closing {
+        return Ok(());
+    }
     let mut open = vec![tag];
-    loop {
+    while let Some(&expected) = open.last() {
         ignorable(input)?;
-        let here = input.current_token_start();
-        let expected = *open.last().expect("non-empty until returning");
         if opt(eof).parse_next(input)?.is_some() {
             return Err(error(format!("missing `</{expected}>`"), input));
         }
@@ -608,9 +574,6 @@ fn skip_to_close<'i>(input: &mut Input<'i>, tag: &'i str) -> PResult<usize> {
                 ));
             }
             open.pop();
-            if open.is_empty() {
-                return Ok(here);
-            }
             continue;
         }
         let (child, _, self_closing) = start_element(input)?;
@@ -621,6 +584,8 @@ fn skip_to_close<'i>(input: &mut Input<'i>, tag: &'i str) -> PResult<usize> {
             open.push(child);
         }
     }
+
+    Ok(())
 }
 
 /// The part of an element or attribute name after the namespace prefix, if any.
