@@ -1,3 +1,4 @@
+use serde::de::IgnoredAny;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -253,6 +254,9 @@ fn assert_same(bytes: &[u8]) {
         // its features has it, the parser takes the maybe type of GVariant in the signature of the
         // body, which decoding through serde rejects.
         (Ok(_), Err(e)) if e == crate::wire::dbus::maybe_not_in_dbus() => (),
+        // Decoding a header through serde counts the structure of the header as a level of nesting,
+        // where the parser starts from the array of the fields.
+        (Ok(_), Err(Error::MaxDepthExceeded(_))) if !too_deep_alone(bytes, endian) => (),
         (parsed, decoded) => panic!("{bytes:?}: parsed: {parsed:?}, decoded: {decoded:?}"),
     }
 }
@@ -289,6 +293,18 @@ fn canonical_fields(bytes: &[u8], endian: Endian) -> bool {
     }
 
     true
+}
+
+/// Whether the fields of the header in `bytes` nest too deep for decoding them through serde on
+/// their own, without the structure of the header around them.
+fn too_deep_alone(bytes: &[u8], endian: Endian) -> bool {
+    let end = MIN_MESSAGE_SIZE + endian.read_u32(&bytes[MIN_MESSAGE_SIZE - 4..]) as usize;
+    let data = Data::new(&bytes[..end], Context::new(endian, 0));
+    let fields = data
+        .slice(MIN_MESSAGE_SIZE - 4..)
+        .deserialize_for_signature::<_, Vec<(u8, IgnoredAny)>>("a(yv)");
+
+    matches!(fields, Err(Error::MaxDepthExceeded(_)))
 }
 
 fn assert_eq_headers(parsed: &Header<'_>, decoded: &Header<'_>, bytes: &[u8]) {

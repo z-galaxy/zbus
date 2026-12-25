@@ -1,5 +1,6 @@
 #![no_main]
 
+use serde::de::IgnoredAny;
 use zbus::{
     Message,
     message::{Header, Type},
@@ -72,6 +73,9 @@ fn check(data: &[u8], endian: Endian) {
         }
         (Err(_), Err(_)) => return,
         (Err(_), Ok((decoded, len))) if !whole(&decoded, len, data, endian) => return,
+        // Decoding a header through serde counts the structure of the header as a level of nesting,
+        // where the parser starts from the array of the fields.
+        (Ok(_), Err(zbus::Error::MaxDepthExceeded(_))) if !too_deep_alone(data, endian) => return,
         (received, decoded) => panic!(
             "decoded as a message: {:?}, as a header: {:?}",
             received.map(|_| ()),
@@ -190,6 +194,18 @@ fn canonical_fields(data: &[u8], endian: Endian) -> bool {
     }
 
     true
+}
+
+/// Whether the fields of the header at the start of `data` nest too deep for decoding them through
+/// serde on their own, without the structure of the header around them.
+fn too_deep_alone(data: &[u8], endian: Endian) -> bool {
+    let end = FIELDS_LEN.end + endian.read_u32(&data[FIELDS_LEN]) as usize;
+    let data = Data::new(&data[..end], Context::new(endian, 0));
+    let fields = data
+        .slice(FIELDS_LEN.start..)
+        .deserialize_for_signature::<_, Vec<(u8, IgnoredAny)>>("a(yv)");
+
+    matches!(fields, Err(zbus::Error::MaxDepthExceeded(_)))
 }
 
 /// Where the length of the body lies in a message.
