@@ -1,6 +1,6 @@
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
-    de::{Error, SeqAccess, Visitor},
+    de::{Error, SeqAccess, Unexpected, Visitor},
     ser::{SerializeSeq, SerializeStruct},
 };
 use std::{borrow::Cow, num::NonZeroU32};
@@ -185,6 +185,12 @@ impl<'de> Visitor<'de> for FieldVisitor {
             .next_element::<FieldCode>()?
             .ok_or_else(|| V::Error::invalid_length(0, &self))?;
         let field = match code {
+            FieldCode::Invalid => {
+                return Err(V::Error::invalid_value(
+                    Unexpected::Unsigned(0),
+                    &"the code of a header field",
+                ));
+            }
             FieldCode::Path => value(&mut visitor)?.map(Field::Path),
             FieldCode::Interface => value(&mut visitor)?.map(Field::Interface),
             FieldCode::Member => value(&mut visitor)?.map(Field::Member),

@@ -173,8 +173,8 @@ impl Accumulate<Field> for QuickFields {
     }
 }
 
-/// The bit of [`QuickFields::codes`] that tells a field came more than once, which no field code
-/// takes, as they start at 1.
+/// The bit of [`QuickFields::codes`] that tells a field came more than once, which no field takes,
+/// as none has code 0.
 const REPEATED: u16 = 1;
 
 /// A header field, as the parser finds it.

@@ -94,6 +94,14 @@ fn decoding_fields_in_a_self_describing_format() {
 }
 
 #[test]
+fn invalid_code() {
+    // Code 0 isn't a valid one, so a field that has it makes the header invalid.
+    let bytes = raw_header(&[0, 1, b's', 0, 1, 0, 0, 0, b'a', 0]);
+    assert_eq!(parse(&bytes).unwrap_err(), Error::InvalidField);
+    assert_same(&bytes);
+}
+
+#[test]
 fn unknown_fields() {
     // The specification asks for a field with an unknown code to be ignored, but decoding a
     // header through serde rejects it, and so does the parser.

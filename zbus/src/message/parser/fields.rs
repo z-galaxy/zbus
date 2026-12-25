@@ -58,7 +58,7 @@ fn field<O: ByteOrder>(input: &mut Input<'_>) -> PResult<Field> {
         (SENDER, b's') => name::<O, _>(names::validate_unique_name).map(Field::Sender),
         (SIGNATURE, b'g') => body_signature,
         (UNIX_FDS, b'u') => O::u32.map(Field::UnixFds),
-        _ => unknown,
+        _ => invalid,
     }
     .parse_next(input)
 }
@@ -149,8 +149,9 @@ fn nul_terminated<'i>(input: &mut Input<'i>, len: usize) -> PResult<(FieldPos, &
     }
 }
 
-/// A field whose code is unknown, or whose value is of another type than its code calls for.
-fn unknown(_input: &mut Input<'_>) -> PResult<Field> {
+/// A field whose code is invalid or unknown, or whose value is of another type than its code calls
+/// for.
+fn invalid(_input: &mut Input<'_>) -> PResult<Field> {
     Err(ParseError::Field)
 }
 

@@ -14,6 +14,8 @@ use crate::Type;
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Deserialize_repr, PartialEq, Eq, Serialize_repr, Type)]
 pub(crate) enum FieldCode {
+    /// Not a valid code: a field that has it is an error.
+    Invalid = 0,
     /// Code for [`Field::Path`](enum.Field.html#variant.Path).
     Path = 1,
     /// Code for [`Field::Interface`](enum.Field.html#variant.Interface).
