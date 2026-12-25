@@ -255,20 +255,20 @@ impl<'de, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> de::Deserializer<'de>
         #[cfg(feature = "option-as-array")]
         {
             // This takes care of parsing all the padding and getting the byte length.
-            let ad = ArrayDeserializer::new(self)?;
-            let len = ad.len;
-            let array_signature = ad.array_signature;
-            let container_depths = ad.container_depths;
+            let mut ad = ArrayDeserializer::new(self)?;
 
-            let v = if len == 0 {
+            let v = if ad.len == 0 {
                 visitor.visit_none()
             } else {
-                visitor.visit_some(&mut *self)
-            };
-            self.0.container_depths = container_depths;
-            self.0.signature = array_signature;
+                visitor.visit_some(&mut *ad.de)
+            }?;
+            // The value has to take up the whole array.
+            if !ad.done() {
+                return Err(Error::ExcessData);
+            }
+            ad.end();
 
-            v
+            Ok(v)
         }
 
         #[cfg(not(feature = "option-as-array"))]
