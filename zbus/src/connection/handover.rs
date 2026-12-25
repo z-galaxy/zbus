@@ -4002,7 +4002,7 @@ mod tests {
             // The making of the stream is given up on once the bus took the call that adds its
             // rule, which it never answers.
             {
-                let mut making = Box::pin(MessageStream::for_match_rule(signals(), &conn, None));
+                let mut making = pin!(MessageStream::for_match_rule(signals(), &conn, None));
                 let futures_util::future::Either::Right((added, _)) =
                     futures_util::future::select(making.as_mut(), bus.next()).await
                 else {
