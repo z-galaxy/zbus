@@ -1,11 +1,12 @@
 //! The header fields: an array of `(code, variant)` structures, whose code tells the one type that
-//! the variant can hold.
+//! the variant can hold, except for codes that the parser doesn't know, whose variants can hold
+//! any type and are validated for wire well-formedness without being decoded or stored.
 
 use std::num::NonZeroU32;
 
 use winnow::{
     Parser,
-    combinator::{dispatch, eof, preceded, repeat_till},
+    combinator::{dispatch, eof, repeat_till},
     stream::{Location, Stream},
     token::{any, take},
 };
@@ -15,16 +16,48 @@ use zbus_utils::{
 };
 
 use super::{
-    ByteOrder, Input, PResult, ParseError, QuickFields,
+    ByteOrder, Input, PResult, ParseError, QuickFields, body,
     quick_fields::{Field, FieldPos},
 };
 use crate::{Signature, message::FieldCode};
 
 /// The header fields, up to the end of `input`, which is where the fields end.
 pub(super) fn fields<O: ByteOrder>(input: &mut Input<'_>) -> PResult<QuickFields> {
-    repeat_till(0.., preceded(padding, field::<O>), eof)
+    repeat_till(0.., padded_field::<O>, eof)
         .map(|(fields, _)| fields)
         .parse_next(input)
+}
+
+/// A field, and the padding before it. A field whose code is beyond those that the parser knows
+/// has its variant validated and is then ignored, as the specification asks.
+#[inline(always)]
+fn padded_field<O: ByteOrder>(input: &mut Input<'_>) -> PResult<Field> {
+    padding(input)?;
+    if input.peek_token().is_some_and(|code| code > UNIX_FDS) {
+        return unknown_field::<O>(input);
+    }
+
+    field::<O>(input)
+}
+
+/// A field whose code the parser doesn't know: the code followed by a variant of any type,
+/// validated for wire well-formedness and then ignored rather than decoded or stored in
+/// `QuickFields`.
+// `padded_field` is `#[inline(always)]` inside `fields`, which loops over every header field of
+// every parsed D-Bus message. Standard messages only carry known header field codes
+// (`<= UNIX_FDS`), whereas unknown codes must validate an arbitrary D-Bus variant payload via
+// `body::field_variant`, which pulls in the general body validator rather than the small
+// fixed-type parsers in `field`. `#[cold]` hints to the compiler that unknown field codes are
+// unlikely so branch layout favors known headers, and `#[inline(never)]` prevents the body
+// validator from being inlined into `padded_field` and the `fields` loop, keeping the hot
+// known-field path compact for the instruction cache.
+#[cold]
+#[inline(never)]
+fn unknown_field<O: ByteOrder>(input: &mut Input<'_>) -> PResult<Field> {
+    any(input)?;
+    body::field_variant::<O>(input).map_err(|_| ParseError::Field)?;
+
+    Ok(Field::Unknown)
 }
 
 /// The padding before a field, up to the next 8-byte boundary from the start of the message, all of
@@ -42,7 +75,8 @@ fn padding(input: &mut Input<'_>) -> PResult<()> {
         .parse_next(input)
 }
 
-/// A header field: its code and the signature of the variant that holds its value, then the value.
+/// A header field, but for one of a code that the parser doesn't know: its code and the signature
+/// of the variant that holds its value, then the value.
 ///
 /// A field starts on an 8-byte boundary, and its code and the signature of its variant take 4
 /// bytes, so a `u32` value, or the length of a string, needs no padding before it.
@@ -58,13 +92,13 @@ fn field<O: ByteOrder>(input: &mut Input<'_>) -> PResult<Field> {
         (SENDER, b's') => name::<O, _>(names::validate_unique_name).map(Field::Sender),
         (SIGNATURE, b'g') => body_signature,
         (UNIX_FDS, b'u') => O::u32.map(Field::UnixFds),
-        _ => unknown,
+        _ => invalid,
     }
     .parse_next(input)
 }
 
-/// The signature of the variant that holds the value of a field, which is a single type for every
-/// field: the code of that type.
+/// The signature of the variant that holds the value of a known field, which is a single type for
+/// each of them: the code of that type.
 #[inline(always)]
 fn variant_signature(input: &mut Input<'_>) -> PResult<u8> {
     take(3usize)
@@ -149,8 +183,8 @@ fn nul_terminated<'i>(input: &mut Input<'i>, len: usize) -> PResult<(FieldPos, &
     }
 }
 
-/// A field whose code is unknown, or whose value is of another type than its code calls for.
-fn unknown(_input: &mut Input<'_>) -> PResult<Field> {
+/// A field of code 0, or of a known code whose value is of another type than the code calls for.
+fn invalid(_input: &mut Input<'_>) -> PResult<Field> {
     Err(ParseError::Field)
 }
 

@@ -5,10 +5,10 @@ use std::{
 };
 use test_log::test;
 
-use super::parse;
+use super::{parse, validate_body};
 use crate::{
-    Error, Signature, Variant,
-    message::{Fields, Header, Message, PrimaryHeader, Type, header::MIN_MESSAGE_SIZE},
+    Error, ObjectPath, Signature, Variant,
+    message::{FieldCode, Fields, Header, Message, PrimaryHeader, Type, header::MIN_MESSAGE_SIZE},
     names::{BusName, UniqueName, WellKnownName},
     wire::{
         BE, Endian, LE, MAX_ARRAY_LEN,
@@ -96,10 +96,57 @@ fn decoding_fields_in_a_self_describing_format() {
 
 #[test]
 fn unknown_fields() {
-    // The specification asks for a field with an unknown code to be ignored, but decoding a
-    // header through serde rejects it, and so does the parser.
-    let bytes = raw_header(&[10, 1, b's', 0, 1, 0, 0, 0, b'a', 0]);
-    assert_eq!(parse(&bytes).unwrap_err(), Error::InvalidField);
+    // The specification asks for a field whose code it doesn't define to be ignored, which the
+    // parser does once it checks the variant of the field, as decoding a header through serde does
+    // without the check. A code may come more than once, and the fields after it are read.
+    // `headers` has more such fields, of other types.
+    let bytes = raw_header(&[
+        10, 1, b's', 0, 1, 0, 0, 0, b'a', 0, 0, 0, 0, 0, 0, 0, //
+        10, 1, b'u', 0, 7, 0, 0, 0, //
+        3, 1, b's', 0, 4, 0, 0, 0, b'P', b'i', b'n', b'g', 0,
+    ]);
+    assert_eq!(header(&bytes).member().unwrap(), "Ping");
+    assert_same(&bytes);
+
+    // The parser doesn't look up the file descriptor of a handle in a field that it ignores, which
+    // decoding through serde does. A handle isn't a type but on Unix.
+    let bytes = raw_header(&[10, 1, b'h', 0, 0, 0, 0, 0]);
+    if cfg!(unix) {
+        parse(&bytes).unwrap();
+    } else {
+        assert_eq!(parse(&bytes).unwrap_err(), Error::InvalidField);
+    }
+    assert_same(&bytes);
+
+    // A field whose variants nest as deep as the parser goes, which is a level too deep for
+    // decoding a header through serde, as it counts the structure of the header as one, and a field
+    // a level deeper.
+    for (variants, parsed) in [(61, true), (62, false)] {
+        let mut field = vec![10];
+        field.extend([1, b'v', 0].repeat(variants));
+        field.extend([1, b'y', 0, 7]);
+        let bytes = raw_header(&field);
+        assert_eq!(parse(&bytes).is_ok(), parsed, "{variants}");
+        assert_same(&bytes);
+    }
+
+    for fields in [
+        // A string that a 0 doesn't end, an object path that isn't one, and the signature of two
+        // types, in a variant, which decoding through serde doesn't check.
+        &[10, 1, b's', 0, 1, 0, 0, 0, b'a', b'b'][..],
+        &[10, 1, b'o', 0, 1, 0, 0, 0, b'a', 0],
+        &[10, 2, b'u', b'u', 0, 0, 0, 0, 7, 0, 0, 0, 7, 0, 0, 0],
+        // Code 0, which the specification reserves.
+        &[0, 1, b's', 0, 1, 0, 0, 0, b'a', 0],
+    ] {
+        let bytes = raw_header(fields);
+        assert_eq!(
+            parse(&bytes).unwrap_err(),
+            Error::InvalidField,
+            "{fields:?}"
+        );
+        assert_same(&bytes);
+    }
 }
 
 #[test]
@@ -247,13 +294,16 @@ fn assert_same(bytes: &[u8]) {
             assert_eq_headers(&Header::new(primary, fields), &decoded, bytes);
         }
         (Err(_), Err(_)) => (),
-        // Decoding through serde doesn't check that strings end with a 0, nor that no field comes
-        // twice.
+        // Decoding through serde doesn't check that strings end with a 0, nor that no known field
+        // comes twice, nor that the variant of a field that it ignores is a valid one of its type.
         (Err(Error::InvalidField), Ok(_)) if !canonical_fields(bytes, endian) => (),
         // Where zbus_utils is built for GVariant as well, as building the whole workspace with all
         // its features has it, the parser takes the maybe type of GVariant in the signature of the
         // body, which decoding through serde rejects.
         (Ok(_), Err(e)) if e == crate::wire::dbus::maybe_not_in_dbus() => (),
+        // Decoding through serde looks up the file descriptor of a handle in a field that it
+        // ignores, which the parser doesn't, and `bytes` come with none.
+        (Ok(_), Err(Error::UnknownFd)) => (),
         // Decoding a header through serde counts the structure of the header as a level of nesting,
         // where the parser starts from the array of the fields.
         (Ok(_), Err(Error::MaxDepthExceeded(_))) if !too_deep_alone(bytes, endian) => (),
@@ -261,38 +311,30 @@ fn assert_same(bytes: &[u8]) {
     }
 }
 
-/// Whether the fields of the header in `bytes`, which decodes through serde, end each of their
-/// strings and signatures with a 0, none of them coming twice, which decoding through serde doesn't
-/// check.
+/// Whether the fields of the header in `bytes`, which decodes through serde, are what the parser
+/// takes beyond what decoding through serde checks: values that the validator of bodies takes, of
+/// which a 0 ends each string and signature, and in which the variant of each field is a valid one
+/// of its type, with no known field coming twice.
 fn canonical_fields(bytes: &[u8], endian: Endian) -> bool {
     let end = MIN_MESSAGE_SIZE + endian.read_u32(&bytes[MIN_MESSAGE_SIZE - 4..]) as usize;
-    let byte = |i: usize| bytes.get(i).copied();
-    let mut codes = HashSet::new();
-    let mut field = MIN_MESSAGE_SIZE;
-    while field < end {
-        // A field starts with its code, and the signature of its value: 1 type, and a 0. Its
-        // value comes next, on a 4-byte boundary, as the field starts on an 8-byte one.
-        let value = field + 4;
-        let value_end = match byte(field + 2) {
-            Some(b'u') => value + 4,
-            Some(b'g') => match byte(value) {
-                Some(len) => value + 1 + len as usize + 1,
-                None => return false,
-            },
-            _ => match bytes.get(value..value + 4) {
-                Some(len) => value + 4 + endian.read_u32(len) as usize + 1,
-                None => return false,
-            },
-        };
-        let ends_with_0 = byte(field + 3) == Some(0)
-            && (byte(field + 2) == Some(b'u') || byte(value_end - 1) == Some(0));
-        if !codes.insert(byte(field)) || !ends_with_0 {
-            return false;
-        }
-        field = value_end.next_multiple_of(8);
+    // From the serial number on, which starts on an 8-byte boundary as a body does, the header is a
+    // `u` and an `a(yv)`. Rather than look up the file descriptors of the handles in the fields
+    // that it ignores, the parser checks them against `u32::MAX`, and the known fields hold none.
+    let fields = &bytes[MIN_MESSAGE_SIZE - 8..end];
+    if validate_body(fields, b"ua(yv)", endian.into(), u32::MAX).is_err() {
+        return false;
     }
+    let data = Data::new(fields, Context::new(endian, 0));
+    let Ok(((_, fields), _)) =
+        data.deserialize_for_signature::<_, (u32, Vec<(u8, IgnoredAny)>)>("(ua(yv))")
+    else {
+        return false;
+    };
+    let mut codes = HashSet::new();
 
-    true
+    fields
+        .iter()
+        .all(|(code, _)| *code > FieldCode::UnixFDs as u8 || codes.insert(*code))
 }
 
 /// Whether the fields of the header in `bytes` nest too deep for decoding them through serde on
@@ -434,6 +476,33 @@ fn headers() -> Vec<Vec<u8>> {
         let header = Header::new(primary, fields);
         let ctxt = Context::new(endian, 0);
         headers.push(to_bytes(ctxt, &header).unwrap().bytes().to_vec());
+
+        // Fields whose codes the parser doesn't know, of other types than those of the known
+        // ones, among known fields, and one of the codes twice. None of them holds a handle, whose
+        // file descriptor decoding through serde would look up.
+        let fields = vec![
+            (10, Variant::from((7u32, vec!["x"]))),
+            (
+                FieldCode::Path as u8,
+                Variant::from(ObjectPath::try_from("/org/zbus/Test").unwrap()),
+            ),
+            (0x80, Variant::Variant(Box::new(Variant::from(7u32)))),
+            (FieldCode::Member as u8, Variant::from("Ping")),
+            (
+                0xff,
+                Variant::from(HashMap::from([("Answer", Variant::from(42u32))])),
+            ),
+            (10, Variant::from(vec![1u8, 2, 3])),
+        ];
+        // The primary header up to the serial number, which starts on an 8-byte boundary, with
+        // the fields after it, as a structure does.
+        let sig = match endian {
+            Endian::Little => b'l',
+            Endian::Big => b'B',
+        };
+        let mut bytes = vec![sig, 1, 0, 1, 0, 0, 0, 0];
+        bytes.extend(to_bytes(ctxt, &(1u32, fields)).unwrap().bytes());
+        headers.push(bytes);
     }
 
     headers

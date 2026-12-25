@@ -1,5 +1,7 @@
 #![no_main]
 
+use std::collections::HashSet;
+
 use serde::de::IgnoredAny;
 use zbus::{
     Message,
@@ -73,6 +75,9 @@ fn check(data: &[u8], endian: Endian) {
         }
         (Err(_), Err(_)) => return,
         (Err(_), Ok((decoded, len))) if !whole(&decoded, len, data, endian) => return,
+        // Decoding through serde looks up the file descriptor of a handle in a field that it
+        // ignores, which the parser doesn't, and `data` comes with none.
+        (Ok(_), Err(zbus::Error::UnknownFd)) => return,
         // Decoding a header through serde counts the structure of the header as a level of nesting,
         // where the parser starts from the array of the fields.
         (Ok(_), Err(zbus::Error::MaxDepthExceeded(_))) if !too_deep_alone(data, endian) => return,
@@ -136,9 +141,10 @@ fn check(data: &[u8], endian: Endian) {
 /// Whether a message whose header, `len` bytes long, decodes to `header` from the start of `data`,
 /// in byte order `endian`, is whole, as a received message has to be beyond what decoding a header
 /// through serde checks of its fields: of the only version of the protocol, with the fields that
-/// its type requires, none of which comes twice, with a 0 that ends each string and signature in
-/// them, with padding of 0s after its header, with a body that ends where `data` does, and with the
-/// file descriptors that its header says it brought, of which `data` has none.
+/// its type requires, none of the known ones coming twice, with a 0 that ends each string and
+/// signature in them, with a valid value of its type in the variant of each field that the parser
+/// ignores, with padding of 0s after its header, with a body that ends where `data` does, and with
+/// the file descriptors that its header says it brought, of which `data` has none.
 fn whole(header: &Header<'_>, len: usize, data: &[u8], endian: Endian) -> bool {
     let required = match header.message_type() {
         Type::MethodCall => header.path().is_some() && header.member().is_some(),
@@ -163,37 +169,48 @@ fn whole(header: &Header<'_>, len: usize, data: &[u8], endian: Endian) -> bool {
         && fds
 }
 
-/// Whether the fields of the header at the start of `data`, which decodes through serde, end each
-/// of their strings and signatures with a 0, none of them coming twice.
+/// Whether the fields of the header at the start of `data`, which decodes through serde, are what
+/// the parser takes beyond what decoding through serde checks: values that the validator of bodies
+/// takes, of which a 0 ends each string and signature, and in which the variant of each field is a
+/// valid one of its type, with no known field coming twice.
 fn canonical_fields(data: &[u8], endian: Endian) -> bool {
     let end = FIELDS_LEN.end + endian.read_u32(&data[FIELDS_LEN]) as usize;
-    let byte = |i: usize| data.get(i).copied();
-    let mut codes = std::collections::HashSet::new();
-    let mut field = FIELDS_LEN.end;
-    while field < end {
-        // A field starts with its code, and the signature of its value: 1 type, and a 0. Its value
-        // comes next, on a 4-byte boundary, as the field starts on an 8-byte one.
-        let value = field + 4;
-        let value_end = match byte(field + 2) {
-            Some(b'u') => value + 4,
-            Some(b'g') => match byte(value) {
-                Some(len) => value + 1 + len as usize + 1,
-                None => return false,
-            },
-            _ => match data.get(value..value + 4) {
-                Some(len) => value + 4 + endian.read_u32(len) as usize + 1,
-                None => return false,
-            },
-        };
-        let ends_with_0 = byte(field + 3) == Some(0)
-            && (byte(field + 2) == Some(b'u') || byte(value_end - 1) == Some(0));
-        if !codes.insert(byte(field)) || !ends_with_0 {
-            return false;
-        }
-        field = value_end.next_multiple_of(8);
+    // From the serial number on, which starts on an 8-byte boundary as a body does, the header is a
+    // `u` and an `a(yv)`.
+    let fields = &data[SERIAL_START..end];
+    let signature = zbus::Signature::try_from("ua(yv)").unwrap();
+    // The message brings no file descriptors, so a handle makes it invalid here, where the parser
+    // takes one in a field that it ignores. That's never asked, as decoding a header through serde
+    // fails first on such a field, as it looks up the file descriptor, on Unix, and on the other
+    // platforms, where a handle isn't a type, the parser rejects it too.
+    // SAFETY: The body carries no file descriptors, and is checked before it's deserialized.
+    let Ok(msg) = (unsafe {
+        Message::signal("/org/zbus/Test", "org.zbus.Test", "Test")
+            .endian(endian)
+            .build_raw_body(
+                fields,
+                &signature,
+                #[cfg(unix)]
+                vec![],
+            )
+    }) else {
+        return false;
+    };
+    let body = msg.body();
+    if body.validate().is_err() {
+        return false;
     }
+    let Ok(((_, fields), _)) = body
+        .data()
+        .deserialize_for_signature::<_, (u32, Vec<(u8, IgnoredAny)>)>("(ua(yv))")
+    else {
+        return false;
+    };
+    let mut codes = HashSet::new();
 
-    true
+    fields
+        .iter()
+        .all(|(code, _)| *code > UNIX_FDS || codes.insert(*code))
 }
 
 /// Whether the fields of the header at the start of `data` nest too deep for decoding them through
@@ -207,6 +224,12 @@ fn too_deep_alone(data: &[u8], endian: Endian) -> bool {
 
     matches!(fields, Err(zbus::Error::MaxDepthExceeded(_)))
 }
+
+/// Where the serial number lies in a message, on an 8-byte boundary.
+const SERIAL_START: usize = 8;
+
+/// The code of the last field that zbus knows (`FieldCode::UnixFDs`, which is `pub(crate)`).
+const UNIX_FDS: u8 = 9;
 
 /// Where the length of the body lies in a message.
 const BODY_LEN: std::ops::Range<usize> = 4..8;

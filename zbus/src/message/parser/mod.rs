@@ -3,19 +3,21 @@
 //! The header of a D-Bus message is a primary header of a fixed size, then the length of an array
 //! of header fields, and the fields. Each field is a `(code, variant)` structure, whose code tells
 //! which field it is, and so the one type that its variant can hold: an object path, a string, a
-//! signature or a `u32`. That leaves the header simple enough to go through with a parser of its
-//! own, in a single pass, checking each field once as it goes, and [`QuickFields`] keeps where
-//! each string field lies in the message, so that the header can be read again without checking
-//! its fields again.
+//! signature or a `u32`. A field whose code the specification doesn't define yet is ignored, as it
+//! asks, but for a check of its variant, which can hold any value. That leaves the header simple
+//! enough to go through with a parser of its own, in a single pass, checking each field once as it
+//! goes, and [`QuickFields`] keeps where each string field lies in the message, so that the header
+//! can be read again without checking its fields again.
 //!
 //! It accepts the headers that decoding a [`Header`](super::Header) through serde does, but for
 //! those that libdbus rejects as well: one with a string or a signature that a 0 doesn't end, or
-//! with a field that comes more than once, which serde takes the last value of. It also rejects one
-//! that runs past the end of its bytes, which serde takes if all that's missing is the byte that
-//! ends its last string. Like serde, it rejects a field with an unknown code, rather than ignoring
-//! it as the specification asks, and it doesn't check the padding after the header. That padding is
-//! checked as a message is received, along with the rest of what makes a message whole, such as
-//! the fields that its type requires.
+//! with a known field that comes more than once, which serde takes the last value of, and one with
+//! an ignored field whose variant serde can't tell is invalid, such as one of an object path that
+//! isn't one. It also rejects one that runs past the end of its bytes, which serde takes if all
+//! that's missing is the byte that ends its last string. Unlike serde, it doesn't look up the file
+//! descriptors of handles in an ignored field, and it doesn't check the padding after the header.
+//! That padding is checked as a message is received, along with the rest of what makes a message
+//! whole, such as the fields that its type requires.
 //!
 //! It's made of winnow's combinators, but for the `u32`s, which are taken as 4 bytes and converted
 //! at once: winnow's parsers of integers build them a byte at a time, which takes more
@@ -52,8 +54,8 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<(PrimaryHeader, usize, QuickFields)>
         Some(_) => Err(ParseError::Endian),
         None => Err(ParseError::Truncated),
     };
-    // A field that comes more than once makes the header invalid, as it does with libdbus, rather
-    // than one of its values be taken for that of the field.
+    // A known field that comes more than once makes the header invalid, as it does with libdbus,
+    // rather than one of its values be taken for that of the field.
     if let Ok((_, _, fields)) = &header
         && fields.repeated()
     {
