@@ -30,7 +30,8 @@ pub(crate) struct QuickFields {
     /// Where the signature lies, if the message has one.
     signature_pos: Option<FieldPos>,
     unix_fds: Option<u32>,
-    /// A bit for the code of each field that came, and [`REPEATED`] if one came more than once.
+    /// A bit for the code of each known field that came, [`REPEATED`] if one came more than once,
+    /// and [`UNKNOWN`] if a field with an unknown code came.
     codes: u16,
 }
 
@@ -134,14 +135,20 @@ impl QuickFields {
         }
     }
 
-    /// Whether a field came more than once.
+    /// Whether a field with an unknown code came, whose value the parser skipped.
+    pub(in crate::message) fn unknown(&self) -> bool {
+        self.codes & UNKNOWN != 0
+    }
+
+    /// Whether a known field came more than once.
     pub(super) fn repeated(&self) -> bool {
         self.codes & REPEATED != 0
     }
 }
 
-/// The fields are gathered as they're parsed. A field that comes more than once makes the header
-/// invalid, as it does with libdbus, rather than one of its values be taken for that of the field.
+/// The fields are gathered as they're parsed. A known field that comes more than once makes the
+/// header invalid, as it does with libdbus, rather than one of its values be taken for that of the
+/// field.
 impl Accumulate<Field> for QuickFields {
     fn initial(_capacity: Option<usize>) -> Self {
         Self::default()
@@ -149,9 +156,9 @@ impl Accumulate<Field> for QuickFields {
 
     #[inline(always)]
     fn accumulate(&mut self, field: Field) {
-        // Without a branch, as fields seldom come more than once.
+        // Without a branch, as known fields seldom come more than once. Unknown ones may.
         let code = 1 << field.code() as u16;
-        self.codes |= code | (u16::from(self.codes & code != 0) * REPEATED);
+        self.codes |= code | (u16::from(self.codes & code & !UNKNOWN != 0) * REPEATED);
 
         match field {
             Field::Path(pos) => self.path = Some(pos),
@@ -169,13 +176,17 @@ impl Accumulate<Field> for QuickFields {
                 self.signature_pos = Some(pos);
             }
             Field::UnixFds(unix_fds) => self.unix_fds = Some(unix_fds),
+            Field::Unknown => (),
         }
     }
 }
 
-/// The bit of [`QuickFields::codes`] that tells a field came more than once, which no field code
-/// takes, as they start at 1.
+/// The bit of [`QuickFields::codes`] that tells a known field came more than once, which no field
+/// takes, as none has code 0.
 const REPEATED: u16 = 1;
+
+/// The bit of [`QuickFields::codes`] that tells a field with an unknown code came.
+const UNKNOWN: u16 = 1 << FieldCode::Unknown as u16;
 
 /// A header field, as the parser finds it.
 pub(super) enum Field {
@@ -196,6 +207,8 @@ pub(super) enum Field {
         pos: FieldPos,
     },
     UnixFds(u32),
+    /// A field whose code the parser doesn't know.
+    Unknown,
 }
 
 impl Field {
@@ -212,6 +225,7 @@ impl Field {
             Self::Sender(_) => FieldCode::Sender,
             Self::Signature { .. } => FieldCode::Signature,
             Self::UnixFds(_) => FieldCode::UnixFDs,
+            Self::Unknown => FieldCode::Unknown,
         }
     }
 

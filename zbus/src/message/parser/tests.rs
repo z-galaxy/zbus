@@ -2,12 +2,14 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
 };
+
+use serde::de::IgnoredAny;
 use test_log::test;
 
-use super::parse;
+use super::{parse, validate_header};
 use crate::{
-    Error, Signature, Variant,
-    message::{Fields, Header, Message, PrimaryHeader, Type, header::MIN_MESSAGE_SIZE},
+    Error, MaxDepthExceeded, ObjectPath, Signature, Variant,
+    message::{FieldCode, Fields, Header, Message, PrimaryHeader, Type, header::MIN_MESSAGE_SIZE},
     names::{BusName, UniqueName, WellKnownName},
     wire::{
         BE, Endian, LE, MAX_ARRAY_LEN,
@@ -94,11 +96,99 @@ fn decoding_fields_in_a_self_describing_format() {
 }
 
 #[test]
-fn unknown_fields() {
-    // The specification asks for a field with an unknown code to be ignored, but decoding a
-    // header through serde rejects it, and so does the parser.
-    let bytes = raw_header(&[10, 1, b's', 0, 1, 0, 0, 0, b'a', 0]);
+fn invalid_code() {
+    // Code 0 isn't a valid one, so a field that has it makes the header invalid.
+    let bytes = raw_header(&[0, 1, b's', 0, 1, 0, 0, 0, b'a', 0]);
     assert_eq!(parse(&bytes).unwrap_err(), Error::InvalidField);
+    assert_same(&bytes);
+}
+
+#[test]
+fn unknown_fields() {
+    // A field with an unknown code is ignored, whatever type its value has and even if it comes
+    // twice, and the fields after it are read. `headers` has more of them.
+    let bytes = raw_header(&[
+        10, 1, b's', 0, 1, 0, 0, 0, b'a', 0, 0, 0, 0, 0, 0, 0, //
+        10, 1, b'u', 0, 7, 0, 0, 0, //
+        3, 1, b's', 0, 4, 0, 0, 0, b'P', b'i', b'n', b'g', 0,
+    ]);
+    assert_eq!(header(&bytes).member().unwrap(), "Ping");
+    assert_same(&bytes);
+
+    // The file descriptor of a handle isn't looked up. There are handles on Unix only.
+    let bytes = raw_header(&[10, 1, b'h', 0, 7, 0, 0, 0]);
+    assert_eq!(parse(&bytes).is_ok(), cfg!(unix));
+    assert_same(&bytes);
+}
+
+#[test]
+fn invalid_unknown_fields() {
+    // Values that can't be skipped.
+    for (field, error) in [
+        // Of no type, of an invalid one, and with a signature that a 0 doesn't end.
+        (&[10, 0, 0][..], Error::InvalidField),
+        (&[10, 1, b'(', 0, 0, 0, 0, 0], Error::InvalidField),
+        (&[10, 1, b'y', b'y', 7], Error::InvalidField),
+        // A string, and an array, that run past the end of the fields.
+        (
+            &[10, 1, b's', 0, 2, 0, 0, 0, b'a', b'b'],
+            Error::OutOfBounds,
+        ),
+        (
+            &[10, 2, b'a', b'y', 0, 0, 0, 0, 2, 0, 0, 0, 7],
+            Error::OutOfBounds,
+        ),
+    ] {
+        let bytes = raw_header(field);
+        assert_eq!(parse(&bytes).unwrap_err(), error, "{field:?}");
+        assert_same(&bytes);
+    }
+
+    // Values that are skipped, and only found to be invalid as the header is validated.
+    for field in [
+        // A string that a 0 doesn't end, and one that isn't UTF-8.
+        &[10, 1, b's', 0, 1, 0, 0, 0, b'a', b'b'][..],
+        &[10, 1, b's', 0, 1, 0, 0, 0, 0xff, 0],
+        // An object path that isn't one, and a boolean that is neither 0 nor 1.
+        &[10, 1, b'o', 0, 1, 0, 0, 0, b'a', 0],
+        &[10, 1, b'b', 0, 2, 0, 0, 0],
+        // An array whose length isn't a multiple of the size of its elements.
+        &[10, 2, b'a', b'u', 0, 0, 0, 0, 2, 0, 0, 0, 7, 0],
+        // Two values in a variant.
+        &[10, 2, b'u', b'u', 0, 0, 0, 0, 7, 0, 0, 0, 7, 0, 0, 0],
+    ] {
+        let bytes = raw_header(field);
+        assert!(parse(&bytes).unwrap().2.unknown(), "{field:?}");
+        assert!(!is_valid(&bytes), "{field:?}");
+        assert_same(&bytes);
+    }
+}
+
+#[test]
+fn nesting_in_unknown_fields() {
+    // Variants in each other, the last of which holds a `u64`, or a structure of one. A value can
+    // be in 64 containers, 2 of which are the array of the fields and the structure of the field.
+    // Decoding through serde counts the structure of the header as one too.
+    for (signature, most) in [(&[1, b't', 0][..], 62), (&[3, b'(', b't', b')', 0], 61)] {
+        for (variants, parses, decodes) in [
+            (most - 1, true, true),
+            (most, true, false),
+            (most + 1, false, false),
+        ] {
+            let mut field = vec![10];
+            field.extend([1, b'v', 0].repeat(variants - 1));
+            field.extend(signature);
+            field.resize(field.len().next_multiple_of(8), 0);
+            field.extend(7u64.to_le_bytes());
+            let bytes = raw_header(&field);
+            let data = Data::new(&bytes, Context::new(LE, 0));
+            let decoded = data.deserialize::<Header<'_>>();
+            assert_eq!(parse(&bytes).is_ok(), parses, "{variants}");
+            assert_eq!(is_valid(&bytes), parses, "{variants}");
+            assert_eq!(decoded.is_ok(), decodes, "{variants}");
+            assert_same(&bytes);
+        }
+    }
 }
 
 #[test]
@@ -116,7 +206,7 @@ fn ends_of_strings() {
 
 #[test]
 fn repeated_fields() {
-    // A field that comes twice makes the header invalid, as it does with libdbus, and each of
+    // A known field that comes twice makes the header invalid, as it does with libdbus, and each of
     // them is checked.
     let mut fields = vec![
         3, 1, b's', 0, 4, 0, 0, 0, b'P', b'i', b'n', b'g', 0, 0, 0, 0,
@@ -240,15 +330,25 @@ fn assert_same(bytes: &[u8]) {
     match (parsed, decoded) {
         (Ok((primary, len, quick_fields)), Ok((decoded, decoded_len))) => {
             assert_eq!(len, decoded_len);
-            assert!(canonical_fields(bytes, endian), "{bytes:?}");
+            // Neither checks all of the value of an unknown field.
+            assert!(
+                quick_fields.unknown() || canonical_fields(bytes, endian),
+                "{bytes:?}"
+            );
             // SAFETY: `quick_fields` were parsed from `bytes`.
             let fields = unsafe { quick_fields.fields(bytes) };
             assert_eq_headers(&Header::new(primary, fields), &decoded, bytes);
         }
         (Err(_), Err(_)) => (),
-        // Decoding through serde doesn't check that strings end with a 0, nor that no field comes
-        // twice.
+        // Decoding through serde doesn't check that strings end with a 0, that no known field comes
+        // twice, nor that the variant of an unknown one has a type.
         (Err(Error::InvalidField), Ok(_)) if !canonical_fields(bytes, endian) => (),
+        // The parser only skips the value of an unknown field, of which decoding through serde
+        // checks more, and which it allows a level of nesting less.
+        (Ok((_, _, quick_fields)), Err(e))
+            if quick_fields.unknown()
+                && (!is_valid(bytes)
+                    || e == Error::MaxDepthExceeded(MaxDepthExceeded::Container)) => {}
         // Where zbus_utils is built for GVariant as well, as building the whole workspace with all
         // its features has it, the parser takes the maybe type of GVariant in the signature of the
         // body, which decoding through serde rejects.
@@ -257,38 +357,29 @@ fn assert_same(bytes: &[u8]) {
     }
 }
 
-/// Whether the fields of the header in `bytes`, which decodes through serde, end each of their
-/// strings and signatures with a 0, none of them coming twice, which decoding through serde doesn't
-/// check.
+/// Whether the fields of the header in `bytes`, which decodes through serde, are valid beyond what
+/// decoding through serde checks: whether their values are, and no known field comes twice.
 fn canonical_fields(bytes: &[u8], endian: Endian) -> bool {
-    let end = MIN_MESSAGE_SIZE + endian.read_u32(&bytes[MIN_MESSAGE_SIZE - 4..]) as usize;
-    let byte = |i: usize| bytes.get(i).copied();
-    let mut codes = HashSet::new();
-    let mut field = MIN_MESSAGE_SIZE;
-    while field < end {
-        // A field starts with its code, and the signature of its value: 1 type, and a 0. Its
-        // value comes next, on a 4-byte boundary, as the field starts on an 8-byte one.
-        let value = field + 4;
-        let value_end = match byte(field + 2) {
-            Some(b'u') => value + 4,
-            Some(b'g') => match byte(value) {
-                Some(len) => value + 1 + len as usize + 1,
-                None => return false,
-            },
-            _ => match bytes.get(value..value + 4) {
-                Some(len) => value + 4 + endian.read_u32(len) as usize + 1,
-                None => return false,
-            },
-        };
-        let ends_with_0 = byte(field + 3) == Some(0)
-            && (byte(field + 2) == Some(b'u') || byte(value_end - 1) == Some(0));
-        if !codes.insert(byte(field)) || !ends_with_0 {
-            return false;
-        }
-        field = value_end.next_multiple_of(8);
+    if !is_valid(bytes) {
+        return false;
     }
 
-    true
+    let data = Data::new(bytes, Context::new(endian, 0));
+    let (fields, _) = data
+        .slice(MIN_MESSAGE_SIZE - 4..)
+        .deserialize_for_signature::<_, Vec<(FieldCode, IgnoredAny)>>("a(yv)")
+        .unwrap();
+    let mut codes = HashSet::new();
+
+    fields
+        .iter()
+        .all(|(code, _)| *code == FieldCode::Unknown || codes.insert(*code as u8))
+}
+
+/// Whether the values in the header in `bytes` are valid, with no file descriptors for the handles
+/// among them.
+fn is_valid(bytes: &[u8]) -> bool {
+    validate_header(bytes, 0).is_ok()
 }
 
 fn assert_eq_headers(parsed: &Header<'_>, decoded: &Header<'_>, bytes: &[u8]) {
@@ -360,7 +451,8 @@ fn raw_header(fields: &[u8]) -> Vec<u8> {
     bytes
 }
 
-/// Headers with every field, of every type of message, in both byte orders.
+/// Headers with every field, of every type of message, and with unknown fields, in both byte
+/// orders.
 fn headers() -> Vec<Vec<u8>> {
     let mut headers = vec![];
     for endian in [Endian::Little, Endian::Big] {
@@ -415,9 +507,25 @@ fn headers() -> Vec<Vec<u8>> {
         };
         let mut primary = PrimaryHeader::new(Type::MethodCall, 0);
         primary.set_endian_sig(endian.into());
-        let header = Header::new(primary, fields);
+        let header = Header::new(primary.clone(), fields);
         let ctxt = Context::new(endian, 0);
         headers.push(to_bytes(ctxt, &header).unwrap().bytes().to_vec());
+
+        // Unknown fields, of types that no known field has, among known ones. The length of each
+        // array in the first is followed by padding, even that of the empty one.
+        let path = ObjectPath::try_from("/org/zbus/Test").unwrap();
+        let fields = vec![
+            (
+                10,
+                Variant::from((vec![7i64], Vec::<i64>::new(), 7u8, "x", Signature::U8, 7i16)),
+            ),
+            (FieldCode::Path as u8, Variant::from(path)),
+            (0x80, Variant::Variant(Box::new(Variant::from(7u32)))),
+            (FieldCode::Member as u8, Variant::from("Ping")),
+            (0xff, Variant::from(HashMap::from([("Answer", 42u32)]))),
+            (10, Variant::from(vec![1u8, 2, 3])),
+        ];
+        headers.push(to_bytes(ctxt, &(primary, fields)).unwrap().bytes().to_vec());
     }
 
     headers

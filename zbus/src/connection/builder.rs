@@ -708,7 +708,8 @@ impl<'a> Builder<'a> {
     /// deserializing them, so nothing else checks them before the recipients do, some of which end
     /// their connection to the bus on a body that doesn't hold what its signature says. A bus sets
     /// this on the connections of its peers, so as to pass on well-formed messages only, as
-    /// dbus-daemon and dbus-broker do. [`Body::validate`] makes the same check of a single body.
+    /// dbus-daemon and dbus-broker do. [`Body::validate`] makes the same check of a single message.
+    /// Both cover the values of header fields that zbus doesn't know as well.
     ///
     /// This is mainly provided for bus implementations, and hence only available when the
     /// `bus-impl` feature is enabled.

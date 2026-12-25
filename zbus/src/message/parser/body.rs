@@ -610,7 +610,7 @@ impl Invalid {
 }
 
 /// How many containers a value can be in, at most.
-const MAX_DEPTH: u8 = 64;
+pub(super) const MAX_DEPTH: u8 = 64;
 
 // What a step of the parser returns fits in two registers.
 const _: () = assert!(size_of::<Check<&[u8]>>() <= 16);

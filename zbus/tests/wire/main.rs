@@ -15,6 +15,7 @@ mod heapless_string_value;
 mod issue;
 mod number;
 mod object_path_value;
+mod option_value;
 mod recursion_limits;
 mod serde_bytes;
 mod serialized_size;

@@ -1,6 +1,6 @@
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
-    de::{Error, SeqAccess, Visitor},
+    de::{Error, IgnoredAny, SeqAccess, Unexpected, Visitor},
     ser::{SerializeSeq, SerializeStruct},
 };
 use std::{borrow::Cow, num::NonZeroU32};
@@ -132,6 +132,7 @@ impl<'de> Visitor<'de> for FieldsVisitor {
                 Field::Sender(sender) => fields.sender = Some(sender),
                 Field::Signature(signature) => fields.signature = Cow::Owned(signature),
                 Field::UnixFds(unix_fds) => fields.unix_fds = Some(unix_fds),
+                Field::Unknown => (),
             }
         }
 
@@ -139,14 +140,14 @@ impl<'de> Visitor<'de> for FieldsVisitor {
     }
 }
 
-/// A header field: a `(code, variant)` structure, whose code tells the one type that its variant
-/// can hold, and so the type of the value.
+/// A header field: a `(code, variant)` structure, whose code, if it's known, tells the one type
+/// that its variant can hold, and so the type of the value.
 ///
 /// The value is deserialized as that type, in a variant whose signature has to be that type
 /// ([`as_variant::Deserialize`]), rather than as a [`Variant`](enum@Variant), as which it could
 /// take far more memory than its bytes, such as 64 bytes for each byte of an `ay` on 64-bit
 /// targets. In the D-Bus format, a variant of another type is so refused from its signature, before
-/// its value is read.
+/// its value is read. The value of a field with an unknown code, which is ignored, is only skipped.
 enum Field<'f> {
     Path(ObjectPath<'f>),
     Interface(InterfaceName<'f>),
@@ -157,6 +158,7 @@ enum Field<'f> {
     Sender(UniqueName<'f>),
     Signature(Signature),
     UnixFds(u32),
+    Unknown,
 }
 
 impl<'de: 'f, 'f> Deserialize<'de> for Field<'f> {
@@ -185,6 +187,12 @@ impl<'de> Visitor<'de> for FieldVisitor {
             .next_element::<FieldCode>()?
             .ok_or_else(|| V::Error::invalid_length(0, &self))?;
         let field = match code {
+            FieldCode::Invalid => {
+                return Err(V::Error::invalid_value(
+                    Unexpected::Unsigned(0),
+                    &"the code of a header field",
+                ));
+            }
             FieldCode::Path => value(&mut visitor)?.map(Field::Path),
             FieldCode::Interface => value(&mut visitor)?.map(Field::Interface),
             FieldCode::Member => value(&mut visitor)?.map(Field::Member),
@@ -196,6 +204,9 @@ impl<'de> Visitor<'de> for FieldVisitor {
                 value(&mut visitor)?.map(|BodySignature(signature)| Field::Signature(signature))
             }
             FieldCode::UnixFDs => value(&mut visitor)?.map(Field::UnixFds),
+            FieldCode::Unknown => visitor
+                .next_element::<IgnoredAny>()?
+                .map(|_| Field::Unknown),
         };
 
         field.ok_or_else(|| V::Error::invalid_length(1, &self))

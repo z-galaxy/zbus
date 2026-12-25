@@ -1,8 +1,11 @@
 #![no_main]
 
+use std::collections::HashSet;
+
+use serde::de::IgnoredAny;
 use zbus::{
-    Message,
-    message::{Header, Type},
+    Error, MaxDepthExceeded, Message,
+    message::{FieldCode, Header, Type},
     names::UniqueName,
     wire::{
         BE, Endian, LE,
@@ -51,6 +54,14 @@ fn check(data: &[u8], endian: Endian) {
     let encoded = Data::new(data, ctxt);
     let decoded = encoded.deserialize::<Header<'_>>();
 
+    // A bus passes on each message that `Body::validate` finds valid, along with the fields that
+    // zbus doesn't know, so those have to be valid too.
+    if let Ok(received) = &received
+        && received.body().validate().is_ok()
+    {
+        assert!(is_valid(data, endian));
+    }
+
     // Decoding through serde skips the byte that ends a string without checking that it's there,
     // so it takes a header whose last string ends right where the bytes do, without that byte,
     // while a message is never decoded from bytes that its header runs past.
@@ -71,7 +82,19 @@ fn check(data: &[u8], endian: Endian) {
             (received, decoded)
         }
         (Err(_), Err(_)) => return,
-        (Err(_), Ok((decoded, len))) if !whole(&decoded, len, data, endian) => return,
+        (Err(_), Ok((decoded, len)))
+            if !whole(&decoded, len, data, endian) || !is_valid(data, endian) =>
+        {
+            return;
+        }
+        // The value of a field with an unknown code is only skipped as a message is received, while
+        // decoding through serde checks more of it, and allows it a level of nesting less.
+        (Ok(_), Err(e))
+            if !is_valid(data, endian)
+                || e == Error::MaxDepthExceeded(MaxDepthExceeded::Container) =>
+        {
+            return;
+        }
         (received, decoded) => panic!(
             "decoded as a message: {:?}, as a header: {:?}",
             received.map(|_| ()),
@@ -126,15 +149,19 @@ fn check(data: &[u8], endian: Endian) {
         assert_eq!(new_header.signature(), header.signature());
         assert_eq!(new_header.unix_fds(), header.unix_fds());
         assert_eq!(new.body().data().bytes(), received.body().data().bytes());
+        assert_eq!(
+            new.body().validate().is_ok(),
+            received.body().validate().is_ok()
+        );
     }
 }
 
 /// Whether a message whose header, `len` bytes long, decodes to `header` from the start of `data`,
 /// in byte order `endian`, is whole, as a received message has to be beyond what decoding a header
 /// through serde checks of its fields: of the only version of the protocol, with the fields that
-/// its type requires, none of which comes twice, with a 0 that ends each string and signature in
-/// them, with padding of 0s after its header, with a body that ends where `data` does, and with the
-/// file descriptors that its header says it brought, of which `data` has none.
+/// its type requires, all of them canonical, with padding of 0s after its header, with a body that
+/// ends where `data` does, and with the file descriptors that its header says it brought, of which
+/// `data` has none.
 fn whole(header: &Header<'_>, len: usize, data: &[u8], endian: Endian) -> bool {
     let required = match header.message_type() {
         Type::MethodCall => header.path().is_some() && header.member().is_some(),
@@ -159,37 +186,43 @@ fn whole(header: &Header<'_>, len: usize, data: &[u8], endian: Endian) -> bool {
         && fds
 }
 
-/// Whether the fields of the header at the start of `data`, which decodes through serde, end each
-/// of their strings and signatures with a 0, none of them coming twice.
+/// Whether no known field comes twice in the header at the start of `data`, which decodes through
+/// serde, and the values of its fields are valid, unless it has an unknown one, whose value is only
+/// skipped as a message is received.
 fn canonical_fields(data: &[u8], endian: Endian) -> bool {
-    let end = FIELDS_LEN.end + endian.read_u32(&data[FIELDS_LEN]) as usize;
-    let byte = |i: usize| data.get(i).copied();
-    let mut codes = std::collections::HashSet::new();
-    let mut field = FIELDS_LEN.end;
-    while field < end {
-        // A field starts with its code, and the signature of its value: 1 type, and a 0. Its value
-        // comes next, on a 4-byte boundary, as the field starts on an 8-byte one.
-        let value = field + 4;
-        let value_end = match byte(field + 2) {
-            Some(b'u') => value + 4,
-            Some(b'g') => match byte(value) {
-                Some(len) => value + 1 + len as usize + 1,
-                None => return false,
-            },
-            _ => match data.get(value..value + 4) {
-                Some(len) => value + 4 + endian.read_u32(len) as usize + 1,
-                None => return false,
-            },
-        };
-        let ends_with_0 = byte(field + 3) == Some(0)
-            && (byte(field + 2) == Some(b'u') || byte(value_end - 1) == Some(0));
-        if !codes.insert(byte(field)) || !ends_with_0 {
-            return false;
-        }
-        field = value_end.next_multiple_of(8);
-    }
+    let encoded = Data::new(data, Context::new(endian, 0));
+    let (fields, _) = encoded
+        .slice(FIELDS_LEN.start..)
+        .deserialize_for_signature::<_, Vec<(FieldCode, IgnoredAny)>>("a(yv)")
+        .unwrap();
+    let mut codes = HashSet::new();
+    let repeated = fields
+        .iter()
+        .any(|(code, _)| *code != FieldCode::Unknown && !codes.insert(*code as u8));
+    let unknown = fields.iter().any(|(code, _)| *code == FieldCode::Unknown);
 
-    true
+    !repeated && (unknown || is_valid(data, endian))
+}
+
+/// Whether the values in the header at the start of `data` are valid, as those of a body would be,
+/// with no file descriptors for the handles among them.
+fn is_valid(data: &[u8], endian: Endian) -> bool {
+    let end = FIELDS_LEN.end + endian.read_u32(&data[FIELDS_LEN]) as usize;
+    let header = &data[..end];
+    // SAFETY: The body, which may be invalid, is only checked.
+    let msg = unsafe {
+        Message::signal("/", "org.zbus.Test", "Test")
+            .endian(endian)
+            .build_raw_body(
+                header,
+                "yyyyuua(yv)",
+                #[cfg(unix)]
+                vec![],
+            )
+    }
+    .unwrap();
+
+    msg.body().validate().is_ok()
 }
 
 /// Where the length of the body lies in a message.
