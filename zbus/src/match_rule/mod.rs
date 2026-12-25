@@ -4,6 +4,7 @@ use std::{
     borrow::{Borrow, Cow},
     fmt::{Display, Write},
     ops::Deref,
+    str::FromStr,
 };
 
 use serde::{Deserialize, Serialize, de};
@@ -770,6 +771,14 @@ impl<'unowned, 'owned: 'unowned> From<&'owned OwnedMatchRule> for MatchRule<'uno
 impl From<MatchRule<'_>> for OwnedMatchRule {
     fn from(rule: MatchRule<'_>) -> Self {
         OwnedMatchRule(rule.into_owned())
+    }
+}
+
+impl FromStr for OwnedMatchRule {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        Self::try_from(value)
     }
 }
 

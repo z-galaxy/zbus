@@ -168,6 +168,14 @@ macro_rules! define_name_type_impls {
             }
         }
 
+        impl std::str::FromStr for $owned_name {
+            type Err = crate::Error;
+
+            fn from_str(value: &str) -> crate::Result<Self> {
+                Self::try_from(value)
+            }
+        }
+
         impl<'s> TryFrom<&'s str> for $owned_name {
             type Error = crate::Error;
 

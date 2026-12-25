@@ -2,6 +2,7 @@ use core::{
     borrow::Borrow,
     fmt::{self, Debug, Display, Formatter},
     ops::Deref,
+    str::FromStr,
 };
 use std::{borrow::Cow, sync::Arc};
 
@@ -460,6 +461,14 @@ impl From<BusName<'_>> for OwnedBusName {
     }
 }
 
+impl FromStr for OwnedBusName {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        Self::try_from(value)
+    }
+}
+
 impl TryFrom<&'_ str> for OwnedBusName {
     type Error = Error;
 
@@ -555,6 +564,17 @@ impl NoneValue for OwnedBusName {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_name_is_parsed_from_a_string() {
+        let name = ":1.23".parse::<OwnedBusName>().unwrap();
+        assert_eq!(name, BusName::Unique(":1.23".try_into().unwrap()));
+
+        let name = "org.zbus".parse::<OwnedBusName>().unwrap();
+        assert_eq!(name, BusName::WellKnown("org.zbus".try_into().unwrap()));
+
+        "not a bus name".parse::<OwnedBusName>().unwrap_err();
+    }
 
     #[test]
     fn deserialize_borrows_from_message() {
