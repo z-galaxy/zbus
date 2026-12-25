@@ -424,6 +424,20 @@ mod tests {
     }
 
     #[test]
+    fn owned_rule_is_parsed_from_a_string() {
+        let rule = "type='signal',member='Foo'"
+            .parse::<OwnedMatchRule>()
+            .unwrap();
+        assert_eq!(rule.msg_type(), Some(Type::Signal));
+        assert_eq!(rule.member().unwrap(), "Foo");
+
+        assert_eq!(
+            "type='bogus'".parse::<OwnedMatchRule>(),
+            Err(Error::InvalidMatchRule)
+        );
+    }
+
+    #[test]
     fn rule_string_rejects_an_invalid_namespace_even_if_repeated() {
         // The parser validates each component itself, so a later valid `arg0namespace` must not
         // hide an earlier invalid one.

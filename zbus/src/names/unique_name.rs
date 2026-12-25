@@ -70,6 +70,14 @@ mod tests {
     }
 
     #[test]
+    fn owned_name_is_parsed_from_a_string() {
+        let name = ":1.23".parse::<OwnedUniqueName>().unwrap();
+        assert_eq!(name, ":1.23");
+
+        "not a unique name".parse::<OwnedUniqueName>().unwrap_err();
+    }
+
+    #[test]
     fn optional_value_conversion_maps_empty_name_to_none() {
         use crate::Optional;
 
