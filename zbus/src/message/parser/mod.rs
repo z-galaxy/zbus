@@ -1,21 +1,31 @@
 //! The parser of the header of a message.
 //!
 //! The header of a D-Bus message is a primary header of a fixed size, then the length of an array
-//! of header fields, and the fields. Each field is a `(code, variant)` structure, whose code tells
-//! which field it is, and so the one type that its variant can hold: an object path, a string, a
-//! signature or a `u32`. That leaves the header simple enough to go through with a parser of its
-//! own, in a single pass, checking each field once as it goes, and [`QuickFields`] keeps where
-//! each string field lies in the message, so that the header can be read again without checking
-//! its fields again.
+//! of header fields, and the fields. Each field is a `(code, variant)` structure, whose code, if
+//! it's known, tells which field it is, and so the one type that its variant can hold: an object
+//! path, a string, a signature or a `u32`. That leaves the header simple enough to go through with
+//! a parser of its own, in a single pass, checking each known field once as it goes, and
+//! [`QuickFields`] keeps where each string field lies in the message, so that the header can be
+//! read again without checking its fields again.
 //!
 //! It accepts the headers that decoding a [`Header`](super::Header) through serde does, but for
-//! those that libdbus rejects as well: one with a string or a signature that a 0 doesn't end, or
-//! with a field that comes more than once, which serde takes the last value of. It also rejects one
-//! that runs past the end of its bytes, which serde takes if all that's missing is the byte that
-//! ends its last string. Like serde, it rejects a field with an unknown code, rather than ignoring
-//! it as the specification asks, and it doesn't check the padding after the header. That padding is
-//! checked as a message is received, along with the rest of what makes a message whole, such as
-//! the fields that its type requires.
+//! those that libdbus rejects as well: one with a string or a signature that a 0 doesn't end
+//! (except in what it skips of an unknown field), with a known field that comes more than once,
+//! which serde takes the last value of, or with an unknown one that has a variant with an empty
+//! signature. It also rejects one that runs past the end of its bytes, which serde takes if all
+//! that's missing is the byte that ends its last string. Like serde, it doesn't check the padding
+//! after the header. That padding is checked as a message is received, along with the rest of what
+//! makes a message whole, such as the fields that its type requires.
+//!
+//! A field with an unknown code can hold a value of any type, and come more than once. It's
+//! ignored, as the specification asks, and its value, which nothing reads, is only skipped. The
+//! specification wants the value to be valid all the same, though, and a bus such as busd passes it
+//! on, to clients that may end their connection on an invalid one. So a bus checks it along with
+//! the body, through [`validate_header`].
+//!
+//! Decoding through serde skips the value as well, but goes over the elements of the arrays in it,
+//! looks up the file descriptors of its handles, and allows it one level of nesting less, as it
+//! counts the structure of the header as one. So it rejects some values that the parser skips.
 //!
 //! It's made of winnow's combinators, but for the `u32`s, which are taken as 4 bytes and converted
 //! at once: winnow's parsers of integers build them a byte at a time, which takes more
@@ -35,7 +45,11 @@ pub(crate) use quick_fields::QuickFields;
 
 use winnow::{LocatingSlice, Parser, binary::length_and_then};
 
-use crate::{Error, Result, message::PrimaryHeader, wire::MAX_ARRAY_LEN};
+use crate::{
+    Error, Result,
+    message::{PrimaryHeader, header::MIN_MESSAGE_SIZE},
+    wire::MAX_ARRAY_LEN,
+};
 use byte_order::{BigEndian, ByteOrder, LittleEndian};
 use error::ParseError;
 use fields::fields;
@@ -52,8 +66,8 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<(PrimaryHeader, usize, QuickFields)>
         Some(_) => Err(ParseError::Endian),
         None => Err(ParseError::Truncated),
     };
-    // A field that comes more than once makes the header invalid, as it does with libdbus, rather
-    // than one of its values be taken for that of the field.
+    // A known field that comes more than once makes the header invalid, as it does with libdbus,
+    // rather than one of its values be taken for that of the field.
     if let Ok((_, _, fields)) = &header
         && fields.repeated()
     {
@@ -61,6 +75,16 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<(PrimaryHeader, usize, QuickFields)>
     }
 
     header.map_err(Error::from)
+}
+
+/// Check the values in the header of the message in `bytes`, which [`parse`] parsed, as
+/// [`validate_body`] checks those in a body. That includes the values of the fields with unknown
+/// codes, which [`parse`] skips.
+pub(crate) fn validate_header(bytes: &[u8], fds: u32) -> Result<()> {
+    let (primary_header, fields_len) = parse_primary_header(bytes)?;
+    let header = &bytes[..MIN_MESSAGE_SIZE + fields_len as usize];
+
+    validate_body(header, b"yyyyuua(yv)", primary_header.endian_sig(), fds)
 }
 
 /// Parse the primary header at the start of `bytes`, and the length of the header fields after it.

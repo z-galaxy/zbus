@@ -20,8 +20,9 @@ pub(super) enum ParseError {
     Serial,
     /// A padding byte isn't 0.
     PaddingNot0(u8),
-    /// A field has an unknown code, a value of the wrong type, or a string or a signature that a 0
-    /// doesn't end, comes more than once, or is a reply serial of 0.
+    /// A field has code 0. A known one has a value of the wrong type, or a string or a signature
+    /// that a 0 doesn't end, comes more than once, or is a reply serial of 0. An unknown one has a
+    /// signature that's invalid or that a 0 doesn't end, or a value in too many containers.
     Field,
     /// A name is invalid, for the reason given.
     Name(&'static str),

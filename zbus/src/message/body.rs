@@ -77,6 +77,10 @@ impl Body {
     /// deserializing it reads it. A bus passes the bodies of messages on without deserializing
     /// them, and checks them with this instead, so as to pass on well-formed messages only.
     ///
+    /// The values of header fields that zbus doesn't know are checked as well, in the same way as
+    /// those in the body: zbus ignores such fields as it receives a message, but a bus passes them
+    /// on with it.
+    ///
     /// The body is checked from its first byte to its last: that each boolean is 0 or 1, each
     /// string is UTF-8, each object path and each signature is a valid one, and each of those ends
     /// with a 0 byte, the only one in it, each variant holds a value of a single complete type,

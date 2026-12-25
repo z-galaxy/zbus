@@ -18,6 +18,8 @@ resolver = "3"
 # This optional cfg flag is used by tokio code to set task name
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(tokio_unstable)',
+    # Set by `cargo fuzz`.
+    'cfg(fuzzing)',
     # A `target_os` that Rust 1.89, the MSRV, doesn't know of yet.
     'cfg(target_os, values("qnx"))',
 ] }

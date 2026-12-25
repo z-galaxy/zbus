@@ -1,11 +1,12 @@
-//! The header fields: an array of `(code, variant)` structures, whose code tells the one type that
-//! the variant can hold.
+//! The header fields: an array of `(code, variant)` structures, whose code, if it's known, tells
+//! the one type that the variant can hold.
 
 use std::num::NonZeroU32;
 
 use winnow::{
     Parser,
-    combinator::{dispatch, eof, preceded, repeat_till},
+    binary::length_take,
+    combinator::{dispatch, eof, peek, preceded, repeat_till, terminated},
     stream::{Location, Stream},
     token::{any, take},
 };
@@ -16,38 +17,40 @@ use zbus_utils::{
 
 use super::{
     ByteOrder, Input, PResult, ParseError, QuickFields,
+    body::MAX_DEPTH,
     quick_fields::{Field, FieldPos},
 };
-use crate::{Signature, message::FieldCode};
+use crate::{
+    Signature,
+    message::FieldCode,
+    wire::{DICT_ENTRY_ALIGNMENT_DBUS, Endian},
+};
 
 /// The header fields, up to the end of `input`, which is where the fields end.
 pub(super) fn fields<O: ByteOrder>(input: &mut Input<'_>) -> PResult<QuickFields> {
-    repeat_till(0.., preceded(padding, field::<O>), eof)
+    repeat_till(0.., preceded(padding(8), field::<O>), eof)
         .map(|(fields, _)| fields)
         .parse_next(input)
 }
 
-/// The padding before a field, up to the next 8-byte boundary from the start of the message, all of
-/// whose bytes must be 0.
+/// A header field: a known one, or one with an unknown code, which is ignored.
 #[inline(always)]
-fn padding(input: &mut Input<'_>) -> PResult<()> {
-    let len = input.current_token_start().wrapping_neg() % 8;
-    take(len)
-        .try_map(
-            |padding: &[u8]| match padding.iter().find(|byte| **byte != 0) {
-                Some(byte) => Err(ParseError::PaddingNot0(*byte)),
-                None => Ok(()),
-            },
-        )
-        .parse_next(input)
+fn field<O: ByteOrder>(input: &mut Input<'_>) -> PResult<Field> {
+    dispatch! {peek(any);
+        INVALID => invalid,
+        PATH..=UNIX_FDS => known_field::<O>,
+        _ => unknown_field::<O>,
+    }
+    .parse_next(input)
 }
 
-/// A header field: its code and the signature of the variant that holds its value, then the value.
+/// A known header field: its code and the signature of the variant that holds its value, then the
+/// value.
 ///
 /// A field starts on an 8-byte boundary, and its code and the signature of its variant take 4
 /// bytes, so a `u32` value, or the length of a string, needs no padding before it.
 #[inline(always)]
-fn field<O: ByteOrder>(input: &mut Input<'_>) -> PResult<Field> {
+fn known_field<O: ByteOrder>(input: &mut Input<'_>) -> PResult<Field> {
     dispatch! {(any, variant_signature);
         (PATH, b'o') => path::<O>.map(Field::Path),
         (INTERFACE, b's') => name::<O, _>(names::validate_interface_name).map(Field::Interface),
@@ -63,8 +66,8 @@ fn field<O: ByteOrder>(input: &mut Input<'_>) -> PResult<Field> {
     .parse_next(input)
 }
 
-/// The signature of the variant that holds the value of a field, which is a single type for every
-/// field: the code of that type.
+/// The signature of the variant that holds the value of a known field, which is a single type for
+/// each of them: the code of that type.
 #[inline(always)]
 fn variant_signature(input: &mut Input<'_>) -> PResult<u8> {
     take(3usize)
@@ -134,6 +137,87 @@ fn body_signature(input: &mut Input<'_>) -> PResult<Field> {
         .map_err(|_| ParseError::Signature)
 }
 
+/// A header field whose code the parser doesn't know, which is ignored: its code, then the variant
+/// that holds its value, which can be of any type.
+fn unknown_field<O: ByteOrder>(input: &mut Input<'_>) -> PResult<Field> {
+    any(input)?;
+    // The variant is in the array of the fields, and in the structure of its field.
+    skip_variant(input, O::ENDIAN_SIG.into(), 2)?;
+
+    Ok(Field::Unknown)
+}
+
+/// Skip a variant in `depth` containers: the signature of its value, then the value.
+///
+/// Such variants are rare, so this is compiled once, for both byte orders, to take less code.
+fn skip_variant(input: &mut Input<'_>, endian: Endian, depth: u8) -> PResult<()> {
+    let len = any(input)?;
+    let (_, signature) = nul_terminated(input, len.into())?;
+    let signature = Signature::from_bytes(signature).map_err(|_| ParseError::Field)?;
+    // An empty signature is of no type. Where zbus_utils is built for GVariant as well, a signature
+    // can have the maybe type, which has no alignment in D-Bus.
+    if len == 0 || signature.contains_maybe() {
+        return Err(ParseError::Field);
+    }
+
+    skip_value(input, &signature, endian, depth + 1)
+}
+
+/// Skip a value of the type of `signature`, in `depth` containers, reading no more of it than its
+/// padding and what tells where it ends.
+fn skip_value(
+    input: &mut Input<'_>,
+    signature: &Signature,
+    endian: Endian,
+    depth: u8,
+) -> PResult<()> {
+    // A value can be in no more containers, which also keeps the recursion bounded.
+    if depth > MAX_DEPTH {
+        return Err(ParseError::Field);
+    }
+    let alignment = signature.alignment_dbus();
+    padding(alignment).parse_next(input)?;
+    let len = take(4usize).map(|bytes: &[u8]| endian.read_u32(bytes));
+
+    match signature {
+        // The length of a string, or of a signature, doesn't count the 0 that ends it.
+        Signature::Str | Signature::ObjectPath => (length_take(len), any).void().parse_next(input),
+        Signature::Signature => (length_take(any), any).void().parse_next(input),
+        Signature::Variant => skip_variant(input, endian, depth),
+        // The length of an array doesn't count the padding before its first element.
+        Signature::Array(element) => {
+            length_take(terminated(len, padding(element.alignment_dbus())))
+                .void()
+                .parse_next(input)
+        }
+        Signature::Dict { .. } => length_take(terminated(len, padding(DICT_ENTRY_ALIGNMENT_DBUS)))
+            .void()
+            .parse_next(input),
+        Signature::Structure(fields) => fields
+            .iter()
+            .try_for_each(|field| skip_value(input, field, endian, depth + 1)),
+        // The values of any other type are of a fixed size, which is their alignment.
+        _ => take(alignment).void().parse_next(input),
+    }
+}
+
+/// The padding up to the next multiple of `alignment` from the start of the message, all of whose
+/// bytes must be 0.
+#[inline(always)]
+fn padding<'i>(alignment: usize) -> impl Parser<Input<'i>, (), ParseError> {
+    move |input: &mut Input<'i>| {
+        let len = input.current_token_start().wrapping_neg() % alignment;
+        take(len)
+            .try_map(
+                |padding: &[u8]| match padding.iter().find(|byte| **byte != 0) {
+                    Some(byte) => Err(ParseError::PaddingNot0(*byte)),
+                    None => Ok(()),
+                },
+            )
+            .parse_next(input)
+    }
+}
+
 /// The next `len` bytes, then the 0 that ends them, as it does a string or a signature: where the
 /// bytes lie in the message, and the bytes.
 #[inline(always)]
@@ -149,12 +233,13 @@ fn nul_terminated<'i>(input: &mut Input<'i>, len: usize) -> PResult<(FieldPos, &
     }
 }
 
-/// A field whose code is invalid or unknown, or whose value is of another type than its code calls
-/// for.
+/// A field of code 0, which isn't a valid one, or whose value is of another type than its code
+/// calls for.
 fn invalid(_input: &mut Input<'_>) -> PResult<Field> {
     Err(ParseError::Field)
 }
 
+const INVALID: u8 = FieldCode::Invalid as u8;
 const PATH: u8 = FieldCode::Path as u8;
 const INTERFACE: u8 = FieldCode::Interface as u8;
 const MEMBER: u8 = FieldCode::Member as u8;
