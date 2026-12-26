@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 6.2.0 - 2026-12-26
+
+### ♻️ Changed
+- Report what is wrong with malformed markup, such as "unterminated comment" or "malformed
+  attribute", where the parser only said "malformed markup" before.
+
+### 🐛 Fixed
+- Accept a doctype with an unpaired quote or `[` in a comment or a processing instruction of its
+  internal subset, such as `<!-- Don't -->`. Reject one where such a comment or processing
+  instruction never ends, or that has a `[` elsewhere in the subset, outside of a literal.
+- Reject markup declarations outside of a doctype, such as `<!ELEMENT node ANY>`, rather than skip
+  them.
+- Reject a form feed after an attribute, as it isn't whitespace in XML. One that follows the name of
+  an element is now part of the name.
+- Reject character references with an uppercase `X`, such as `&#X41;`, which XML doesn't have.
+
+### ⚡️ Performance
+- Parse introspection XML in about half the time.
+
 ## 6.1.0 - 2026-11-30
 
 ### 🔒️ Security
