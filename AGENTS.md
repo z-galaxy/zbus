@@ -44,7 +44,7 @@ cargo test --test e2e specific_test_name
 cargo +nightly fmt --all
 
 # Lint with clippy
-cargo clippy -- -D warnings
+cargo clippy --all-targets -- -D warnings
 
 # Check cross-platform compatibility
 cargo check --target x86_64-pc-windows-gnu
