@@ -320,8 +320,10 @@ impl PrimaryHeader {
 ///
 /// This includes both the [`PrimaryHeader`] and the dynamic fields. Fields whose codes zbus doesn't
 /// know are left out, as the D-Bus specification asks for them to be ignored.
+/// [`Message::has_unknown_header_fields`] tells whether a message has any.
 ///
 /// [`PrimaryHeader`]: struct.PrimaryHeader.html
+/// [`Message::has_unknown_header_fields`]: super::Message::has_unknown_header_fields
 #[derive(Debug, Clone, Serialize, Deserialize, VariantType)]
 pub struct Header<'m> {
     primary: PrimaryHeader,

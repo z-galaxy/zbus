@@ -373,6 +373,17 @@ impl Message {
         Header::new(self.inner.primary_header.clone(), fields)
     }
 
+    /// Whether the header has fields whose codes zbus doesn't know.
+    ///
+    /// The D-Bus specification asks the recipient of a message to accept and ignore such fields, as
+    /// a later version of it may define them, so [`Message::header`] leaves them out. It recommends
+    /// that a server that relays messages between clients that don't trust each other, such as a
+    /// bus, remove them. They are still in the bytes of the message ([`Message::data`]), so a bus
+    /// that passes these on unchanged passes the fields on too.
+    pub fn has_unknown_header_fields(&self) -> bool {
+        self.quick_fields().unknown()
+    }
+
     /// The message type.
     pub fn message_type(&self) -> Type {
         self.inner.primary_header.msg_type()

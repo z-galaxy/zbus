@@ -486,6 +486,25 @@ fn from_parts_invalid() {
     }
 }
 
+/// A message tells whether it has header fields that zbus doesn't know, which its header leaves
+/// out.
+#[test]
+fn unknown_header_fields() {
+    // The highest code that zbus knows, that of the number of file descriptors.
+    let known = received_with(&[9, 1, b'u', 0, 0, 0, 0, 0], &[]);
+    for msg in [with_body(&"a"), known] {
+        assert!(!msg.has_unknown_header_fields(), "{msg:?}");
+    }
+
+    // The lowest code that it doesn't know, and the highest.
+    for code in [10, 255] {
+        let msg = received_with(&[code, 1, b'y', 0, 7], &[]);
+
+        assert!(msg.has_unknown_header_fields(), "{code}");
+        assert_eq!(msg.header().member().unwrap(), "m", "{code}");
+    }
+}
+
 /// The value of a header field that zbus doesn't know is only checked along with the body.
 #[test]
 fn validating_unknown_header_fields() {
