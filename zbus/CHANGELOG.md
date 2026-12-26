@@ -17,9 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 🔒️ Security
 - Ignore header fields with unknown codes, as the D-Bus specification requires, rather than reject
-  the message and stop reading from the connection. On a bus that passes such fields on, as
-  dbus-broker does and dbus-daemon doesn't, any peer that may send messages to a program could cut
-  it off this way: a service kept its name, but answered no more calls, and a client's pending calls
+  the message and stop reading from the connection. On a bus that passes these fields on, such as
+  dbus-broker or dbus-daemon before 1.13, any peer that may send messages to a program could cut it
+  off this way: a service kept its name, but answered no more calls, and a client's pending calls
   failed and its streams ended. Code 0, which isn't a valid one, is still an error. #2123
 - Check the values of the ignored fields in Body::validate, along with the body, for programs that
   pass messages on.
