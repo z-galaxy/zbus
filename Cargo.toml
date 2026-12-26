@@ -24,6 +24,10 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(target_os, values("qnx"))',
 ] }
 
+[workspace.lints.clippy]
+# Use `<module>/mod.rs` when a module has submodules in separate files.
+self_named_module_files = "warn"
+
 [workspace.package]
 edition = "2024"
 rust-version = "1.89"

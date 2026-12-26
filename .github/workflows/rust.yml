@@ -89,7 +89,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Catch common mistakes and unwrap calls
         run: |
-          cargo --locked clippy
+          cargo --locked clippy --all-targets
           cargo --locked clippy --target x86_64-apple-darwin
           cargo --locked clippy --target x86_64-unknown-freebsd
           cargo --locked clippy --target x86_64-unknown-netbsd
