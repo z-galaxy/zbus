@@ -1,6 +1,6 @@
 [package]
 name = "zbus_xmlgen"
-version = "6.0.2"
+version = "6.0.3"
 authors = [
     "Bilal Elmoussaoui <bil.elmoussaoui@gmail.com>",
     "Federico Mena Quintero <federico@gnome.org>",

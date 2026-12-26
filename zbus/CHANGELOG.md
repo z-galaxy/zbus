@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 6.9.0 - 2026-12-26
+
+### ✨ Added
+- Implement FromStr for the owned names, such as OwnedBusName, for OwnedObjectPath and for
+  OwnedMatchRule, so that `"/org/zbus".parse::<OwnedObjectPath>()` works.
+
+### 🐛 Fixed
+- Fail with Error::ExcessData where an Option is read from an array of more than one element, with
+  the option-as-array feature, rather than take the first element and misread what follows.
+
+### 🔒️ Security
+- Ignore header fields with unknown codes, as the D-Bus specification requires, rather than reject
+  the message and stop reading from the connection. On a bus that passes such fields on, as
+  dbus-broker does and dbus-daemon doesn't, any peer that may send messages to a program could cut
+  it off this way: a service kept its name, but answered no more calls, and a client's pending calls
+  failed and its streams ended. Code 0, which isn't a valid one, is still an error. #2123
+- Check the values of the ignored fields in Body::validate, along with the body, for programs that
+  pass messages on.
+
 ## 6.8.0 - 2026-12-19
 
 ### ✨ Added
