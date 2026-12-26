@@ -74,16 +74,18 @@ fn check(data: &[u8], endian: Endian) {
         }
     }
 
-    // The body of a message isn't looked at, except for where it ends.
-    let (received, decoded) = match (received, decoded) {
-        (Ok(received), Ok((decoded, len))) => {
-            assert!(whole(&decoded, len, data, endian));
+    let decoded = decoded.map(|(header, len)| (header, len, field_codes(data, endian)));
 
-            (received, decoded)
+    // The body of a message isn't looked at, except for where it ends.
+    let (received, decoded, codes) = match (received, decoded) {
+        (Ok(received), Ok((decoded, len, codes))) => {
+            assert!(whole(&decoded, len, &codes, data, endian));
+
+            (received, decoded, codes)
         }
         (Err(_), Err(_)) => return,
-        (Err(_), Ok((decoded, len)))
-            if !whole(&decoded, len, data, endian) || !is_valid(data, endian) =>
+        (Err(_), Ok((decoded, len, codes)))
+            if !whole(&decoded, len, &codes, data, endian) || !is_valid(data, endian) =>
         {
             return;
         }
@@ -124,6 +126,8 @@ fn check(data: &[u8], endian: Endian) {
     assert_eq!(header.sender(), decoded.sender());
     assert_eq!(header.signature(), decoded.signature());
     assert_eq!(header.unix_fds(), decoded.unix_fds());
+    let unknown = codes.contains(&FieldCode::Unknown);
+    assert_eq!(received.has_unknown_header_fields(), unknown);
 
     // A bus that sets the sender of the message gets the same header but for its sender, which a
     // recipient reads from the bytes of the new message as well. `Message::with_sender` is
@@ -148,6 +152,7 @@ fn check(data: &[u8], endian: Endian) {
         assert_eq!(new_header.destination(), header.destination());
         assert_eq!(new_header.signature(), header.signature());
         assert_eq!(new_header.unix_fds(), header.unix_fds());
+        assert_eq!(new.has_unknown_header_fields(), unknown);
         assert_eq!(new.body().data().bytes(), received.body().data().bytes());
         assert_eq!(
             new.body().validate().is_ok(),
@@ -162,7 +167,16 @@ fn check(data: &[u8], endian: Endian) {
 /// its type requires, all of them canonical, with padding of 0s after its header, with a body that
 /// ends where `data` does, and with the file descriptors that its header says it brought, of which
 /// `data` has none.
-fn whole(header: &Header<'_>, len: usize, data: &[u8], endian: Endian) -> bool {
+///
+/// `codes` holds the code of each field in the bytes of the header, in order. Unlike `header`, it
+/// tells of the fields that come twice, and of those with an unknown code.
+fn whole(
+    header: &Header<'_>,
+    len: usize,
+    codes: &[FieldCode],
+    data: &[u8],
+    endian: Endian,
+) -> bool {
     let required = match header.message_type() {
         Type::MethodCall => header.path().is_some() && header.member().is_some(),
         Type::MethodReturn => header.reply_serial().is_some(),
@@ -180,28 +194,34 @@ fn whole(header: &Header<'_>, len: usize, data: &[u8], endian: Endian) -> bool {
 
     header.primary().protocol_version() == 1
         && required
-        && canonical_fields(data, endian)
+        && canonical_fields(codes, data, endian)
         && padded
         && ends
         && fds
 }
 
 /// Whether no known field comes twice in the header at the start of `data`, which decodes through
-/// serde, and the values of its fields are valid, unless it has an unknown one, whose value is only
-/// skipped as a message is received.
-fn canonical_fields(data: &[u8], endian: Endian) -> bool {
+/// serde and whose fields have `codes`, and the values of its fields are valid, unless it has an
+/// unknown one, whose value is only skipped as a message is received.
+fn canonical_fields(codes: &[FieldCode], data: &[u8], endian: Endian) -> bool {
+    let mut known = HashSet::new();
+    let repeated = codes
+        .iter()
+        .any(|code| *code != FieldCode::Unknown && !known.insert(*code as u8));
+    let unknown = codes.contains(&FieldCode::Unknown);
+
+    !repeated && (unknown || is_valid(data, endian))
+}
+
+/// The codes of the fields in the header at the start of `data`, which decodes through serde.
+fn field_codes(data: &[u8], endian: Endian) -> Vec<FieldCode> {
     let encoded = Data::new(data, Context::new(endian, 0));
     let (fields, _) = encoded
         .slice(FIELDS_LEN.start..)
         .deserialize_for_signature::<_, Vec<(FieldCode, IgnoredAny)>>("a(yv)")
         .unwrap();
-    let mut codes = HashSet::new();
-    let repeated = fields
-        .iter()
-        .any(|(code, _)| *code != FieldCode::Unknown && !codes.insert(*code as u8));
-    let unknown = fields.iter().any(|(code, _)| *code == FieldCode::Unknown);
 
-    !repeated && (unknown || is_valid(data, endian))
+    fields.into_iter().map(|(code, _)| code).collect()
 }
 
 /// Whether the values in the header at the start of `data` are valid, as those of a body would be,

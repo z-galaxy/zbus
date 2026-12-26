@@ -330,11 +330,11 @@ fn assert_same(bytes: &[u8]) {
     match (parsed, decoded) {
         (Ok((primary, len, quick_fields)), Ok((decoded, decoded_len))) => {
             assert_eq!(len, decoded_len);
+            let codes = field_codes(bytes, endian);
+            let unknown = codes.contains(&FieldCode::Unknown);
+            assert_eq!(quick_fields.unknown(), unknown, "{bytes:?}");
             // Neither checks all of the value of an unknown field.
-            assert!(
-                quick_fields.unknown() || canonical_fields(bytes, endian),
-                "{bytes:?}"
-            );
+            assert!(unknown || canonical_fields(bytes, &codes), "{bytes:?}");
             // SAFETY: `quick_fields` were parsed from `bytes`.
             let fields = unsafe { quick_fields.fields(bytes) };
             assert_eq_headers(&Header::new(primary, fields), &decoded, bytes);
@@ -342,7 +342,8 @@ fn assert_same(bytes: &[u8]) {
         (Err(_), Err(_)) => (),
         // Decoding through serde doesn't check that strings end with a 0, that no known field comes
         // twice, nor that the variant of an unknown one has a type.
-        (Err(Error::InvalidField), Ok(_)) if !canonical_fields(bytes, endian) => (),
+        (Err(Error::InvalidField), Ok(_))
+            if !canonical_fields(bytes, &field_codes(bytes, endian)) => {}
         // The parser only skips the value of an unknown field, of which decoding through serde
         // checks more, and which it allows a level of nesting less.
         (Ok((_, _, quick_fields)), Err(e))
@@ -357,23 +358,29 @@ fn assert_same(bytes: &[u8]) {
     }
 }
 
-/// Whether the fields of the header in `bytes`, which decodes through serde, are valid beyond what
-/// decoding through serde checks: whether their values are, and no known field comes twice.
-fn canonical_fields(bytes: &[u8], endian: Endian) -> bool {
+/// Whether the fields of the header in `bytes`, which decodes through serde and whose fields have
+/// `codes`, are valid beyond what decoding through serde checks: whether their values are, and no
+/// known field comes twice.
+fn canonical_fields(bytes: &[u8], codes: &[FieldCode]) -> bool {
     if !is_valid(bytes) {
         return false;
     }
+    let mut known = HashSet::new();
 
+    codes
+        .iter()
+        .all(|code| *code == FieldCode::Unknown || known.insert(*code as u8))
+}
+
+/// The codes of the fields of the header in `bytes`, which decodes through serde.
+fn field_codes(bytes: &[u8], endian: Endian) -> Vec<FieldCode> {
     let data = Data::new(bytes, Context::new(endian, 0));
     let (fields, _) = data
         .slice(MIN_MESSAGE_SIZE - 4..)
         .deserialize_for_signature::<_, Vec<(FieldCode, IgnoredAny)>>("a(yv)")
         .unwrap();
-    let mut codes = HashSet::new();
 
-    fields
-        .iter()
-        .all(|(code, _)| *code == FieldCode::Unknown || codes.insert(*code as u8))
+    fields.into_iter().map(|(code, _)| code).collect()
 }
 
 /// Whether the values in the header in `bytes` are valid, with no file descriptors for the handles
