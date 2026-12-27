@@ -119,7 +119,7 @@ windows-sys = { version = "0.101", features = [
 ] }
 
 # z-galaxy
-zruntime = { version = "0.2.5", default-features = false }
+zruntime = { version = "0.3.0", default-features = false }
 zcheapstr = { version = "1.3.0", features = ["serde"] }
 
 # The traits through which a connection is handed over, as a record and file descriptors, to a

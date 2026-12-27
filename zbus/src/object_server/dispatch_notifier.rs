@@ -7,7 +7,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use zruntime::{Event, EventListener};
+use zruntime::sync::{Event, EventListener};
 
 use crate::{Connection, Signature, Type, runtime::traits::TaskHandle};
 

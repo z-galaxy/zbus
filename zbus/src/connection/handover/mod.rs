@@ -325,7 +325,7 @@ use std::{
 };
 
 use futures_core::Stream;
-use zruntime::{
+use zruntime::sync::{
     Event, EventListener,
     broadcast::{Receiver, channel},
 };
@@ -2504,7 +2504,7 @@ mod tests {
     use futures_util::StreamExt;
     use ntest::timeout;
     use test_log::test;
-    use zruntime::Event;
+    use zruntime::sync::Event;
 
     use zoter::{Restore, Restored, Save, testing::Manager};
 

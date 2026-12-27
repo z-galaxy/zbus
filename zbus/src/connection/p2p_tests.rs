@@ -2,7 +2,7 @@ use crate::wire::{Endian, NATIVE_ENDIAN};
 use futures_util::TryStreamExt;
 use ntest::timeout;
 use test_log::test;
-use zruntime::Event;
+use zruntime::sync::Event;
 
 use super::{Builder, Connection, socket};
 #[cfg(all(unix, feature = "tokio", feature = "default-rt"))]

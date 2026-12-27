@@ -7,7 +7,7 @@ use zbus::{
     Connection, DBusError, Error, Message, MessageStream, Variant, fdo::PropertiesProxy, message,
     proxy::CacheProperties,
 };
-use zruntime::Event;
+use zruntime::sync::Event;
 
 use super::{
     helpers::{check_hash_map, check_ipv4_address, check_ipv4_address_hashmap},

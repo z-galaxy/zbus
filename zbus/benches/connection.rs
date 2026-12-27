@@ -36,7 +36,7 @@ mod unix {
     use futures_util::TryStreamExt;
     use serde_bytes::Bytes;
     use zbus::{Connection, Guid, Message, connection::Builder};
-    use zruntime::{Event, SharedRuntime};
+    use zruntime::{SharedRuntime, sync::Event};
 
     /// Benchmarks `connection/signal-burst`: bursts of `BURST` signals from a client, taken off the
     /// stream of a server end that checks their bodies, as busd checks those of its clients.

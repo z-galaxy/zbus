@@ -57,7 +57,7 @@ pub(crate) use node::{Node, Unknown};
 /// ```no_run
 /// # use std::error::Error;
 /// use zbus::{Connection, interface};
-/// use zruntime::Event;
+/// use zruntime::sync::Event;
 /// # use zbus::block_on;
 ///
 /// struct Example {

@@ -662,7 +662,7 @@ impl traits::Runtime for GatedRuntime {
 #[derive(Debug, Default)]
 pub(crate) struct Gate {
     open: std::sync::atomic::AtomicBool,
-    opened: zruntime::Event,
+    opened: zruntime::sync::Event,
 }
 
 #[cfg(all(target_os = "linux", feature = "handover", feature = "p2p"))]

@@ -12,7 +12,7 @@ use std::{
     },
 };
 
-use zruntime::{
+use zruntime::sync::{
     Event,
     broadcast::{Receiver, TryRecvError},
 };

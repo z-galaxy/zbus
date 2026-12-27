@@ -9,7 +9,7 @@ use std::{
 
 use futures_core::{Future, Stream};
 use ordered_stream::OrderedFuture;
-use zruntime::broadcast::{Receiver, Sender, channel};
+use zruntime::sync::broadcast::{Receiver, Sender, channel};
 
 use crate::{Error, Message, Result, message::Sequence};
 
