@@ -1,6 +1,6 @@
 use std::num::NonZeroUsize;
 
-use zruntime::broadcast::{Receiver, channel};
+use zruntime::sync::broadcast::{Receiver, channel};
 
 use futures_util::StreamExt;
 use ntest::timeout;

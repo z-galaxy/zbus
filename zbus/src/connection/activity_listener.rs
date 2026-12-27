@@ -4,7 +4,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use zruntime::EventListener;
+use zruntime::sync::EventListener;
 
 /// A future that completes on the next activity on a connection.
 ///

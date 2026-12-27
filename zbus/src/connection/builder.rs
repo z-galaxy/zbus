@@ -8,8 +8,8 @@ use std::{fmt, num::NonZeroU32};
 #[cfg(all(target_os = "linux", feature = "handover"))]
 use zoter::Restored;
 #[cfg(feature = "service")]
-use zruntime::Event;
-use zruntime::broadcast::Receiver as ActiveReceiver;
+use zruntime::sync::Event;
+use zruntime::sync::broadcast::Receiver as ActiveReceiver;
 
 // The stream constructors take an owned socket of the platform's own type, whichever runtime the
 // connection ends up on.

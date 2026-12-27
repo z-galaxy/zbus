@@ -41,7 +41,7 @@ fn iface_and_proxy_unix_p2p() {
 
 #[instrument]
 async fn iface_and_proxy_(#[allow(unused)] p2p: bool) {
-    let event = zruntime::Event::new();
+    let event = zruntime::sync::Event::new();
     #[cfg(feature = "p2p")]
     let guid = zbus::Guid::generate();
 

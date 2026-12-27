@@ -8,7 +8,7 @@ use std::{
 
 use futures_core::stream::{self, FusedStream};
 use ordered_stream::{OrderedStream, PollResult};
-use zruntime::{EventListener, broadcast::Receiver as ActiveReceiver};
+use zruntime::sync::{EventListener, broadcast::Receiver as ActiveReceiver};
 
 use crate::{
     AsyncDrop, Connection, MatchRule, OwnedMatchRule, Result,

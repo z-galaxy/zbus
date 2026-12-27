@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 #[cfg(feature = "comms")]
-use zruntime::{
+use zruntime::sync::{
     Event, EventListener,
     broadcast::{InactiveReceiver, Receiver, Sender as Broadcaster, channel},
 };

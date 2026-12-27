@@ -208,13 +208,13 @@ org.zbus.MyGreeter1                 interface -         -             -
 `ObjectServer` supports various method attributes to declare properties or signals.
 
 This is a more complete example, demonstrating some of its usages. It also shows one of the many
-ways to synchronize with the interface handlers from outside: an `Event` from the `zruntime`
-crate, where zbus's default runtime comes from. An `Event` needs no runtime of its own, so it
-works under Tokio as it does here; add `zruntime` to your own `Cargo.toml` to use it.
+ways to synchronize with the interface handlers from outside: an `Event` from the `sync` module of
+the `zruntime` crate, where zbus's default runtime comes from. An `Event` needs no runtime of its
+own, so it works under Tokio as it does here; add `zruntime` to your own `Cargo.toml` to use it.
 
 ```rust,no_run
 use zbus::{object_server::SignalEmitter, connection::Builder, interface, fdo, Result};
-use zruntime::Event;
+use zruntime::sync::Event;
 
 struct Greeter {
     name: String,

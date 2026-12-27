@@ -18,7 +18,7 @@ use std::{
 use std::{future::Future, pin::Pin, sync::atomic::AtomicBool};
 
 #[cfg(all(target_os = "linux", feature = "handover"))]
-use zruntime::{Event, EventListener};
+use zruntime::sync::{Event, EventListener};
 
 #[cfg(all(target_os = "linux", feature = "handover"))]
 use super::handover::SocketKind;
@@ -1046,7 +1046,7 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "handover"))]
     use zoter::Save;
     #[cfg(all(target_os = "linux", feature = "handover"))]
-    use zruntime::Event;
+    use zruntime::sync::Event;
 
     #[cfg(all(target_os = "linux", feature = "handover"))]
     use super::SocketWrite;

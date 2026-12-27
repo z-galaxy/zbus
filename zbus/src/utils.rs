@@ -226,7 +226,7 @@ mod tests {
     #[test]
     #[timeout(15000)]
     fn block_on_polls_again_once_another_thread_wakes_the_future() {
-        let event = zruntime::Event::new();
+        let event = zruntime::sync::Event::new();
         let listener = event.listen();
         let notifier = thread::spawn(move || {
             // Long enough for the calling thread to be parked by the time the wake-up comes.

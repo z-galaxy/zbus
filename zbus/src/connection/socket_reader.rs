@@ -14,9 +14,9 @@ use std::{
     task::Poll,
 };
 
-use zruntime::Event;
+use zruntime::sync::Event;
 #[cfg(all(target_os = "linux", feature = "handover"))]
-use zruntime::EventListener;
+use zruntime::sync::EventListener;
 
 use crate::{
     Message, OwnedMatchRule,

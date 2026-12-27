@@ -7,7 +7,7 @@
 
 use std::{io, num::NonZeroUsize};
 
-use zruntime::broadcast::{Receiver, RecvError, Sender, channel};
+use zruntime::sync::broadcast::{Receiver, RecvError, Sender, channel};
 
 use super::take_message;
 use crate::{

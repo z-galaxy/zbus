@@ -22,7 +22,7 @@ use std::{
     sync::{Arc, OnceLock, RwLock, RwLockReadGuard},
     task::{Context, Poll},
 };
-use zruntime::{Event, EventListener};
+use zruntime::sync::{Event, EventListener};
 
 mod builder;
 pub use builder::{Builder, CacheProperties};

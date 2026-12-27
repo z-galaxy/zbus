@@ -7,7 +7,7 @@ use std::{
 };
 
 use futures_core::Stream;
-use zruntime::broadcast::Receiver;
+use zruntime::sync::broadcast::Receiver;
 
 use super::{Connection, WeakConnection};
 use crate::{
