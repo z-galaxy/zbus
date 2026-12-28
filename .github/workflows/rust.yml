@@ -84,7 +84,8 @@ jobs:
           cargo --locked clippy --target aarch64-linux-android
 
   linux_test:
-    runs-on: ubuntu-latest
+    # On Ubuntu 26.04, the tests that connect to the same machine over VSOCK fail.
+    runs-on: ubuntu-24.04
     needs: [fmt, clippy]
     env:
       RUSTFLAGS: -D warnings
