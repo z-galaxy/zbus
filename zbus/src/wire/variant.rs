@@ -958,7 +958,9 @@ where
             Signature::Signature => Signature::try_from(v)
                 .map(Variant::Signature)
                 .map_err(Error::custom),
-            Signature::ObjectPath => Ok(Variant::ObjectPath(ObjectPath::from_str_unchecked(v))),
+            Signature::ObjectPath => ObjectPath::try_from(v)
+                .map(Variant::ObjectPath)
+                .map_err(Error::custom),
             _ => Err(self.unexpected_string(v)),
         }
     }
