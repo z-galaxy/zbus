@@ -307,8 +307,14 @@ where
     bytes.extend(already_received_bytes.drain(..num_received));
 
     let mut pos = bytes.len();
-    bytes.resize(len, 0);
     while pos < len {
+        if pos == bytes.len() {
+            // The peer may never send as much as the header of the message says. So we double the
+            // room each time that it's full, up to the length of the message.
+            let room = (len - pos).min(pos.max(ROOM_MIN));
+            bytes.reserve_exact(room);
+            bytes.resize(pos + room, 0);
+        }
         let received = socket.recvmsg(&mut bytes[pos..]).await?;
         #[cfg(unix)]
         let (read, received_fds) = received;
@@ -326,6 +332,11 @@ where
 
     Ok(())
 }
+
+/// The least room to make for the rest of a message, unless less of it is left.
+///
+/// This is more than a Unix socket holds by default on Linux, so one read can take all of that in.
+const ROOM_MIN: usize = 256 * 1024;
 
 #[async_trait::async_trait]
 impl ReadHalf for Box<dyn ReadHalf> {
@@ -519,6 +530,34 @@ mod tests {
 
         let error = receive(&mut bytes, &mut vec![]).unwrap_err();
         assert!(matches!(error, crate::Error::InvalidField));
+    }
+
+    #[test]
+    fn room_for_a_long_message() {
+        // A socket that a message comes in on in pieces.
+        #[derive(Debug)]
+        struct Pieces(Message, usize);
+        #[async_trait::async_trait]
+        impl ReadHalf for Pieces {
+            async fn recvmsg(&mut self, buf: &mut [u8]) -> RecvmsgResult {
+                let Self(msg, pos) = self;
+                // There's only room for about as much again as came in, whatever the header says.
+                assert!(buf.len() <= (*pos).max(256 * 1024), "{pos}: {}", buf.len());
+                let len = buf.len().min(50 * 1024);
+                buf[..len].copy_from_slice(&msg.data()[*pos..][..len]);
+                *pos += len;
+
+                Ok((len, vec![]))
+            }
+        }
+
+        let msg = Message::method_call("/", "Ping")
+            .unwrap()
+            .build(&vec![7u8; 1024 * 1024])
+            .unwrap();
+        let mut socket = Pieces(msg.clone(), 0);
+        let received = block_on(socket.receive_message(0, &mut vec![], &mut vec![])).unwrap();
+        assert_eq!(received.data()[..], msg.data()[..]);
     }
 
     /// Receive a message that the handshake already received, along with its FDs.
