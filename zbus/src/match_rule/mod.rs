@@ -6,14 +6,16 @@ use std::{
     ops::Deref,
 };
 
-use serde::{Deserialize, Serialize, de};
-use zvariant::Structure;
+use serde::{
+    Deserialize, Serialize,
+    de::{self, IgnoredAny},
+};
 
 use crate::{
     Error, Result,
-    message::Type,
+    message::{Message, Type},
     names::{BusName, InterfaceName, MemberName, UniqueName},
-    zvariant::{ObjectPath, Str, Type as VariantType},
+    zvariant::{ObjectPath, Signature, Str, Type as VariantType},
 };
 
 mod builder;
@@ -290,37 +292,56 @@ impl<'m> MatchRule<'m> {
         if self.args().is_empty() && self.arg_paths().is_empty() {
             return Ok(true);
         }
+
+        Ok(self.matches_args(msg))
+    }
+
+    /// Whether `msg` has all the arguments of this rule.
+    ///
+    /// This reads the arguments of `msg` one by one, up to the last one that the rule has. It skips
+    /// those that the rule doesn't have, without making values of them.
+    fn matches_args(&self, msg: &Message) -> bool {
+        // Both are in the order of the indices.
+        let args = self.args().iter().map(|(i, arg)| (*i, arg.as_str()));
+        let paths = self.arg_paths().iter().map(|(i, path)| (*i, path.as_str()));
+        let (mut args, mut paths) = (args.peekable(), paths.peekable());
         let body = msg.body();
-        let structure = match body.deserialize::<Structure<'_>>() {
-            Ok(s) => s,
-            Err(_) => return Ok(false),
-        };
-        let args = structure.fields();
+        let (mut index, mut start) = (0, 0);
 
-        for (i, arg) in self.args() {
-            match args.get(*i as usize) {
-                Some(msg_arg) => match <&str>::try_from(msg_arg) {
-                    Ok(msg_arg) if arg != msg_arg => return Ok(false),
-                    Ok(_) => (),
-                    Err(_) => return Ok(false),
+        while args.peek().is_some() || paths.peek().is_some() {
+            let signature = match body.signature() {
+                Signature::Structure(signatures) => signatures.get(index.into()),
+                signature => (index == 0).then_some(signature),
+            };
+            // `msg` has no such argument.
+            let Some(signature) = signature else {
+                return false;
+            };
+            let arg = args.next_if(|(i, _)| *i == index);
+            let path = paths.next_if(|(i, _)| *i == index);
+            let data = body.data().slice(start..);
+            let len = match (signature, arg, path) {
+                (_, None, None) => match data.deserialize_for_signature(signature) {
+                    Ok((IgnoredAny, len)) => len,
+                    Err(_) => return false,
                 },
-                None => return Ok(false),
-            }
+                (Signature::Str, Some((_, expected)), None)
+                | (Signature::ObjectPath, None, Some((_, expected))) => {
+                    match data.deserialize_for_signature::<_, &str>(signature) {
+                        Ok((arg, len)) if arg == expected => len,
+                        _ => return false,
+                    }
+                }
+                // The argument is of another type.
+                _ => return false,
+            };
+            // If the 0 that ends a string is missing, the end of the string is past that of the
+            // body.
+            start = body.len().min(start + len);
+            index += 1;
         }
 
-        // Path args
-        for (i, path) in self.arg_paths() {
-            match args.get(*i as usize) {
-                Some(msg_arg) => match <ObjectPath<'_>>::try_from(msg_arg) {
-                    Ok(msg_arg) if *path != msg_arg => return Ok(false),
-                    Ok(_) => (),
-                    Err(_) => return Ok(false),
-                },
-                None => return Ok(false),
-            }
-        }
-
-        Ok(true)
+        true
     }
 
     pub(crate) fn fdo_signal_builder<S>(signal_name: S) -> Builder<'m>
@@ -589,5 +610,139 @@ impl<'de> Deserialize<'de> for OwnedMatchRule {
 impl PartialEq<MatchRule<'_>> for OwnedMatchRule {
     fn eq(&self, other: &MatchRule<'_>) -> bool {
         self.0 == *other
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zvariant::{
+        NATIVE_ENDIAN, Value,
+        serialized::{Context, Data},
+    };
+    use test_log::test;
+
+    #[test]
+    fn matches_arguments() {
+        let path = ObjectPath::try_from("/a").unwrap();
+        let msg = signal(&(vec![("x", 1u8)], Value::from("y"), "a", &path, vec!["a"]));
+        assert_matches(
+            &msg,
+            ["arg2='a'", "arg3path='/a'", "arg2='a',arg3path='/a'"],
+        );
+        assert_no_match(
+            &msg,
+            [
+                // Another value.
+                "arg2='b'",
+                "arg3path='/b'",
+                "arg2='a',arg3path='/b'",
+                // Another type.
+                "arg0='x'",
+                "arg1='y'",
+                "arg2path='/a'",
+                "arg3='/a'",
+                "arg4='a'",
+                // No such argument.
+                "arg5='a'",
+            ],
+        );
+
+        let single = signal(&"a");
+        assert_matches(&single, ["arg0='a'"]);
+        assert_no_match(&single, ["arg1='a'"]);
+        // What a container holds isn't an argument.
+        assert_no_match(&signal(&["a"].as_slice()), ["arg0='a'"]);
+        assert_no_match(&signal(&()), ["arg0='a'", "arg1='a'"]);
+    }
+
+    #[test]
+    fn matches_reads_no_argument_after_those_of_the_rule() {
+        let msg = signal(&("a", true, "b"));
+        assert_matches(&msg, ["arg0='a'", "arg2='b'"]);
+
+        // A boolean whose value is neither 0 nor 1. It takes 4 bytes before the last string.
+        let mut bytes = msg.data().to_vec();
+        let end = bytes.len() - 6;
+        bytes[end - 4..end].fill(2);
+        let msg = message(bytes);
+        assert_matches(&msg, ["arg0='a'"]);
+        assert_no_match(&msg, ["arg2='b'"]);
+    }
+
+    #[test]
+    fn matches_a_body_that_ends_in_an_argument() {
+        let msg = signal(&("abc", ""));
+        assert_matches(&msg, ["arg0='abc',arg1=''"]);
+
+        // The body ends before the 0 that ends its first string.
+        let len = 7u32;
+        let mut bytes = msg.data().to_vec();
+        bytes[4..8].copy_from_slice(&len.to_ne_bytes());
+        bytes.truncate(bytes.len() - msg.body().len() + len as usize);
+        assert_no_match(&message(bytes), ["arg1=''"]);
+    }
+
+    #[test]
+    fn matches_several_arguments() {
+        let path = ObjectPath::try_from("/a").unwrap();
+        // The numbers are for the padding before the arguments that follow them.
+        let msg = signal(&("a", 1u8, &path, 2u64, "b", &path));
+        assert_matches(
+            &msg,
+            [
+                "arg0='a',arg2path='/a',arg4='b',arg5path='/a'",
+                "arg0='a',arg4='b'",
+                "arg2path='/a',arg4='b'",
+                "arg2path='/a',arg5path='/a'",
+            ],
+        );
+        assert_no_match(
+            &msg,
+            [
+                // One of them has another value.
+                "arg0='b',arg2path='/a',arg4='b',arg5path='/a'",
+                "arg0='a',arg2path='/b',arg4='b',arg5path='/a'",
+                "arg0='a',arg2path='/a',arg4='a',arg5path='/a'",
+                "arg0='a',arg2path='/a',arg4='b',arg5path='/b'",
+                // An argument can't be both a string and an object path.
+                "arg0='a',arg0path='/a'",
+                "arg2='/a',arg2path='/a'",
+            ],
+        );
+    }
+
+    /// Assert that `msg` matches each of `rules`.
+    fn assert_matches<const N: usize>(msg: &Message, rules: [&str; N]) {
+        for rule in rules {
+            let rule = MatchRule::try_from(rule).unwrap();
+            assert!(rule.matches(msg).unwrap(), "{rule}: {msg:?}");
+        }
+    }
+
+    /// Assert that `msg` matches none of `rules`.
+    fn assert_no_match<const N: usize>(msg: &Message, rules: [&str; N]) {
+        for rule in rules {
+            let rule = MatchRule::try_from(rule).unwrap();
+            assert!(!rule.matches(msg).unwrap(), "{rule}: {msg:?}");
+        }
+    }
+
+    fn signal<B>(body: &B) -> Message
+    where
+        B: Serialize + VariantType,
+    {
+        Message::signal("/org/zbus", "org.zbus.Interface", "Event")
+            .unwrap()
+            .build(body)
+            .unwrap()
+    }
+
+    /// The message whose bytes are `bytes`, without file descriptors.
+    fn message(bytes: Vec<u8>) -> Message {
+        let context = Context::new_dbus(NATIVE_ENDIAN, 0);
+
+        // SAFETY: The bytes are those of a message of this process.
+        unsafe { Message::from_bytes(Data::new(bytes, context)) }.unwrap()
     }
 }
