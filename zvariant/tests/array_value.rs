@@ -1,7 +1,11 @@
 #![cfg_attr(feature = "gvariant", allow(deprecated))]
 
 use std::vec;
-use zvariant::{Array, LE, Type, Value, serialized::Context, to_bytes};
+use zvariant::{
+    Array, LE, Type, Value,
+    serialized::{Context, Data},
+    to_bytes,
+};
 
 #[macro_use]
 mod common {
@@ -348,4 +352,14 @@ fn array_value() {
     assert_eq!(encoded.len(), 1);
     assert_eq!(encoded[0], 0);
     let _decoded: [u64; 0] = encoded.deserialize().unwrap().0;
+}
+
+#[test]
+fn array_longer_than_the_data() {
+    // On a 32-bit platform, the end of the second one is past the greatest `usize`.
+    for len in [8, u32::MAX] {
+        let bytes = [len.to_le_bytes(), 1_u32.to_le_bytes()].concat();
+        let data = Data::new(bytes, Context::new_dbus(LE, 0));
+        data.deserialize::<Vec<u32>>().unwrap_err();
+    }
 }
