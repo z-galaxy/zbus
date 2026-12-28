@@ -8,6 +8,8 @@ git_release_name = "{{ package }}-{{ version }}"
 
 # Enable all release features.
 git_release_enable = true
+# The latest release on GitHub is one of zbus 6, and a release of this branch doesn't change that.
+git_release_latest = false
 git_tag_enable = true
 publish = true
 semver_check = true

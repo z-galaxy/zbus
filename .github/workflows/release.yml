@@ -1,0 +1,77 @@
+# Releases of the zbus 5 series with release-plz, built from the fork at
+# https://github.com/zeenix/release-plz.
+#
+# - A push to `zbus-5` publishes the packages whose versions aren't on crates.io yet, tags them and
+#   creates their GitHub releases, if it changes a `CHANGELOG.md` and any pushed commit message
+#   contains 🔖. The merge of a release PR is such a push. A manual run on `zbus-5` publishes without
+#   either check.
+# - Release PRs are prepared by hand, because release-plz would compare the packages with their
+#   latest versions on crates.io, which are those of zbus 6.
+#
+# release-plz works on GitHub with the token in the `RELEASE_PLZ_TOKEN` secret, which needs write
+# access to the contents of the repository.
+#
+# Packages are published with the crates.io token in the `CARGO_REGISTRY_TOKEN` secret or, if
+# there's none, through crates.io's trusted publishing, which is set up for a workflow of this name
+# in this repository, on any branch.
+name: Release
+
+on:
+  push:
+    branches: [zbus-5]
+    paths: ["**/CHANGELOG.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    if: >-
+      github.repository == 'z-galaxy/zbus' && github.ref == 'refs/heads/zbus-5' &&
+      (github.event_name == 'workflow_dispatch' ||
+      contains(join(github.event.commits.*.message), '🔖'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # For crates.io's trusted publishing.
+      id-token: write
+    # A group of its own: GitHub cancels a run that waits for another one of its group as soon as a
+    # third comes, so a release of `main` could cancel one of this branch.
+    concurrency: release-plz-release-zbus-5
+    steps:
+      - name: Check the token
+        env:
+          GIT_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
+        run: |
+          if [ -z "$GIT_TOKEN" ]; then
+            echo "::error::The RELEASE_PLZ_TOKEN secret isn't set."
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      # The latest revision of the fork, which the build of release-plz is cached for.
+      - name: Look up the revision of release-plz
+        id: release-plz
+        run: |
+          rev=$(git ls-remote --exit-code https://github.com/zeenix/release-plz refs/heads/main)
+          echo "rev=${rev%%[[:space:]]*}" >> "$GITHUB_OUTPUT"
+      - name: Install release-plz
+        uses: taiki-e/cache-cargo-install-action@v3
+        with:
+          tool: release-plz
+          git: https://github.com/zeenix/release-plz
+          rev: ${{ steps.release-plz.outputs.rev }}
+      - name: Release
+        env:
+          GIT_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
+          CRATES_IO_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          # Even set to an empty string, `CARGO_REGISTRY_TOKEN` rules out trusted publishing.
+          if [ -n "$CRATES_IO_TOKEN" ]; then
+            export CARGO_REGISTRY_TOKEN="$CRATES_IO_TOKEN"
+          fi
+          release-plz release
