@@ -13,10 +13,7 @@ use winnow::{
     token::{any, take},
 };
 use zbus_names::{BusName, ErrorName, InterfaceName, MemberName, UniqueName};
-use zvariant::{
-    Endian, ObjectPath, Signature, Type, Value, as_value,
-    serialized::{self, Format},
-};
+use zvariant::{Endian, ObjectPath, Signature, Type, Value, as_value, serialized};
 
 use crate::{
     message::{FieldCode, Message, header::MIN_MESSAGE_SIZE},
@@ -401,53 +398,91 @@ fn skip_field(header: &serialized::Data<'_, '_>, pos: usize) -> crate::Result<us
 
 /// Skip a variant in `depth` containers: the signature of its value, then the value.
 fn skip_variant(input: &mut Input<'_>, endian: Endian, depth: u8) -> Result<(), EmptyError> {
-    let signature = terminated(length_take(any), 0)
-        .try_map(std::str::from_utf8)
-        // zvariant only has a type for handles on Unix. They have the size and alignment of a `u`.
-        .try_map(|signature| signature.replace('h', "u").parse::<Signature>())
-        // An empty signature is of no type, and D-Bus doesn't have the maybe type.
-        .verify(|signature| *signature != Signature::Unit && !signature.contains_maybe())
-        .parse_next(input)?;
+    let signature = terminated(length_take(any), 0).parse_next(input)?;
 
-    skip_value(input, &signature, endian, depth + 1)
+    match skip_value(input, signature, endian, depth + 1)? {
+        [] => Ok(()),
+        // The signature of a variant is that of a single type.
+        _ => Err(EmptyError),
+    }
 }
 
-/// Skip a value of the type of `signature`, in `depth` containers. An array is skipped as a whole,
-/// without a look at its elements.
-fn skip_value(
+/// Skip a value of the first complete type of `signature`, in `depth` containers. The result is the
+/// rest of `signature`.
+///
+/// Nothing reads the value. So this only checks its padding and what tells where it ends. An array
+/// is skipped as a whole, whatever the type of its elements. That type can have more nested arrays
+/// than the specification allows.
+fn skip_value<'s>(
     input: &mut Input<'_>,
-    signature: &Signature,
+    signature: &'s [u8],
     endian: Endian,
     depth: u8,
-) -> Result<(), EmptyError> {
+) -> Result<&'s [u8], EmptyError> {
     // A value can be in no more containers, which also keeps the recursion bounded.
     if depth > MAX_DEPTH {
         return Err(EmptyError);
     }
-    let alignment = signature.alignment(Format::DBus);
-    padding(alignment).parse_next(input)?;
+    let (&code, mut rest) = signature.split_first().ok_or(EmptyError)?;
+    padding(alignment(code)).parse_next(input)?;
     let len = take(4usize).map(|len: &[u8]| endian.read_u32(len));
 
-    match signature {
+    match code {
         // The length of a string, or of a signature, doesn't count the 0 that ends it.
-        Signature::Str | Signature::ObjectPath => (length_take(len), any).void().parse_next(input),
-        Signature::Signature => (length_take(any), any).void().parse_next(input),
-        Signature::Variant => skip_variant(input, endian, depth),
+        b's' | b'o' => (length_take(len), any).void().parse_next(input)?,
+        b'g' => (length_take(any), any).void().parse_next(input)?,
+        b'v' => skip_variant(input, endian, depth)?,
         // The length of an array doesn't count the padding before its first element.
-        Signature::Array(element) => {
-            let element = element.signature().alignment(Format::DBus);
-            length_take(terminated(len, padding(element)))
+        b'a' => {
+            let element_len = complete_type_len(rest)?;
+            length_take(terminated(len, padding(alignment(rest[0]))))
                 .void()
-                .parse_next(input)
+                .parse_next(input)?;
+            rest = &rest[element_len..];
         }
-        Signature::Dict { .. } => length_take(terminated(len, padding(8)))
-            .void()
-            .parse_next(input),
-        Signature::Structure(fields) => fields
-            .iter()
-            .try_for_each(|field| skip_value(input, field, endian, depth + 1)),
-        // The values of any other type are of a fixed size, which is their alignment.
-        _ => take(alignment).void().parse_next(input),
+        b'(' => {
+            while !rest.starts_with(b")") {
+                rest = skip_value(input, rest, endian, depth + 1)?;
+            }
+            rest = &rest[1..];
+        }
+        // The values of the other basic types are of a fixed size. That size is their alignment.
+        code if is_basic(code) => take(alignment(code)).void().parse_next(input)?,
+        _ => return Err(EmptyError),
+    }
+
+    Ok(rest)
+}
+
+/// The length of the first complete type of `signature`.
+fn complete_type_len(signature: &[u8]) -> Result<usize, EmptyError> {
+    match signature.first() {
+        Some(b'a') => Ok(1 + complete_type_len(&signature[1..])?),
+        Some(b'(' | b'{') => {
+            let mut len = 1;
+            while !matches!(signature.get(len), Some(b')' | b'}')) {
+                len += complete_type_len(&signature[len..])?;
+            }
+
+            Ok(len + 1)
+        }
+        Some(&code) if is_basic(code) => Ok(1),
+        _ => Err(EmptyError),
+    }
+}
+
+/// Whether `code` is that of a basic type, or of a variant: a complete type of a single code.
+fn is_basic(code: u8) -> bool {
+    b"ybnqiuhxtdsogv".contains(&code)
+}
+
+/// The alignment of a value of the type whose code is `code`.
+fn alignment(code: u8) -> usize {
+    match code {
+        b'y' | b'g' | b'v' => 1,
+        b'n' | b'q' => 2,
+        b'x' | b't' | b'd' | b'(' | b'{' => 8,
+        _ => 4,
     }
 }
 

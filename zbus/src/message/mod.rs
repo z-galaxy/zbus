@@ -497,6 +497,42 @@ mod tests {
         Message::from_raw_parts(method_call(&field), 0).unwrap();
     }
 
+    /// A field with an unknown code is ignored even if the type of its value has more nested arrays
+    /// than the specification allows. The field after it is read. Not every bus counts the arrays
+    /// in a type the same way.
+    #[test]
+    fn arrays_nested_too_deep_in_unknown_header_fields() {
+        // An array of an empty array.
+        let array = [4, 0, 0, 0, 0, 0, 0, 0];
+        for (signature, value) in [
+            ([&[b'a'; 33][..], b"y"].concat(), &array[..]),
+            // As many as a signature has room for.
+            ([&[b'a'; 254][..], b"y"].concat(), &array),
+            // The first field of a structure in an array, and one of a structure between others.
+            ([&b"a("[..], &[b'a'; 32], b"y)"].concat(), &[0; 8]),
+            (
+                [&b"(ut"[..], &[b'a'; 33], b"(yv)u)"].concat(),
+                &[
+                    7, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, //
+                    4, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0,
+                ],
+            ),
+        ] {
+            let mut fields = vec![10, signature.len().try_into().unwrap()];
+            fields.extend(&signature);
+            fields.push(0);
+            let alignment = if signature[0] == b'(' { 8 } else { 4 };
+            fields.resize(fields.len().next_multiple_of(alignment), 0);
+            fields.extend(value);
+            fields.resize(fields.len().next_multiple_of(8), 0);
+            fields.extend([3, 1, b's', 0, 4, 0, 0, 0]);
+            fields.extend(b"Ping\0");
+
+            let msg = Message::from_raw_parts(method_call(&fields), 0).unwrap();
+            assert_eq!(msg.header().member().unwrap(), "Ping", "{signature:?}");
+        }
+    }
+
     #[test]
     fn invalid_header_fields() {
         for field in [
@@ -504,6 +540,10 @@ mod tests {
             &[10, 0, 0][..],
             &[10, 1, b'(', 0, 0, 0, 0, 0],
             &[10, 2, b'm', b'y', 0, 7],
+            // An array whose elements are of no known type. So there's no telling their padding.
+            &[10, 2, b'a', b'z', 0, 0, 0, 0, 0, 0, 0, 0],
+            // Two values in a variant.
+            &[10, 2, b'u', b'u', 0, 0, 0, 0, 7, 0, 0, 0, 7, 0, 0, 0],
             // A signature without the 0 that ends it, and padding that isn't 0.
             &[10, 1, b'y', b'y', 7],
             &[10, 1, b't', 0, 0, 0, 0, 1, 7, 0, 0, 0, 0, 0, 0, 0],
