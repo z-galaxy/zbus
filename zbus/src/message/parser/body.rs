@@ -4,8 +4,10 @@
 //! A bus passes the bodies of messages on as they are, so this is all that checks them before
 //! their recipients do. It goes over the values in the order of the signature, with the signature
 //! as it's written: a variant carries the signature of its value, which is then only checked,
-//! rather than parsed, and nothing is allocated. An array of numbers of a fixed size, but for
-//! booleans, is skipped in one step, so that a byte array costs no more than a number does.
+//! rather than parsed. Nothing is allocated, but for a temporary copy of a signature off Unix, if
+//! the signature has the type of a file descriptor in it (see [`platform_signature`]). An array of
+//! numbers of a fixed size, but for booleans, is skipped in one step, so that a byte array costs no
+//! more than a number does.
 //!
 //! Like the parser of the header, it's compiled once for each byte order, and its error is small,
 //! so that what each step returns fits in registers: a value of [`Error`] is made of the error only
@@ -26,7 +28,11 @@ use super::{
     Input,
     byte_order::{BigEndian, ByteOrder, LittleEndian},
 };
-use crate::{Error, MaxDepthExceeded, Result, message::EndianSig, wire::MAX_ARRAY_LEN};
+use crate::{
+    Error, MaxDepthExceeded, Result,
+    message::EndianSig,
+    wire::{MAX_ARRAY_LEN, signature::platform_signature},
+};
 
 /// Check that `body`, from its first byte to its last, holds values of the types of `signature` in
 /// turn, in the byte order of `endian_sig`, with `fds` file descriptors for those among them to
@@ -339,7 +345,7 @@ fn signature_value<'i>(input: &mut Input<'i>) -> Check<&'i [u8]> {
 /// Check `signature`, of a `g` or a `v`, which isn't of a basic type, nor of an array of one.
 fn complex_signature(signature: &[u8]) -> Check<()> {
     // No type has 0 for its code, so the parser rejects a signature with a 0 in it.
-    signature::validate(signature).map_err(|_| Invalid::Signature)
+    signature::validate(&platform_signature(signature)).map_err(|_| Invalid::Signature)
 }
 
 /// A string, as an `s` and an `o` hold it: its length, in a `u32`, its bytes, and a 0. Its bytes.
@@ -458,13 +464,12 @@ fn is_str(string: &[u8]) -> bool {
 
 /// Whether `code` is that of a basic type, or of a variant: a complete type of a single code.
 fn is_basic(code: u8) -> bool {
-    match code {
-        b'y' | b'b' | b'n' | b'q' | b'i' | b'u' | b'x' | b't' | b'd' | b's' | b'o' | b'g'
-        | b'v' => true,
-        // A file descriptor isn't a type but on Unix.
-        b'h' => cfg!(unix),
-        _ => false,
-    }
+    let number = matches!(
+        code,
+        b'y' | b'b' | b'n' | b'q' | b'i' | b'u' | b'h' | b'x' | b't' | b'd'
+    );
+
+    number || matches!(code, b's' | b'o' | b'g' | b'v')
 }
 
 /// How many levels deep the values of the first complete type of `signature` go, and its length.
@@ -884,7 +889,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn fds() {
         assert_eq!(validate(&[1, 0, 0, 0], b"h", EndianSig::Little, 2), Ok(()));
@@ -900,6 +904,13 @@ mod tests {
             validate(&[4, 0, 0, 0, 1, 0, 0, 0], b"ah", EndianSig::Little, 1),
             Err(Error::UnknownFd)
         );
+        // A signature can have their type without any of them. So can the signature of a variant.
+        check(b"g", &[1, b'h', 0]).unwrap();
+        check(
+            b"v",
+            &[4, b'a', b'(', b'h', b')', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        )
+        .unwrap();
     }
 
     #[test]

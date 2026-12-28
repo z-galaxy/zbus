@@ -37,7 +37,6 @@ pub(crate) struct QuickFields {
 
 impl QuickFields {
     /// The number of file descriptors that accompany the message.
-    #[cfg(unix)]
     pub(crate) fn unix_fds(&self) -> Option<u32> {
         self.unix_fds
     }

@@ -63,6 +63,15 @@ fn decoding_fields_of_another_type() {
         Error::Failure("invalid value: string \"ay\", expected a value of signature `o`".into())
     );
     assert_eq!(parse(&bytes).unwrap_err(), Error::InvalidField);
+
+    // A reply serial and a number of file descriptors are each a `u32`. A handle isn't one, even
+    // off Unix, where zbus reads the handles in a body as `u32`s.
+    for code in [FieldCode::ReplySerial, FieldCode::UnixFDs] {
+        let bytes = raw_header(&[code as u8, 1, b'h', 0, 7, 0, 0, 0]);
+        let data = Data::new(&bytes[..], Context::new(LE, 0));
+        assert!(data.deserialize::<Header<'_>>().is_err(), "{code:?}");
+        assert_eq!(parse(&bytes).unwrap_err(), Error::InvalidField, "{code:?}");
+    }
 }
 
 #[test]
@@ -115,10 +124,34 @@ fn unknown_fields() {
     assert_eq!(header(&bytes).member().unwrap(), "Ping");
     assert_same(&bytes);
 
-    // The file descriptor of a handle isn't looked up. There are handles on Unix only.
+    // The file descriptor of a handle isn't looked up.
     let bytes = raw_header(&[10, 1, b'h', 0, 7, 0, 0, 0]);
-    assert_eq!(parse(&bytes).is_ok(), cfg!(unix));
+    assert!(parse(&bytes).is_ok());
     assert_same(&bytes);
+}
+
+/// A field with an unknown code is ignored on every platform, even if its value holds handles. The
+/// fields after it are read.
+#[test]
+fn handles_in_unknown_fields() {
+    for field in [
+        &[10, 1, b'h', 0, 7, 0, 0, 0][..],
+        // In an array, in a structure, as the key of a dict, and in a variant in the variant.
+        &[10, 2, b'a', b'h', 0, 0, 0, 0, 4, 0, 0, 0, 7, 0, 0, 0],
+        &[10, 4, b'(', b'y', b'h', b')', 0, 0, 7, 0, 0, 0, 7, 0, 0, 0],
+        &[
+            10, 5, b'a', b'{', b'h', b'y', b'}', 0, 5, 0, 0, 0, 0, 0, 0, 0, //
+            7, 0, 0, 0, 7, 0, 0, 0,
+        ],
+        &[10, 1, b'v', 0, 1, b'h', 0, 0, 7, 0, 0, 0, 0, 0, 0, 0],
+    ] {
+        let member = [&[3, 1, b's', 0, 4, 0, 0, 0], &b"Ping\0"[..]].concat();
+        let bytes = raw_header(&[field, &member].concat());
+        assert_eq!(header(&bytes).member().unwrap(), "Ping", "{field:?}");
+        // The value is valid if the message has the file descriptor.
+        assert!(validate_header(&bytes, 8).is_ok(), "{field:?}");
+        assert!(!is_valid(&bytes), "{field:?}");
+    }
 }
 
 #[test]
@@ -366,7 +399,9 @@ fn assert_same(bytes: &[u8]) {
 /// `codes`, are valid beyond what decoding through serde checks: whether their values are, and no
 /// known field comes twice.
 fn canonical_fields(bytes: &[u8], codes: &[FieldCode]) -> bool {
-    if !is_valid(bytes) {
+    // A handle counts as valid here. If it didn't, a handle that decodes as the number of a known
+    // field would go unnoticed.
+    if validate_header(bytes, u32::MAX).is_err() {
         return false;
     }
     let mut known = HashSet::new();

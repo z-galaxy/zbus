@@ -21,6 +21,7 @@ use crate::wire::{
     Array, Dict, DynamicType, ObjectPath, OwnedVariant, Signature, Str, Structure,
     StructureBuilder, Type, array_display_fmt, dict_display_fmt,
     shared_signature::{SharedSignature, SignatureRef},
+    signature::platform_signature,
     structure_display_fmt,
     utils::*,
 };
@@ -108,7 +109,8 @@ pub enum Variant<'a> {
     U16(u16),
     /// An `INT32` (`i`).
     I32(i32),
-    /// A `UINT32` (`u`).
+    /// A `UINT32` (`u`). On platforms other than Unix, also a `UNIX_FD` (`h`), which a message
+    /// holds as such a number.
     U32(u32),
     /// An `INT64` (`x`).
     I64(i64),
@@ -682,9 +684,11 @@ impl<'de> Visitor<'de> for ValueVisitor {
     where
         V: SeqAccess<'de>,
     {
-        let signature = visitor.next_element::<Signature>()?.ok_or_else(|| {
-            Error::invalid_value(Unexpected::Other("nothing"), &"a Variant signature")
-        })?;
+        let signature = visitor
+            .next_element_seed(ValueSignatureSeed)?
+            .ok_or_else(|| {
+                Error::invalid_value(Unexpected::Other("nothing"), &"a Variant signature")
+            })?;
         let signature = SharedSignature::new(signature);
         let seed = ValueSeed::<Variant<'_>> {
             signature: signature.as_ref(),
@@ -700,9 +704,11 @@ impl<'de> Visitor<'de> for ValueVisitor {
     where
         V: MapAccess<'de>,
     {
-        let (_, signature) = visitor.next_entry::<&str, Signature>()?.ok_or_else(|| {
-            Error::invalid_value(Unexpected::Other("nothing"), &"a Variant signature")
-        })?;
+        let (_, signature) = visitor
+            .next_entry_seed(PhantomData::<&str>, ValueSignatureSeed)?
+            .ok_or_else(|| {
+                Error::invalid_value(Unexpected::Other("nothing"), &"a Variant signature")
+            })?;
         let _ = visitor.next_key::<&str>()?;
 
         let signature = SharedSignature::new(signature);
@@ -711,6 +717,36 @@ impl<'de> Visitor<'de> for ValueVisitor {
             phantom: PhantomData,
         };
         visitor.next_value_seed(seed)
+    }
+}
+
+/// Reads the signature of the value of a `Variant`, with only the types that `Signature` has on the
+/// platform.
+struct ValueSignatureSeed;
+
+impl<'de> DeserializeSeed<'de> for ValueSignatureSeed {
+    type Value = Signature;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Signature, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for ValueSignatureSeed {
+    type Value = Signature;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a Variant signature")
+    }
+
+    fn visit_str<E>(self, signature: &str) -> Result<Signature, E>
+    where
+        E: Error,
+    {
+        Signature::from_bytes(&platform_signature(signature.as_bytes())).map_err(Error::custom)
     }
 }
 

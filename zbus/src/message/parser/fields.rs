@@ -23,7 +23,7 @@ use super::{
 use crate::{
     Signature,
     message::FieldCode,
-    wire::{DICT_ENTRY_ALIGNMENT_DBUS, Endian},
+    wire::{DICT_ENTRY_ALIGNMENT_DBUS, Endian, signature::platform_signature},
 };
 
 /// The header fields, up to the end of `input`, which is where the fields end.
@@ -132,7 +132,7 @@ fn body_signature(input: &mut Input<'_>) -> PResult<Field> {
     let len = any(input)?;
     let (pos, signature) = nul_terminated(input, len.into())?;
 
-    Signature::from_message_body_bytes(signature)
+    Signature::from_message_body_bytes(&platform_signature(signature))
         .map(|signature| Field::signature(signature, pos))
         .map_err(|_| ParseError::Signature)
 }
@@ -153,7 +153,8 @@ fn unknown_field<O: ByteOrder>(input: &mut Input<'_>) -> PResult<Field> {
 fn skip_variant(input: &mut Input<'_>, endian: Endian, depth: u8) -> PResult<()> {
     let len = any(input)?;
     let (_, signature) = nul_terminated(input, len.into())?;
-    let signature = Signature::from_bytes(signature).map_err(|_| ParseError::Field)?;
+    let signature =
+        Signature::from_bytes(&platform_signature(signature)).map_err(|_| ParseError::Field)?;
     // An empty signature is of no type. Where zbus_utils is built for GVariant as well, a signature
     // can have the maybe type, which has no alignment in D-Bus.
     if len == 0 || signature.contains_maybe() {

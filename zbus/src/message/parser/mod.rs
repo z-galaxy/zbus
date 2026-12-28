@@ -24,8 +24,9 @@
 //! the body, through [`validate_header`].
 //!
 //! Decoding through serde skips the value as well, but goes over the elements of the arrays in it,
-//! looks up the file descriptors of its handles, and allows it one level of nesting less, as it
-//! counts the structure of the header as one. So it rejects some values that the parser skips.
+//! looks up the file descriptors of its handles on Unix, and allows it one level of nesting less,
+//! as it counts the structure of the header as one. So it rejects some values that the parser
+//! skips.
 //!
 //! It's made of winnow's combinators, but for the `u32`s, which are taken as 4 bytes and converted
 //! at once: winnow's parsers of integers build them a byte at a time, which takes more

@@ -451,11 +451,7 @@ impl Message {
     pub(crate) fn validate_body(&self) -> Result<()> {
         let bytes = self.inner.bytes.bytes();
         let quick_fields = self.quick_fields();
-        #[cfg(unix)]
         let fds = quick_fields.unix_fds().unwrap_or(0);
-        // Without file descriptors, a signature can't have them.
-        #[cfg(not(unix))]
-        let fds = 0;
         // The parser checked the known fields already, and few messages have others.
         if quick_fields.unknown() {
             parser::validate_header(bytes, fds)?;

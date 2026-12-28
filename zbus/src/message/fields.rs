@@ -9,7 +9,7 @@ use crate::{
     ObjectPath, Signature, Type, Variant,
     message::FieldCode,
     names::{BusName, ErrorName, InterfaceName, MemberName, UniqueName},
-    wire::as_variant,
+    wire::{as_variant, signature::platform_signature},
 };
 
 /// A collection of [`Field`] instances.
@@ -256,7 +256,7 @@ impl Visitor<'_> for BodySignatureVisitor {
     where
         E: Error,
     {
-        Signature::from_message_body_bytes(value.as_bytes())
+        Signature::from_message_body_bytes(&platform_signature(value.as_bytes()))
             .map(BodySignature)
             .map_err(Error::custom)
     }

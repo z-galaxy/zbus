@@ -565,6 +565,35 @@ fn validating_unknown_header_fields() {
     }
 }
 
+/// Off Unix, file descriptors in a body are read as the `u32`s that they are in the bytes of the
+/// message. So are those in a variant.
+#[cfg(not(unix))]
+#[test]
+fn file_descriptors_in_a_body() {
+    use crate::{Variant, as_variant, message::Header};
+
+    let msg = received(b"ah", &[4, 0, 0, 0, 7, 0, 0, 0]);
+    assert_eq!(msg.header().signature(), "au");
+    let (header, _) = msg.data().deserialize::<Header<'_>>().unwrap();
+    assert_eq!(header.signature(), "au");
+    assert_eq!(msg.body().signature(), "au");
+    assert_eq!(msg.body().deserialize::<Vec<u32>>().unwrap(), [7]);
+
+    let body = received(b"v", &[1, b'h', 0, 0, 7, 0, 0, 0]).body();
+    assert_eq!(body.deserialize::<Variant<'_>>().unwrap(), Variant::U32(7));
+    // Expecting a `u32` in the variant is an error, as it is on Unix.
+    let value = body.deserialize::<as_variant::Deserialize<'_, u32>>();
+    assert!(value.is_err());
+    // An empty array, so only the signature has the type.
+    let body = received(
+        b"v",
+        &[4, b'a', b'(', b'h', b')', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    )
+    .body();
+    let array = body.deserialize::<Variant<'_>>().unwrap();
+    assert_eq!(array.value_signature(), "a(u)");
+}
+
 /// A body is sent as the values that it holds, one after the other, and read back with the
 /// signature of what it was built from: a structure that is the whole body is its fields, but
 /// a body of one structure stays one.
