@@ -185,3 +185,17 @@ fn newtype_converts_from_and_to_value_of_any_lifetime() {
     let value: Variant<'static> = Flags(0x2).into();
     assert_eq!(Flags::try_from(value).unwrap(), Flags(0x2));
 }
+
+#[test]
+fn struct_from_structure_with_fewer_fields() {
+    #[derive(Variant, OwnedVariant, Debug, PartialEq)]
+    struct Struct {
+        field1: String,
+        field2: u32,
+    }
+
+    let value = Variant::from(("a",));
+    let owned = OwnedVariant::try_from(&value).unwrap();
+    assert_eq!(Struct::try_from(value), Err(Error::IncorrectType));
+    assert_eq!(Struct::try_from(owned), Err(Error::IncorrectType));
+}

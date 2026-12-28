@@ -353,10 +353,12 @@ macro_rules! tuple_impls {
             {
                 type Error = crate::Error;
 
-                fn try_from(mut s: Structure<'a>) -> core::result::Result<Self, Self::Error> {
+                fn try_from(s: Structure<'a>) -> core::result::Result<Self, Self::Error> {
+                    let mut fields = s.fields.into_iter();
+
                     Ok((
                     $(
-                         $name::try_from(s.fields.remove(0))?,
+                        $name::try_from(fields.next().ok_or(crate::Error::IncorrectType)?)?,
                     )+
                     ))
                 }
