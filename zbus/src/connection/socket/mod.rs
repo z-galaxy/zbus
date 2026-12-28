@@ -212,10 +212,10 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
         already_received_bytes: &mut Vec<u8>,
         #[cfg(unix)] already_received_fds: &mut Vec<OwnedFd>,
     ) -> crate::Result<Message> {
-        // The primary header says how long the whole message is, so it is read on its own first,
-        // and the message gets an allocation of its exact length once it is in. Each read is
-        // straight into `already_received_bytes`, no further than the end of the message, and
-        // into room for no more than `READ_MAX` bytes of it.
+        // The primary header says how long the whole message is, so it is read on its own first.
+        // Each read is straight into `already_received_bytes`, no further than the end of the
+        // message, and into room for no more than `READ_MAX` bytes of it. The allocation grows as
+        // the bytes of the message come in, up to its exact length.
         loop {
             let have = already_received_bytes.len();
             let want = if have < MIN_MESSAGE_SIZE {
@@ -239,8 +239,11 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
 
                 len
             };
-            already_received_bytes.reserve_exact(want - have);
-            let mut room = Room::new(already_received_bytes, want.min(have + READ_MAX));
+            if already_received_bytes.capacity() == have {
+                already_received_bytes.reserve_exact(room_for_more(have, want));
+            }
+            let end = want.min(already_received_bytes.capacity());
+            let mut room = Room::new(already_received_bytes, end.min(have + READ_MAX));
             let received = self.recvmsg(room.unfilled()).await;
             #[cfg(unix)]
             let (read, fds) = received?;
@@ -592,6 +595,22 @@ pub(crate) fn take_message(
 /// than this is read in pieces of no more than this.
 const READ_MAX: usize = 64 * 1024;
 
+/// How much room to add to the allocation of a message once the `have` bytes of the message that
+/// came in have filled it. The whole message is `len` bytes long.
+///
+/// The peer may never send as much as the header of the message says. So the allocation doubles
+/// each time that it's full, from [`ROOM_MIN`] on, up to the length of the message. It then stays
+/// in proportion to what came in.
+pub(crate) fn room_for_more(have: usize, len: usize) -> usize {
+    (len - have).min(have.max(ROOM_MIN))
+}
+
+/// The least room that [`room_for_more`] adds, unless less of the message is left.
+///
+/// This is more than a Unix socket holds by default on Linux, so one read can take all of that in.
+/// Most messages longer than the buffer of a reader get their exact length at once.
+const ROOM_MIN: usize = 256 * 1024;
+
 /// Room at the end of a buffer for a read to fill, which the buffer gives up again when this is
 /// dropped, but for what the read is said to have filled.
 ///
@@ -842,6 +861,38 @@ mod tests {
         assert_eq!(&received.data()[..], &msg.data()[..]);
         assert!(bytes.is_empty(), "bytes were left over");
         assert_eq!(half.largest_room, READ_MAX);
+    }
+
+    /// The allocation of a message grows as the message comes in, up to the length of the message.
+    #[test]
+    #[timeout(15000)]
+    fn a_message_takes_memory_as_it_comes_in() {
+        let msg = Message::method_call("/", "Test")
+            .build(&vec![7u8; 1024 * 1024])
+            .unwrap();
+        let len = msg.data().len();
+        let mut half = Scripted::default();
+        let mut bytes = vec![];
+        #[cfg(unix)]
+        let mut fds = vec![];
+
+        let mut have = 0;
+        for piece in pieces(&msg.data()[..], &[READ_MAX]) {
+            have += piece.len();
+            half.push(piece);
+            let received = half.receive(
+                &mut bytes,
+                #[cfg(unix)]
+                &mut fds,
+            );
+
+            assert_eq!(received.is_some(), have == len);
+            let room = bytes.capacity();
+            assert!(
+                room <= len.min(have + have.max(ROOM_MIN)),
+                "{room} bytes for the {have} bytes of the message in",
+            );
+        }
     }
 
     /// Each message takes as many of the file descriptors that came in as its header counts, in

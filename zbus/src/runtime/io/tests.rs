@@ -1142,6 +1142,45 @@ where
     );
 }
 
+/// The allocation of a message longer than the buffer of a reader grows as the message comes in, up
+/// to the length of the message.
+#[cfg(unix)]
+#[test]
+#[timeout(15000)]
+fn a_long_message_takes_memory_as_it_comes_in() {
+    let msg = Message::method_call("/", "Test")
+        .build(&vec![7u8; 1024 * 1024])
+        .unwrap();
+
+    under_every_runtime(|runtime| {
+        let msg = &msg;
+
+        async move {
+            let rooms = Arc::new(Mutex::new(vec![]));
+            let script = VecDeque::from([(msg.data().to_vec(), vec![])]);
+            let ops = Rooms(Scripted(Mutex::new(script)), rooms.clone());
+            let (mut reader, _peer) = scripted(&runtime, ops);
+
+            let received = reader
+                .receive_message(0, &mut vec![], &mut vec![])
+                .await
+                .unwrap();
+
+            assert_eq!(&received.data()[..], &msg.data()[..]);
+            // Each read fills the room that it's given.
+            let mut have = 0;
+            for room in &*rooms.lock().unwrap() {
+                assert!(
+                    *room <= have.max(256 * 1024),
+                    "{room} bytes of room, with {have} bytes of the message in",
+                );
+                have += room;
+            }
+            assert_eq!(have, msg.data().len(), "the message has room left over");
+        }
+    });
+}
+
 /// What a reader read and is yet to return in a message is what it hands over: exactly the bytes
 /// that are yet to be taken as messages, and the file descriptors that wait, all of their sets in
 /// one list, in the order that they came in. That holds wherever the reader is stopped: by
@@ -1735,7 +1774,7 @@ where
 ///
 /// The other end has written a byte, which the reads of `ops` leave alone, so the socket stays
 /// readable for any runtime that waits for it to be before each read.
-#[cfg(all(target_os = "linux", feature = "handover"))]
+#[cfg(unix)]
 fn scripted<O>(runtime: &Runtime, ops: O) -> (Box<dyn ReadHalf>, UnixStream)
 where
     O: SocketOps,
@@ -1779,11 +1818,11 @@ impl SocketOps for Stalling {
 }
 
 /// The operations of a [`Scripted`] socket that note how much room each read is given.
-#[cfg(all(target_os = "linux", feature = "handover"))]
+#[cfg(unix)]
 #[derive(Debug)]
 struct Rooms(Scripted, Arc<Mutex<Vec<usize>>>);
 
-#[cfg(all(target_os = "linux", feature = "handover"))]
+#[cfg(unix)]
 impl SocketOps for Rooms {
     fn recv(&self, source: &IoSource, buffer: &mut [u8]) -> std::io::Result<Recv> {
         self.1.lock().unwrap().push(buffer.len());

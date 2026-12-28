@@ -8,7 +8,7 @@ use super::{RegisteredIo, SocketOps};
 use crate::{
     Message,
     conn::AuthMechanism,
-    connection::socket::{ReadHalf, RecvmsgResult},
+    connection::socket::{ReadHalf, RecvmsgResult, room_for_more},
     fdo::ConnectionCredentials,
     message::{Received, header::MIN_MESSAGE_SIZE},
 };
@@ -17,8 +17,9 @@ use crate::{
 ///
 /// A read takes in as much as the socket holds, up to the size of a buffer that this half keeps
 /// from one message to the next, and each message that is whole in the buffer is taken out of it
-/// without reading again. A message that doesn't fit in the buffer gets an allocation of its exact
-/// size, kept in the reader, so that a read dropped while it waits loses none of it.
+/// without reading again. A message that doesn't fit in the buffer gets an allocation of its own,
+/// kept in the reader, so that a read dropped while it waits loses none of it. That grows to the
+/// exact length of the message as the bytes of the message come in.
 ///
 /// # File descriptors
 ///
@@ -52,11 +53,13 @@ pub(crate) struct Reader<O> {
     buffer: Vec<u8>,
     start: usize,
     end: usize,
-    /// A message longer than the buffer, read straight into an allocation of its exact length, of
-    /// which the first `long_filled` bytes have come in. Empty when there is none. While there is
-    /// one, the buffer holds nothing: the message took over what the buffer held of it.
+    /// A message longer than the buffer, read straight into an allocation of its own. The first
+    /// `long_filled` bytes of it have come in, out of `long_len`. The rest of the allocation is
+    /// room for more of them. Empty when there is none. While there is one, the buffer holds
+    /// nothing: the message took over what the buffer held of it.
     long: Vec<u8>,
     long_filled: usize,
+    long_len: usize,
     /// The file descriptors that came with the reads so far and that no message has taken, in
     /// the order they came in, as the sets that came with each read.
     #[cfg(unix)]
@@ -76,6 +79,7 @@ where
             end: 0,
             long: Vec::new(),
             long_filled: 0,
+            long_len: 0,
             #[cfg(unix)]
             fds: VecDeque::new(),
         }
@@ -93,9 +97,7 @@ where
             "bytes read before a message partly read would come after it",
         );
         if let Some(len) = self.long_start(bytes) {
-            self.long = mem::take(bytes);
-            self.long_filled = self.long.len();
-            self.long.resize(len, 0);
+            self.start_long(mem::take(bytes), len);
         } else if !bytes.is_empty() {
             let mut buffer = mem::take(bytes);
             buffer.extend_from_slice(&self.buffer[self.start..self.end]);
@@ -132,7 +134,8 @@ where
     async fn next_whole(&mut self) -> crate::Result<(Received, Vec<u8>)> {
         loop {
             if !self.long.is_empty() {
-                while self.long_filled < self.long.len() {
+                while self.long_filled < self.long_len {
+                    self.grow_long();
                     // Disjoint fields: the socket is borrowed shared, `long` mutably. What a read
                     // brings is counted as soon as it returns, so a call dropped while it waits
                     // for the next one loses nothing.
@@ -164,10 +167,10 @@ where
                     // The message gets an allocation of its own, which takes over what the buffer
                     // holds of it and has the rest read straight into it. That goes for a buffer
                     // that grew too, which then has no more than the start of this message.
-                    self.long = Vec::with_capacity(len);
-                    self.long.extend_from_slice(buffered);
-                    self.long_filled = self.long.len();
-                    self.long.resize(len, 0);
+                    let room = room_for_more(buffered.len(), len);
+                    let mut start = Vec::with_capacity(buffered.len() + room);
+                    start.extend_from_slice(buffered);
+                    self.start_long(start, len);
                     self.start = 0;
                     self.end = 0;
                     self.shrink();
@@ -178,6 +181,14 @@ where
 
             self.fill().await?;
         }
+    }
+
+    /// Starts a message of `len` bytes, longer than the buffer. `start` holds the bytes of it that
+    /// have come in. The rest is read straight into the same allocation.
+    fn start_long(&mut self, start: Vec<u8>, len: usize) {
+        self.long_filled = start.len();
+        self.long_len = len;
+        self.long = start;
     }
 
     /// Gives back the room that the buffer grew by, once what it holds fits in a buffer of the
@@ -196,6 +207,15 @@ where
         self.start = 0;
         self.buffer.truncate(BUFFER_SIZE);
         self.buffer.shrink_to_fit();
+    }
+
+    /// Makes room for more of the message longer than the buffer, if its allocation is full.
+    fn grow_long(&mut self) {
+        if self.long_filled == self.long.len() {
+            let room = room_for_more(self.long_filled, self.long_len);
+            self.long.reserve_exact(room);
+            self.long.resize(self.long_filled + room, 0);
+        }
     }
 
     /// Reads as much as the socket holds into the room that the buffer has after the bytes it
@@ -365,7 +385,7 @@ where
     /// buffer holds, and the file descriptors that wait, all of their sets in one list.
     ///
     /// Where nothing comes before them in `bytes`, as for a connection that stops reading once it
-    /// received a message, the allocation of the message, room for the rest of it included, or
+    /// received a message, the allocation of the message, its room for more of it included, or
     /// the buffer, with what it holds moved to its start, goes into `bytes` as it is, rather than a
     /// copy of what it holds, for a reader that takes over to take it as its own, as a message can
     /// be as long as D-Bus allows. This half then reads into a new buffer, if it reads again.
