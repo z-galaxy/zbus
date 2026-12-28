@@ -1558,7 +1558,7 @@ mod p2p_tests {
     use zvariant::{Endian, NATIVE_ENDIAN};
 
     use super::{Builder, Connection, socket};
-    use crate::{Guid, Message, MessageStream, Result, conn::AuthMechanism};
+    use crate::{Guid, Message, MessageStream, Proxy, Result, conn::AuthMechanism};
 
     // Same numbered client and server are already paired up.
     async fn test_p2p(
@@ -1738,6 +1738,60 @@ mod p2p_tests {
         let (b1, b0) = (Builder::unix_stream(p1), Builder::unix_stream(p0));
 
         futures_util::try_join!(b1.p2p().build(), b0.server(guid).unwrap().p2p().build(),)
+    }
+
+    // A peer can send a `NameOwnerChanged` signal with any arguments. We ignore one with the wrong
+    // arguments. A proxy then still waits for the reply with the owner of its destination, and
+    // `receive_owner_changed` for the next signal.
+    #[test]
+    #[timeout(15000)]
+    fn name_owner_changed_with_wrong_arguments_is_ignored() {
+        crate::utils::block_on(test_name_owner_changed_with_wrong_arguments()).unwrap();
+    }
+
+    async fn test_name_owner_changed_with_wrong_arguments() -> Result<()> {
+        use futures_lite::FutureExt;
+        use futures_util::StreamExt;
+
+        const BUS: &str = "org.freedesktop.DBus";
+        const NAME: &str = "org.zbus.p2p";
+        const OWNER: &str = ":1.1";
+
+        let name_owner_changed =
+            || Message::signal("/org/freedesktop/DBus", BUS, "NameOwnerChanged")?.sender(BUS);
+
+        let (client, peer) = create_channel_pair().await;
+        let proxy = Proxy::new(&client, NAME, "/", NAME).await?;
+        let mut calls = MessageStream::from(&peer);
+
+        let watch = async {
+            let mut signals = proxy.receive_signal("Test").await?;
+            for sender in [":1.2", OWNER] {
+                let signal = Message::signal("/", NAME, "Test")?.sender(sender)?;
+                peer.send(&signal.build(&())?).await?;
+            }
+            let signal = signals.next().await.unwrap();
+            assert_eq!(signal.header().sender().unwrap(), OWNER);
+
+            let mut owners = proxy.receive_owner_changed().await?;
+            peer.send(&name_owner_changed()?.build(&NAME)?).await?;
+            let changed = name_owner_changed()?.build(&(NAME, "", ":1.3"))?;
+            peer.send(&changed).await?;
+            assert_eq!(owners.next().await.unwrap().unwrap(), ":1.3");
+
+            Ok(())
+        };
+        let answer_calls = async {
+            // The proxy only calls `GetNameOwner`.
+            while let Some(call) = calls.try_next().await? {
+                peer.send(&name_owner_changed()?.build(&NAME)?).await?;
+                peer.reply(&call.header(), &OWNER).await?;
+            }
+
+            Ok(())
+        };
+
+        watch.or(answer_calls).await
     }
 
     // With both backends compiled in, exercise the async-io one end to end. `utils::block_on`
