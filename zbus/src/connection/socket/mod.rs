@@ -83,7 +83,9 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
     ///
     /// # Parameters
     ///
-    /// - `seq`: The sequence number of the message. The returned message should have this sequence.
+    /// - `seq`: The position of the message among those that the connection receives
+    ///   ([`Message::recv_position`]). If the returned message has another position, the connection
+    ///   sets this one on it.
     /// - `already_received_bytes`: Sometimes, zbus already received some bytes from the socket
     ///   belonging to the first message(s) (as part of the connection handshake process). This is
     ///   the buffer containing those bytes (if any). If you're implementing this method, most

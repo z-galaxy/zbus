@@ -55,6 +55,7 @@ pub struct Message {
     pub(super) inner: Arc<Inner>,
 }
 
+#[derive(Clone)]
 pub(super) struct Inner {
     pub(crate) primary_header: PrimaryHeader,
     pub(crate) quick_fields: std::sync::OnceLock<QuickFields>,
@@ -156,6 +157,21 @@ impl Message {
                 recv_seq: Sequence { recv_seq },
             }),
         })
+    }
+
+    /// The message, at position `recv_seq` of those that a connection received.
+    ///
+    /// The position is set on the message itself, unless a clone of it is held elsewhere, such as
+    /// by the sender of one that came over a channel. That clone keeps its own position. The
+    /// message is then a new one. It shares the bytes and the file descriptors of this one. A
+    /// message that is at the position already stays as it is.
+    pub(crate) fn at_position(mut self, recv_seq: u64) -> Self {
+        let recv_seq = Sequence { recv_seq };
+        if self.inner.recv_seq != recv_seq {
+            Arc::make_mut(&mut self.inner).recv_seq = recv_seq;
+        }
+
+        self
     }
 
     pub fn primary_header(&self) -> &PrimaryHeader {
@@ -332,9 +348,9 @@ impl fmt::Display for Message {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     #[cfg(unix)]
     use std::os::fd::{AsFd, AsRawFd};
+    use std::{collections::HashMap, sync::Arc};
     use test_log::test;
     #[cfg(unix)]
     use zvariant::Fd;
@@ -344,8 +360,36 @@ mod tests {
         to_bytes,
     };
 
-    use super::{EndianSig, Header, Message, Type};
+    use super::{EndianSig, Header, Message, Sequence, Type};
     use crate::Error;
+
+    /// A message that nothing else holds gets its position in place. One that is held elsewhere
+    /// becomes a new message, and the other one keeps its position. One that is at the position
+    /// already isn't copied.
+    #[test]
+    fn at_position() {
+        let msg = Message::method_call("/", "Test").unwrap();
+        let msg = msg.build(&()).unwrap();
+        let msg = {
+            let held = msg.clone();
+
+            let msg = msg.at_position(0);
+            assert!(Arc::ptr_eq(&msg.inner, &held.inner));
+
+            let msg = msg.at_position(1);
+            assert_eq!(msg.recv_position(), Sequence { recv_seq: 1 });
+            assert_eq!(held.recv_position(), Sequence::default());
+            assert!(!Arc::ptr_eq(&msg.inner, &held.inner));
+            assert_eq!(msg.data()[..], held.data()[..]);
+
+            msg
+        };
+
+        let inner = Arc::as_ptr(&msg.inner);
+        let msg = msg.at_position(2);
+        assert_eq!(msg.recv_position(), Sequence { recv_seq: 2 });
+        assert_eq!(Arc::as_ptr(&msg.inner), inner, "the message was copied");
+    }
 
     #[test]
     fn test() {

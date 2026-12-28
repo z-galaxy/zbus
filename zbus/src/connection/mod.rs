@@ -1981,6 +1981,28 @@ mod p2p_tests {
         });
     }
 
+    // A `Channel` passes a message on as it is. The connection sets the position of the message
+    // among those that came in.
+    #[test]
+    #[timeout(15000)]
+    fn positions_over_a_channel() {
+        crate::utils::block_on(async {
+            let (client, server) = create_channel_pair().await;
+            let mut stream = MessageStream::from(&server);
+            let msg = Message::signal("/", "org.zbus.Test", "Test").unwrap();
+            let msg = msg.build(&()).unwrap();
+            let mut positions = vec![];
+
+            for _ in 0..3 {
+                client.send(&msg).await.unwrap();
+                let received = stream.try_next().await.unwrap().unwrap();
+                positions.push(received.recv_position());
+            }
+
+            assert!(positions.is_sorted_by(|a, b| a < b), "{positions:?}");
+        });
+    }
+
     async fn create_channel_pair() -> (Connection, Connection) {
         let (a, b) = socket::Channel::pair();
 

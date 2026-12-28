@@ -165,7 +165,9 @@ impl SocketReader {
             return Err(crate::Error::InvalidField);
         }
 
-        Ok(msg)
+        // A `Channel` doesn't set the position of a message, and a read half of the program's own
+        // can't.
+        Ok(msg.at_position(self.prev_seq))
     }
 }
 
