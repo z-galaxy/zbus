@@ -11,21 +11,22 @@
 //! It accepts the headers that decoding a [`Header`](super::Header) through serde does, but for
 //! those that libdbus rejects as well: one with a string or a signature that a 0 doesn't end
 //! (except in what it skips of an unknown field), with a known field that comes more than once,
-//! which serde takes the last value of, or with an unknown one that has a variant with an empty
-//! signature. It also rejects one that runs past the end of its bytes, which serde takes if all
-//! that's missing is the byte that ends its last string. Like serde, it doesn't check the padding
-//! after the header. That padding is checked as a message is received, along with the rest of what
-//! makes a message whole, such as the fields that its type requires.
+//! which serde takes the last value of, or with an unknown one whose variant has a signature of no
+//! type, or of more than one. It also rejects one that runs past the end of its bytes, which serde
+//! takes if all that's missing is the byte that ends its last string. Like serde, it doesn't check
+//! the padding after the header. That padding is checked as a message is received, along with the
+//! rest of what makes a message whole, such as the fields that its type requires.
 //!
 //! A field with an unknown code can hold a value of any type, and come more than once. It's
-//! ignored, as the specification asks, and its value, which nothing reads, is only skipped. The
-//! specification wants the value to be valid all the same, though, and a bus such as busd passes it
-//! on, to clients that may end their connection on an invalid one. So a bus checks it along with
-//! the body, through [`validate_header`].
+//! ignored, as the specification asks, and its value, which nothing reads, is only skipped. That
+//! goes by the type codes of the value. The specification wants the value to be valid all the same,
+//! though, and a bus such as busd passes it on, to clients that may end their connection on an
+//! invalid one. So a bus checks it along with the body, through [`validate_header`].
 //!
 //! Decoding through serde skips the value as well, but goes over the elements of the arrays in it,
 //! looks up the file descriptors of its handles on Unix, and allows it one level of nesting less,
-//! as it counts the structure of the header as one. So it rejects some values that the parser
+//! as it counts the structure of the header as one. Serde also checks how deeply arrays and
+//! structures are nested in the signature of the value. So it rejects some values that the parser
 //! skips.
 //!
 //! It's made of winnow's combinators, but for the `u32`s, which are taken as 4 bytes and converted

@@ -462,16 +462,6 @@ fn is_str(string: &[u8]) -> bool {
     !string.contains(&0) && str::from_utf8(string).is_ok()
 }
 
-/// Whether `code` is that of a basic type, or of a variant: a complete type of a single code.
-fn is_basic(code: u8) -> bool {
-    let number = matches!(
-        code,
-        b'y' | b'b' | b'n' | b'q' | b'i' | b'u' | b'h' | b'x' | b't' | b'd'
-    );
-
-    number || matches!(code, b's' | b'o' | b'g' | b'v')
-}
-
 /// How many levels deep the values of the first complete type of `signature` go, and its length.
 ///
 /// A basic type and a variant go 1 level deep, and a container 1 more than its deepest child.
@@ -502,7 +492,7 @@ fn type_depth(signature: &[u8]) -> Check<(usize, usize)> {
 }
 
 /// The length of the first complete type of `signature`.
-fn complete_type_len(signature: &[u8]) -> Check<usize> {
+pub(super) fn complete_type_len(signature: &[u8]) -> Check<usize> {
     match signature.first() {
         Some(b'a') => Ok(1 + complete_type_len(&signature[1..])?),
         Some(b'(' | b'{') => {
@@ -515,13 +505,23 @@ fn complete_type_len(signature: &[u8]) -> Check<usize> {
                 }
             }
         }
-        Some(_) => Ok(1),
-        None => Err(Invalid::Signature),
+        Some(&code) if is_basic(code) => Ok(1),
+        _ => Err(Invalid::Signature),
     }
 }
 
+/// Whether `code` is that of a basic type, or of a variant: a complete type of a single code.
+pub(super) fn is_basic(code: u8) -> bool {
+    let number = matches!(
+        code,
+        b'y' | b'b' | b'n' | b'q' | b'i' | b'u' | b'h' | b'x' | b't' | b'd'
+    );
+
+    number || matches!(code, b's' | b'o' | b'g' | b'v')
+}
+
 /// The alignment of a value of the type whose code is `code`.
-fn alignment(code: u8) -> usize {
+pub(super) fn alignment(code: u8) -> usize {
     match code {
         b'y' | b'g' | b'v' => 1,
         b'n' | b'q' => 2,
@@ -547,7 +547,7 @@ type Check<T> = std::result::Result<T, Invalid>;
 
 /// Why a body is invalid, as the parser finds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Invalid {
+pub(super) enum Invalid {
     /// The values run past the end of the body, or of the array that they're in.
     OutOfBounds,
     /// Bytes are left after the values.

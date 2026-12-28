@@ -162,6 +162,16 @@ fn invalid_unknown_fields() {
         (&[10, 0, 0][..], Error::InvalidField),
         (&[10, 1, b'(', 0, 0, 0, 0, 0], Error::InvalidField),
         (&[10, 1, b'y', b'y', 7], Error::InvalidField),
+        // An array whose elements are of no known type. So there's no telling their padding.
+        (
+            &[10, 2, b'a', b'z', 0, 0, 0, 0, 0, 0, 0, 0],
+            Error::InvalidField,
+        ),
+        // Two values in a variant.
+        (
+            &[10, 2, b'u', b'u', 0, 0, 0, 0, 7, 0, 0, 0, 7, 0, 0, 0],
+            Error::InvalidField,
+        ),
         // A string, and an array, that run past the end of the fields.
         (
             &[10, 1, b's', 0, 2, 0, 0, 0, b'a', b'b'],
@@ -187,8 +197,6 @@ fn invalid_unknown_fields() {
         &[10, 1, b'b', 0, 2, 0, 0, 0],
         // An array whose length isn't a multiple of the size of its elements.
         &[10, 2, b'a', b'u', 0, 0, 0, 0, 2, 0, 0, 0, 7, 0],
-        // Two values in a variant.
-        &[10, 2, b'u', b'u', 0, 0, 0, 0, 7, 0, 0, 0, 7, 0, 0, 0],
     ] {
         let bytes = raw_header(field);
         assert!(parse(&bytes).unwrap().2.unknown(), "{field:?}");
@@ -221,6 +229,42 @@ fn nesting_in_unknown_fields() {
             assert_eq!(decoded.is_ok(), decodes, "{variants}");
             assert_same(&bytes);
         }
+    }
+}
+
+/// A field with an unknown code is ignored even if the type of its value has more nested arrays
+/// than the specification allows. The fields after it are read. Not every bus counts the arrays in
+/// a type the same way.
+#[test]
+fn arrays_nested_too_deep_in_unknown_fields() {
+    // An array of an empty array.
+    let array = [4, 0, 0, 0, 0, 0, 0, 0];
+    for (signature, value) in [
+        ([&[b'a'; 33][..], b"y"].concat(), &array[..]),
+        // As many as a signature has room for.
+        ([&[b'a'; 254][..], b"y"].concat(), &array),
+        // The first field of a structure in an array, and one of a structure between others.
+        ([&b"a("[..], &[b'a'; 32], b"y)"].concat(), &[0; 8]),
+        (
+            [&b"(ut"[..], &[b'a'; 33], b"(yv)u)"].concat(),
+            &[
+                7, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, //
+                4, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0,
+            ],
+        ),
+    ] {
+        let mut field = vec![10, signature.len().try_into().unwrap()];
+        field.extend(&signature);
+        field.push(0);
+        let alignment = if signature[0] == b'(' { 8 } else { 4 };
+        field.resize(field.len().next_multiple_of(alignment), 0);
+        field.extend(value);
+        let member = [3, 1, b's', 0, 4, 0, 0, 0, b'P', b'i', b'n', b'g', 0];
+        let bytes = header_of(&[&field, &member]);
+
+        assert_eq!(header(&bytes).member().unwrap(), "Ping", "{signature:?}");
+        assert!(!is_valid(&bytes), "{signature:?}");
+        assert_same(&bytes);
     }
 }
 
@@ -378,7 +422,7 @@ fn assert_same(bytes: &[u8]) {
         }
         (Err(_), Err(_)) => (),
         // Decoding through serde doesn't check that strings end with a 0, that no known field comes
-        // twice, nor that the variant of an unknown one has a type.
+        // twice, nor that the variant of an unknown one has exactly one type.
         (Err(Error::InvalidField), Ok(_))
             if !canonical_fields(bytes, &field_codes(bytes, endian)) => {}
         // The parser only skips the value of an unknown field, of which decoding through serde
@@ -486,6 +530,18 @@ fn header_len(bytes: &[u8]) -> usize {
     let (_, len, _) = parse(bytes).unwrap();
 
     len
+}
+
+/// Like `raw_header`, but this puts each of `fields` on an 8-byte boundary. Every field has to
+/// start on one.
+fn header_of(fields: &[&[u8]]) -> Vec<u8> {
+    let mut bytes = vec![];
+    for field in fields {
+        bytes.resize(bytes.len().next_multiple_of(8), 0);
+        bytes.extend(*field);
+    }
+
+    raw_header(&bytes)
 }
 
 /// A little-endian header of a method call, with `fields` as the bytes of its fields.
