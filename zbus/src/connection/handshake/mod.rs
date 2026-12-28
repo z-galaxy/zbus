@@ -124,7 +124,7 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::{
         io::{self, Cursor},
-        os::fd::{BorrowedFd, OwnedFd},
+        os::fd::{AsFd, BorrowedFd, OwnedFd},
     };
     use test_log::test;
     #[cfg(not(feature = "async-io"))]
@@ -348,10 +348,52 @@ mod tests {
         }
     }
 
+    /// File descriptors that come along with a line before the last one fail the handshake.
+    #[test]
+    #[timeout(15000)]
+    fn descriptors_before_the_end_of_the_handshake() {
+        let error = server_greeted_with_fd(b"\0AUTH EXTERNAL\r\n").unwrap_err();
+
+        let unexpected = "D-Bus handshake failed: Unexpected file descriptors in handshake";
+        assert_eq!(error.to_string(), unexpected);
+    }
+
+    /// File descriptors that come along with the last line are kept for the first message.
+    #[test]
+    #[timeout(15000)]
+    fn descriptors_along_with_the_end_of_the_handshake() {
+        let commands = b"\0AUTH EXTERNAL\r\nDATA\r\nNEGOTIATE_UNIX_FD\r\nBEGIN\r\nmessage";
+        let server = server_greeted_with_fd(commands).unwrap();
+
+        assert_eq!(server.already_received_bytes, b"message");
+        assert_eq!(server.already_received_fds.len(), 1);
+    }
+
     /// The handshake of a server whose client has already sent `commands`.
     fn server_greeted_with(commands: &[u8]) -> Result<Authenticated> {
         let (mut client, server) = create_async_socket_pair();
         crate::utils::block_on(client.write_all(commands)).unwrap();
+
+        let server = Server::new(
+            server.into(),
+            Guid::generate().into(),
+            Some(geteuid().as_raw()),
+            None,
+            None,
+        )
+        .unwrap();
+
+        crate::utils::block_on(server.perform())
+    }
+
+    /// The handshake of a server whose client has already sent `commands` along with a file
+    /// descriptor.
+    fn server_greeted_with_fd(commands: &[u8]) -> Result<Authenticated> {
+        let (client, server) = create_async_socket_pair();
+        let (_, mut client) = client.split().take();
+        let stdout = io::stdout();
+        let sent = crate::utils::block_on(client.sendmsg(commands, &[stdout.as_fd()])).unwrap();
+        assert_eq!(sent, commands.len());
 
         let server = Server::new(
             server.into(),

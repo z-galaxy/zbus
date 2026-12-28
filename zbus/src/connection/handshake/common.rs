@@ -156,6 +156,14 @@ impl Common {
             if self.recv_buffer.len() > MAX_LINE_LEN {
                 return Err(Error::Handshake("Line too long in handshake".into()));
             }
+            // File descriptors come along with a message. The first message comes after the last
+            // line of the handshake. So no line is left to read once there are file descriptors.
+            #[cfg(unix)]
+            if !self.received_fds.is_empty() {
+                return Err(Error::Handshake(
+                    "Unexpected file descriptors in handshake".into(),
+                ));
+            }
 
             let mut buf = vec![0; 1024];
             let res = self.socket.read_mut().recvmsg(&mut buf).await?;
