@@ -249,6 +249,26 @@ mod tests {
         crate::utils::block_on(server.perform()).unwrap();
     }
 
+    /// A server that has no credentials of its client rejects `EXTERNAL`, whether the client sends
+    /// a user ID or not.
+    #[test]
+    #[timeout(15000)]
+    fn missing_external_data_without_credentials() {
+        for data in [String::new(), hex::encode(sasl_auth_id().unwrap())] {
+            let (mut client, server) = create_async_socket_pair();
+            // The server rejects all of these attempts, and then gives up on the client.
+            let attempts = format!("AUTH EXTERNAL\r\nDATA {data}\r\n").repeat(6);
+            crate::utils::block_on(client.write_all(format!("\0{attempts}").as_bytes())).unwrap();
+
+            let server =
+                Server::new(server.into(), Guid::generate().into(), None, None, None).unwrap();
+            let error = crate::utils::block_on(server.perform()).unwrap_err();
+
+            let too_many = "D-Bus handshake failed: Client rejected too many times";
+            assert_eq!(error.to_string(), too_many);
+        }
+    }
+
     #[test]
     #[timeout(15000)]
     fn anonymous_handshake() {
