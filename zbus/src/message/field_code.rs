@@ -14,6 +14,8 @@ use zvariant::Type;
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Deserialize_repr, PartialEq, Eq, Serialize_repr, Type)]
 pub(crate) enum FieldCode {
+    /// Not a valid code: it's an error for a message to have a field with it.
+    Invalid = 0,
     /// Code for [`Field::Path`](enum.Field.html#variant.Path).
     Path = 1,
     /// Code for [`Field::Interface`](enum.Field.html#variant.Interface).

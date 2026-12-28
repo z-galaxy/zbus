@@ -331,9 +331,12 @@ mod tests {
     use test_log::test;
     #[cfg(unix)]
     use zvariant::Fd;
-    use zvariant::Signature;
+    use zvariant::{
+        Endian, Signature,
+        serialized::{Context, Data},
+    };
 
-    use super::Message;
+    use super::{Header, Message};
     use crate::Error;
 
     #[test]
@@ -382,5 +385,25 @@ mod tests {
             .build(&("kaboom!", 32))
             .unwrap();
         assert_eq!(e.to_string(), "Error org.freedesktop.zbus.Error: kaboom!");
+    }
+
+    #[test]
+    fn invalid_header_field_code() {
+        // A field with the code of a member name, and the same one with code 0, which is invalid.
+        for (code, valid) in [(3, true), (0, false)] {
+            let bytes = method_call(&[code, 1, b's', 0, 1, 0, 0, 0, b'a', 0]);
+            assert_eq!(bytes.deserialize::<Header<'_>>().is_ok(), valid);
+            assert_eq!(Message::from_raw_parts(bytes, 0).is_ok(), valid);
+        }
+    }
+
+    /// Build a little-endian method call from the encoded header fields.
+    fn method_call(fields: &[u8]) -> Data<'static, 'static> {
+        let mut bytes = vec![b'l', 1, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0];
+        bytes.extend((fields.len() as u32).to_le_bytes());
+        bytes.extend(fields);
+        bytes.resize(bytes.len().next_multiple_of(8), 0);
+
+        Data::new(bytes, Context::new_dbus(Endian::Little, 0))
     }
 }

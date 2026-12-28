@@ -1,6 +1,6 @@
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
-    de::{Error, SeqAccess, Visitor},
+    de::{Error, SeqAccess, Unexpected, Visitor},
     ser::{SerializeSeq, SerializeStruct},
 };
 use std::{borrow::Cow, num::NonZeroU32};
@@ -152,6 +152,12 @@ impl<'de> Visitor<'de> for FieldsVisitor {
                 FieldCode::UnixFDs => {
                     fields.unix_fds = Some(u32::try_from(value).map_err(V::Error::custom)?)
                 }
+                FieldCode::Invalid => {
+                    return Err(V::Error::invalid_value(
+                        Unexpected::Unsigned(0),
+                        &"the code of a header field",
+                    ));
+                }
             }
         }
 
@@ -271,6 +277,7 @@ impl QuickFields {
                 }
                 FieldCode::Signature => fields.signature = value.try_into()?,
                 FieldCode::UnixFDs => fields.unix_fds = Some(value.try_into()?),
+                FieldCode::Invalid => return Err(crate::Error::InvalidField),
             }
         }
         // zvariant takes a string whose last byte, the 0 that ends it, is past the end of its
