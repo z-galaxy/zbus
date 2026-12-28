@@ -27,9 +27,8 @@ use crate::{
     fdo::ConnectionCredentials,
     message::{
         self, PrimaryHeader,
-        header::{MAX_MESSAGE_SIZE, MIN_MESSAGE_SIZE},
+        header::{MIN_MESSAGE_SIZE, message_len},
     },
-    padding_for_8_bytes,
 };
 #[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -128,16 +127,10 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
 
             // By this point we have a full primary header, so we know the exact length of the
             // complete message.
-            let header_len = MIN_MESSAGE_SIZE + fields_len as usize;
-            let body_padding = padding_for_8_bytes(header_len);
-            let body_len = primary_header.body_len() as usize;
-            let total_len = header_len + body_padding + body_len;
-            if total_len > MAX_MESSAGE_SIZE {
-                return Err(crate::Error::ExcessData);
-            }
+            let len = message_len(primary_header.body_len(), fields_len)?;
             read_up_to(
                 self,
-                total_len,
+                len,
                 &mut bytes,
                 already_received_bytes,
                 #[cfg(unix)]

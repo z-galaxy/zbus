@@ -316,6 +316,23 @@ impl<'m> Header<'m> {
     }
 }
 
+/// The length of a message with a body of `body_len` bytes and `fields_len` bytes of header fields.
+pub(crate) fn message_len(body_len: u32, fields_len: u32) -> Result<usize, Error> {
+    // Within the limits of the specification, the lengths add up to no more than a 32-bit `usize`
+    // holds.
+    if fields_len > MAX_ARRAY_LEN || body_len as usize > MAX_MESSAGE_SIZE {
+        return Err(Error::ExcessData);
+    }
+    let header_len = MIN_MESSAGE_SIZE + fields_len as usize;
+    // The body starts on an 8-byte boundary.
+    let len = header_len.next_multiple_of(8) + body_len as usize;
+    if len > MAX_MESSAGE_SIZE {
+        return Err(Error::ExcessData);
+    }
+
+    Ok(len)
+}
+
 /// Deserialize message flags, without those that zbus doesn't know, which the D-Bus specification
 /// requires to be ignored.
 fn known_flags<'de, D>(deserializer: D) -> Result<BitFlags<Flags>, D::Error>
@@ -327,8 +344,12 @@ where
 
 static SERIAL_NUM: AtomicU32 = AtomicU32::new(0);
 
+/// The most bytes that the elements of an array, such as that of the header fields, can take.
+const MAX_ARRAY_LEN: u32 = 64 * 1024 * 1024; // 64 MiB
+
 #[cfg(test)]
 mod tests {
+    use super::{MAX_ARRAY_LEN, MAX_MESSAGE_SIZE, MIN_MESSAGE_SIZE, message_len};
     use crate::message::{Fields, Flags, Header, PrimaryHeader, Type};
 
     use std::{borrow::Cow, error::Error};
@@ -390,5 +411,26 @@ mod tests {
             header.flags(),
             Flags::NoReplyExpected | Flags::AllowInteractiveAuth
         );
+    }
+
+    #[test]
+    fn lengths() {
+        assert_eq!(message_len(0, 0).unwrap(), MIN_MESSAGE_SIZE);
+        assert_eq!(message_len(3, 9).unwrap(), MIN_MESSAGE_SIZE + 16 + 3);
+        let max_body_len = MAX_MESSAGE_SIZE - MIN_MESSAGE_SIZE - MAX_ARRAY_LEN as usize;
+        let len = message_len(max_body_len as u32, MAX_ARRAY_LEN).unwrap();
+        assert_eq!(len, MAX_MESSAGE_SIZE);
+
+        for (body_len, fields_len) in [
+            (0, MAX_ARRAY_LEN + 1),
+            (max_body_len as u32 + 1, MAX_ARRAY_LEN),
+            (MAX_MESSAGE_SIZE as u32, 0),
+            // These add up to more than a `u32` can hold.
+            (u32::MAX, 0),
+            (0, u32::MAX),
+            (u32::MAX, u32::MAX),
+        ] {
+            message_len(body_len, fields_len).unwrap_err();
+        }
     }
 }
