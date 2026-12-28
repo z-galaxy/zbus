@@ -26,6 +26,11 @@ impl<'a> StructureBuilder<'a> {
         Self::default()
     }
 
+    /// Create a new `StructureBuilder` with room for `num_fields` fields, and no more.
+    pub(crate) fn with_capacity(num_fields: usize) -> Self {
+        Self(Vec::with_capacity(num_fields))
+    }
+
     /// Append `field` to `self`.
     ///
     /// This method returns `Self` so that you can use the builder pattern to create a complex

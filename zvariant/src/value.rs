@@ -734,7 +734,7 @@ impl SignatureSeed<'_> {
             ));
         };
 
-        let mut builder = StructureBuilder::new();
+        let mut builder = StructureBuilder::with_capacity(fields.len());
         for field_signature in (0..fields.len()).filter_map(|i| self.signature.field(i)) {
             if let Some(field) = visitor.next_element_seed(ValueSeed::<Value<'_>> {
                 signature: field_signature,
@@ -1098,6 +1098,15 @@ mod tests {
             _ => return,
         }
         assert!(std::ptr::eq(value.value_signature(), signature));
+    }
+
+    #[test]
+    fn a_deserialized_structure_takes_no_memory_for_more_fields_than_it_has() {
+        let encoded = to_bytes(Context::new_dbus(LE, 0), &Value::from((1_u8, "a"))).unwrap();
+        let (decoded, _) = encoded.deserialize::<Value<'_>>().unwrap();
+
+        let fields = Structure::try_from(decoded).unwrap().into_fields();
+        assert_eq!(fields.capacity(), 2);
     }
 
     #[cfg(target_pointer_width = "64")]
