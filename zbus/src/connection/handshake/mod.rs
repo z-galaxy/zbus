@@ -151,17 +151,18 @@ fn sasl_auth_id() -> Result<String> {
     }
 }
 
-// The handshake runs over a real socket pair.
+// Most of the handshakes run over a real socket pair.
 #[cfg(all(test, unix, feature = "p2p"))]
 mod tests {
     use std::{
-        io::{self, IoSlice, Write},
+        io::{self, Cursor, IoSlice, Write},
         os::{
             fd::{AsFd, BorrowedFd},
             unix::net::UnixStream,
         },
     };
 
+    use futures_lite::future::block_on;
     use futures_util::future::join;
     use ntest::timeout;
     use test_log::test;
@@ -169,7 +170,7 @@ mod tests {
     use super::*;
     use crate::{
         Fd, Guid, Message,
-        connection::socket::{BoxedSplit, Split},
+        connection::socket::{BoxedSplit, RecvmsgResult, Split},
         runtime::{
             Runtime,
             io::{
@@ -472,6 +473,42 @@ mod tests {
         });
     }
 
+    /// A line that is too long fails the handshake of a server, and that of a client.
+    #[test]
+    fn a_line_that_does_not_end() {
+        let line = [b"\0AUTH EXTERNAL ", &[b'3'; 20 * 1024][..]].concat();
+        let too_long = "D-Bus handshake failed: Line too long in handshake";
+
+        let error = server_reading(line.clone(), None).unwrap_err();
+        assert_eq!(error.to_string(), too_long);
+
+        let client = Client::new(socket_in_memory(line), None, None, false, None);
+        let error = block_on(client.perform()).unwrap_err();
+        assert_eq!(error.to_string(), too_long);
+    }
+
+    /// A line can be 16 KiB long. A longer one fails the handshake, even if the end of the line
+    /// comes in along with what makes the line too long.
+    #[test]
+    fn the_longest_line() {
+        let handshake = |len: usize| {
+            let mut commands = b"\0AUTH ANONYMOUS ".to_vec();
+            commands.resize(len - 2, b'3');
+            commands.extend(b"\r\nBEGIN\r\n");
+
+            server_reading(commands, Some(AuthMechanism::Anonymous))
+        };
+        let too_long = "D-Bus handshake failed: Line too long in handshake";
+
+        handshake(16 * 1024).unwrap();
+        // The server reads 1024 bytes at once. The end of the line is the first byte of the last
+        // read, and then the last one.
+        for len in [16 * 1024 + 1, 17 * 1024] {
+            let error = handshake(len).unwrap_err().to_string();
+            assert_eq!(error, too_long, "{len}");
+        }
+    }
+
     /// A server handshake over a socket a client has already sent `commands` down.
     ///
     /// Everything the client has to say is in the socket before the server reads a byte, which is
@@ -499,6 +536,31 @@ mod tests {
 
             authenticated
         }
+    }
+
+    /// A server handshake over a socket in memory that `commands` come in on.
+    fn server_reading(
+        commands: Vec<u8>,
+        mechanism: Option<AuthMechanism>,
+    ) -> Result<Authenticated> {
+        let server = Server::new(
+            socket_in_memory(commands),
+            Guid::generate().into(),
+            Some(geteuid()),
+            mechanism,
+            None,
+        )
+        .unwrap();
+
+        block_on(server.perform())
+    }
+
+    /// A socket in memory. `bytes` are all that comes in on it. What goes out is lost.
+    ///
+    /// It holds any number of bytes. By default, a unix socket on macOS only holds 8 KiB. A test
+    /// that writes more to it before anything reads from it never ends.
+    fn socket_in_memory(bytes: Vec<u8>) -> BoxedSplit {
+        Split::new(Box::new(Cursor::new(bytes)), Box::new(io::sink()))
     }
 
     /// Both ends of a socket pair, each registered on `runtime`.
@@ -556,6 +618,24 @@ mod tests {
 
         async fn close(&mut self) -> io::Result<()> {
             self.half.close().await
+        }
+    }
+
+    #[async_trait]
+    impl ReadHalf for Cursor<Vec<u8>> {
+        async fn recvmsg(&mut self, buffer: &mut [u8]) -> RecvmsgResult {
+            Ok((io::Read::read(self, buffer)?, vec![]))
+        }
+    }
+
+    #[async_trait]
+    impl WriteHalf for io::Sink {
+        async fn sendmsg(&mut self, buffer: &[u8], _: &[BorrowedFd<'_>]) -> io::Result<usize> {
+            Ok(buffer.len())
+        }
+
+        async fn close(&mut self) -> io::Result<()> {
+            Ok(())
         }
     }
 }
