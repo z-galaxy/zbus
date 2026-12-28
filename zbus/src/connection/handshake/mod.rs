@@ -340,7 +340,8 @@ mod tests {
                         IoSlice::new(&msg.data()[..]),
                     ];
                     let fds: Vec<_> = msg.data().fds().iter().map(|fd| fd.as_fd()).collect();
-                    let sent = zocket::sendmsg(&server, &bytes, &fds).unwrap();
+                    let message = zocket::Message::vectored(&bytes).with_fds(&fds);
+                    let sent = zocket::Socket::new(&server).send(&message).unwrap();
                     assert_eq!(sent, answer.len() + msg.data().len());
 
                     server

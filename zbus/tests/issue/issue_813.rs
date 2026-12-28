@@ -112,9 +112,8 @@ fn send_with_fds(
     bytes: &[u8],
     fds: &[std::os::fd::BorrowedFd<'_>],
 ) -> std::io::Result<()> {
-    use std::io::IoSlice;
-
-    let sent = zocket::sendmsg(socket, &[IoSlice::new(bytes)], fds)?;
+    let message = zocket::Message::new(bytes).with_fds(fds);
+    let sent = zocket::Socket::new(socket).send(&message)?;
     assert_eq!(
         sent,
         bytes.len(),
