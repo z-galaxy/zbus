@@ -427,3 +427,36 @@ where
         }
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use test_log::test;
+    use zvariant::Fd;
+
+    use super::*;
+    use crate::block_on;
+
+    #[test]
+    fn unknown_field_and_early_fds() {
+        let stdout = io::stdout();
+        let msg = Message::method_call("/", "Ping")
+            .unwrap()
+            .build(&Fd::from(&stdout))
+            .unwrap();
+        let (_, fields_len) = PrimaryHeader::read(msg.data()).unwrap();
+        // The same message with an extra field ahead of the others: a handle, with an unknown code.
+        let mut bytes = msg.data().to_vec();
+        bytes[12..16].copy_from_slice(&(fields_len + 8).to_ne_bytes());
+        bytes.splice(16..16, [10, 1, b'h', 0, 7, 0, 0, 0]);
+        let mut fds = vec![stdout.as_fd().try_clone_to_owned().unwrap()];
+
+        // The handshake has read all of it, so there's nothing more to read.
+        #[derive(Debug)]
+        struct NoInput;
+        #[async_trait::async_trait]
+        impl ReadHalf for NoInput {}
+        let msg = block_on(NoInput.receive_message(0, &mut bytes, &mut fds)).unwrap();
+        assert_eq!(msg.header().member().unwrap(), "Ping");
+        assert_eq!(msg.data().fds().len(), 1);
+    }
+}

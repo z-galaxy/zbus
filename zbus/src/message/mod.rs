@@ -326,17 +326,19 @@ impl fmt::Display for Message {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     #[cfg(unix)]
     use std::os::fd::{AsFd, AsRawFd};
     use test_log::test;
     #[cfg(unix)]
     use zvariant::Fd;
     use zvariant::{
-        Endian, Signature,
+        Endian, ObjectPath, Signature, Value,
         serialized::{Context, Data},
+        to_bytes,
     };
 
-    use super::{Header, Message};
+    use super::{EndianSig, Header, Message, Type};
     use crate::Error;
 
     #[test]
@@ -385,6 +387,112 @@ mod tests {
             .build(&("kaboom!", 32))
             .unwrap();
         assert_eq!(e.to_string(), "Error org.freedesktop.zbus.Error: kaboom!");
+    }
+
+    #[test]
+    fn unknown_header_fields() {
+        // Fields with unknown codes are ignored, whatever their values, and the known fields around
+        // them are read.
+        let path = Value::from(ObjectPath::from_static_str_unchecked("/"));
+        let member = Value::from("Ping");
+        let signature = Value::from(Signature::U32);
+        for value in [
+            Value::from("a"),
+            Value::from(Signature::U32),
+            Value::from(vec![(1u8, 2u64)]),
+            Value::from(HashMap::from([("a", 1u16)])),
+            Value::from((1u8, true, Value::Value(Box::new(Value::from(2i64))))),
+        ] {
+            for endian in [Endian::Little, Endian::Big] {
+                let ctxt = Context::new_dbus(endian, 0);
+                let fields = [
+                    (10u8, &value),
+                    (1, &path),
+                    (255, &value),
+                    (3, &member),
+                    (8, &signature),
+                    (10, &value),
+                ];
+                let endian_sig = EndianSig::from(endian);
+                let header = (
+                    endian_sig,
+                    Type::MethodCall,
+                    0u8,
+                    1u8,
+                    4u32,
+                    1u32,
+                    &fields[..],
+                );
+                let bytes = to_bytes(ctxt, &header).unwrap();
+                let (header, _) = bytes.deserialize::<Header<'_>>().unwrap();
+                assert_eq!(header.member().unwrap(), "Ping", "{value:?}");
+
+                let mut bytes = bytes.to_vec();
+                bytes.resize(bytes.len().next_multiple_of(8), 0);
+                bytes.extend([7; 4]);
+                let msg = Message::from_raw_parts(Data::new(bytes, ctxt), 0).unwrap();
+                assert_eq!(msg.header().path().unwrap(), "/", "{value:?}");
+                assert_eq!(msg.header().member().unwrap(), "Ping", "{value:?}");
+                assert_eq!(msg.body().deserialize::<u32>().unwrap(), 0x07070707);
+            }
+        }
+    }
+
+    #[test]
+    fn handles_in_unknown_header_fields() {
+        // A bus may forward a handle without its file descriptor. On non-Unix targets, zvariant has
+        // no handle type.
+        for field in [
+            &[10, 1, b'h', 0, 7, 0, 0, 0][..],
+            &[10, 2, b'a', b'h', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[10, 4, b'(', b'y', b'h', b')', 0, 0, 7, 0, 0, 0, 7, 0, 0, 0],
+        ] {
+            let member = [&[3, 1, b's', 0, 4, 0, 0, 0], &b"Ping\0"[..]].concat();
+            let bytes = method_call(&[field, &member].concat());
+            let msg = Message::from_raw_parts(bytes, 0).unwrap();
+            assert_eq!(msg.header().member().unwrap(), "Ping", "{field:?}");
+        }
+    }
+
+    #[test]
+    fn nesting_in_unknown_header_fields() {
+        // A value can be in 64 containers, 2 of which are the array of the fields and the structure
+        // of the field.
+        for (variants, valid) in [(62, true), (63, false), (10_000, false)] {
+            let mut field = vec![10];
+            field.extend([1, b'v', 0].repeat(variants - 1));
+            field.extend([1, b'y', 0, 7]);
+            let msg = Message::from_raw_parts(method_call(&field), 0);
+            assert_eq!(msg.is_ok(), valid, "{variants}");
+        }
+
+        // The most nested arrays and structures that a signature can have.
+        let signature = ["a".repeat(32), "(".repeat(32), "y".into(), ")".repeat(32)].concat();
+        let mut field = vec![10, 97];
+        field.extend(signature.as_bytes());
+        field.extend([0; 5]);
+        Message::from_raw_parts(method_call(&field), 0).unwrap();
+    }
+
+    #[test]
+    fn invalid_header_fields() {
+        for field in [
+            // Values of no type, of an invalid one, and of a type that only GVariant has.
+            &[10, 0, 0][..],
+            &[10, 1, b'(', 0, 0, 0, 0, 0],
+            &[10, 2, b'm', b'y', 0, 7],
+            // A signature without the 0 that ends it, and padding that isn't 0.
+            &[10, 1, b'y', b'y', 7],
+            &[10, 1, b't', 0, 0, 0, 0, 1, 7, 0, 0, 0, 0, 0, 0, 0],
+            // Values that run past the end of the fields, the last of them of a known field.
+            &[10],
+            &[10, 1, b's', 0, 2, 0, 0, 0, b'a', b'b'],
+            &[10, 2, b'a', b'y', 0, 0, 0, 0, 2, 0, 0, 0, 7],
+            &[3, 1, b's', 0, 2, 0, 0, 0, b'a', b'b'],
+        ] {
+            let msg = Message::from_raw_parts(method_call(field), 0);
+            assert!(msg.is_err(), "{field:?}");
+        }
     }
 
     #[test]

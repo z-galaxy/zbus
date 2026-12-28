@@ -34,4 +34,7 @@ pub(crate) enum FieldCode {
     Signature = 8,
     /// Code for [`Field::UnixFDs`](enum.Field.html#variant.UnixFDs).
     UnixFDs = 9,
+    /// Any other code: that of a field that zbus ignores.
+    #[serde(other)]
+    Unknown,
 }
