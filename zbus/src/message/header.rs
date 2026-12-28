@@ -69,6 +69,9 @@ impl From<EndianSig> for Endian {
 }
 
 /// Message header representing the D-Bus type of the message.
+///
+/// As the D-Bus specification requires, a connection ignores a well-formed message of any other
+/// type. A message of type 0 isn't well-formed: the specification defines that type as invalid.
 #[repr(u8)]
 #[derive(
     Debug, Copy, Clone, Deserialize_repr, PartialEq, Eq, Hash, Serialize_repr, VariantType,

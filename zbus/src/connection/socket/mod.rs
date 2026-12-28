@@ -26,7 +26,7 @@ use crate::{
     conn::AuthMechanism,
     fdo::ConnectionCredentials,
     message::{
-        PrimaryHeader,
+        self, PrimaryHeader,
         header::{MAX_MESSAGE_SIZE, MIN_MESSAGE_SIZE},
     },
     padding_for_8_bytes,
@@ -96,72 +96,87 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
         already_received_bytes: &mut Vec<u8>,
         #[cfg(unix)] already_received_fds: &mut Vec<OwnedFd>,
     ) -> crate::Result<Message> {
-        #[cfg(unix)]
-        let mut fds = vec![];
-        let mut bytes = vec![];
-        read_up_to(
-            self,
-            MIN_MESSAGE_SIZE,
-            &mut bytes,
-            already_received_bytes,
+        loop {
             #[cfg(unix)]
-            &mut fds,
-        )
-        .await?;
+            let mut fds = vec![];
+            let mut bytes = vec![];
+            read_up_to(
+                self,
+                MIN_MESSAGE_SIZE,
+                &mut bytes,
+                already_received_bytes,
+                #[cfg(unix)]
+                &mut fds,
+            )
+            .await?;
 
-        let (primary_header, fields_len) = PrimaryHeader::read(&bytes)?;
-        // The D-Bus specification requires a message of another version of the protocol to end the
-        // connection.
-        if primary_header.protocol_version() != 1 {
-            return Err(crate::Error::InvalidField);
-        }
-
-        // By this point we have a full primary header, so we know the exact length of the complete
-        // message.
-        let header_len = MIN_MESSAGE_SIZE + fields_len as usize;
-        let body_padding = padding_for_8_bytes(header_len);
-        let body_len = primary_header.body_len() as usize;
-        let total_len = header_len + body_padding + body_len;
-        if total_len > MAX_MESSAGE_SIZE {
-            return Err(crate::Error::ExcessData);
-        }
-        read_up_to(
-            self,
-            total_len,
-            &mut bytes,
-            already_received_bytes,
-            #[cfg(unix)]
-            &mut fds,
-        )
-        .await?;
-
-        // If we reach here, the message is complete; return it
-        let endian = Endian::from(primary_header.endian_sig());
-
-        #[cfg(unix)]
-        if !already_received_fds.is_empty() {
-            use crate::message::QuickFields;
-
-            let msg = serialized::Data::new(&bytes, Context::new_dbus(endian, 0));
-            let fields = QuickFields::read(&msg, fields_len)?;
-            let num_required_fds = fields.unix_fds().unwrap_or(0) as usize;
-            let num_pending = num_required_fds
-                .checked_sub(fds.len())
-                .ok_or_else(|| crate::Error::ExcessData)?;
-            if num_pending > already_received_fds.len() {
-                return Err(crate::Error::MissingParameter("Missing file descriptors"));
+            // The D-Bus specification requires messages of unknown types to be ignored if they are
+            // well-formed. So we take such a message for a signal. That checks the rest of the
+            // message like that of any other. Nothing here checks that it has the fields of a
+            // signal.
+            let unknown_type = bytes[1] > message::Type::Signal as u8;
+            if unknown_type {
+                bytes[1] = message::Type::Signal as u8;
             }
-            // All previously received FDs must go first in the list. The rest of them belong to the
-            // messages after this one.
-            fds.splice(..0, already_received_fds.drain(..num_pending));
-        }
 
-        let ctxt = Context::new_dbus(endian, 0);
-        #[cfg(unix)]
-        let bytes = serialized::Data::new_fds(bytes, ctxt, fds);
-        #[cfg(not(unix))]
-        let bytes = serialized::Data::new(bytes, ctxt);
-        Message::from_raw_parts(bytes, seq)
+            let (primary_header, fields_len) = PrimaryHeader::read(&bytes)?;
+            // The D-Bus specification requires a message of another version of the protocol to end
+            // the connection.
+            if primary_header.protocol_version() != 1 {
+                return Err(crate::Error::InvalidField);
+            }
+
+            // By this point we have a full primary header, so we know the exact length of the
+            // complete message.
+            let header_len = MIN_MESSAGE_SIZE + fields_len as usize;
+            let body_padding = padding_for_8_bytes(header_len);
+            let body_len = primary_header.body_len() as usize;
+            let total_len = header_len + body_padding + body_len;
+            if total_len > MAX_MESSAGE_SIZE {
+                return Err(crate::Error::ExcessData);
+            }
+            read_up_to(
+                self,
+                total_len,
+                &mut bytes,
+                already_received_bytes,
+                #[cfg(unix)]
+                &mut fds,
+            )
+            .await?;
+
+            // If we reach here, the message is complete.
+            let endian = Endian::from(primary_header.endian_sig());
+
+            #[cfg(unix)]
+            if !already_received_fds.is_empty() {
+                use crate::message::QuickFields;
+
+                let msg = serialized::Data::new(&bytes, Context::new_dbus(endian, 0));
+                let fields = QuickFields::read(&msg, fields_len)?;
+                let num_required_fds = fields.unix_fds().unwrap_or(0) as usize;
+                let num_pending = num_required_fds
+                    .checked_sub(fds.len())
+                    .ok_or_else(|| crate::Error::ExcessData)?;
+                if num_pending > already_received_fds.len() {
+                    return Err(crate::Error::MissingParameter("Missing file descriptors"));
+                }
+                // All previously received FDs must go first in the list. The rest of them belong to
+                // the messages after this one.
+                fds.splice(..0, already_received_fds.drain(..num_pending));
+            }
+
+            let ctxt = Context::new_dbus(endian, 0);
+            #[cfg(unix)]
+            let bytes = serialized::Data::new_fds(bytes, ctxt, fds);
+            #[cfg(not(unix))]
+            let bytes = serialized::Data::new(bytes, ctxt);
+            let msg = Message::from_raw_parts(bytes, seq)?;
+            if !unknown_type {
+                return Ok(msg);
+            }
+            trace!("Ignored a message of an unknown type");
+        }
     }
 
     /// Attempt to receive bytes from the socket.
@@ -413,11 +428,44 @@ where
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::os::fd::AsRawFd;
     use test_log::test;
     use zvariant::Fd;
 
     use super::*;
     use crate::block_on;
+
+    #[test]
+    fn unknown_types() {
+        let msg = msg_with_fd();
+        // The same message with another type, and with another code of the first header field.
+        let with = |msg_type, code| {
+            let mut bytes = msg.data().to_vec();
+            bytes[1] = msg_type;
+            bytes[MIN_MESSAGE_SIZE] = code;
+
+            bytes
+        };
+        let code = msg.data()[MIN_MESSAGE_SIZE];
+
+        // Messages of unknown types are ignored, along with their FDs, up to the next message.
+        let mut bytes = [with(5, code), with(255, code), msg.data().to_vec()].concat();
+        let mut fds: Vec<_> = (0..3).flat_map(|_| fds_of(&msg)).collect();
+        let fd = fds[2].as_raw_fd();
+        let received = receive(&mut bytes, &mut fds).unwrap();
+        assert_eq!(received.data()[..], msg.data()[..]);
+        assert_eq!(received.data().fds().len(), 1);
+        assert_eq!(received.data().fds()[0].as_raw_fd(), fd);
+        assert!(bytes.is_empty() && fds.is_empty());
+
+        // Malformed ones still end the connection, such as one with an invalid field, and one of
+        // another version of the protocol. So does a message of type 0, which is invalid.
+        let mut another_version = with(5, code);
+        another_version[3] = 2;
+        for mut bytes in [with(5, 0), another_version, with(0, code)] {
+            receive(&mut bytes, &mut fds_of(&msg)).unwrap_err();
+        }
+    }
 
     #[test]
     fn unknown_field_and_early_fds() {
