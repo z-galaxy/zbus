@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main]
 
+env:
+  # The last release of Rust that warns about nothing on this branch, whose code isn't changed for
+  # the lints and deprecations of newer releases.
+  STABLE: 1.98.1
+
 jobs:
   MSRV:
     runs-on: ubuntu-latest
@@ -65,7 +70,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: stable
+          toolchain: ${{ env.STABLE }}
           components: clippy
           targets: x86_64-apple-darwin, x86_64-unknown-freebsd, x86_64-unknown-netbsd, x86_64-pc-windows-gnu, aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
@@ -96,7 +101,7 @@ jobs:
           sudo apt-get install -y dbus ibus
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: stable
+          toolchain: ${{ env.STABLE }}
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Test zvariant with zvariant_utils/gvariant enabled without zvariant/gvariant
@@ -163,7 +168,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: stable
+          toolchain: ${{ env.STABLE }}
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Test
@@ -203,7 +208,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: stable
+          toolchain: ${{ env.STABLE }}
       - uses: Swatinem/rust-cache@v2
       - name: Check zvariant documentation build
         run: cargo --locked doc --all-features -p zvariant
