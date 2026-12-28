@@ -122,6 +122,10 @@ mod tests {
     use ntest::timeout;
     #[cfg(feature = "async-io")]
     use std::os::unix::net::UnixStream;
+    use std::{
+        io::{self, Cursor},
+        os::fd::{BorrowedFd, OwnedFd},
+    };
     use test_log::test;
     #[cfg(not(feature = "async-io"))]
     use tokio::{
@@ -131,7 +135,10 @@ mod tests {
 
     use super::*;
 
-    use crate::{Guid, connection::Socket};
+    use crate::{
+        Guid,
+        connection::{Socket, socket::Split},
+    };
 
     fn create_async_socket_pair() -> (impl AsyncWrite + Socket, impl AsyncWrite + Socket) {
         // Tokio needs us to call the sync function from async context. :shrug:
@@ -305,6 +312,42 @@ mod tests {
         assert_eq!(error.to_string(), invalid_line_ending);
     }
 
+    /// A line that is too long fails the handshake of a server, and that of a client.
+    #[test]
+    fn a_line_that_does_not_end() {
+        let line = [b"\0AUTH EXTERNAL ", &[b'3'; 20 * 1024][..]].concat();
+        let too_long = "D-Bus handshake failed: Line too long in handshake";
+
+        let error = server_reading(line.clone(), None).unwrap_err();
+        assert_eq!(error.to_string(), too_long);
+
+        let client = Client::new(socket_in_memory(line), None, None, false, None);
+        let error = crate::utils::block_on(client.perform()).unwrap_err();
+        assert_eq!(error.to_string(), too_long);
+    }
+
+    /// A line can be 16 KiB long. A longer one fails the handshake, even if the end of the line
+    /// comes in along with what makes the line too long.
+    #[test]
+    fn the_longest_line() {
+        let handshake = |len: usize| {
+            let mut commands = b"\0AUTH ANONYMOUS ".to_vec();
+            commands.resize(len - 2, b'3');
+            commands.extend(b"\r\nBEGIN\r\n");
+
+            server_reading(commands, Some(AuthMechanism::Anonymous))
+        };
+        let too_long = "D-Bus handshake failed: Line too long in handshake";
+
+        handshake(16 * 1024).unwrap();
+        // The server reads 1024 bytes at once. The end of the line is the first byte of the last
+        // read, and then the last one.
+        for len in [16 * 1024 + 1, 17 * 1024] {
+            let error = handshake(len).unwrap_err().to_string();
+            assert_eq!(error, too_long, "{len}");
+        }
+    }
+
     /// The handshake of a server whose client has already sent `commands`.
     fn server_greeted_with(commands: &[u8]) -> Result<Authenticated> {
         let (mut client, server) = create_async_socket_pair();
@@ -320,5 +363,48 @@ mod tests {
         .unwrap();
 
         crate::utils::block_on(server.perform())
+    }
+
+    /// The handshake of a server over a socket in memory that `commands` come in on.
+    fn server_reading(
+        commands: Vec<u8>,
+        mechanism: Option<AuthMechanism>,
+    ) -> Result<Authenticated> {
+        let server = Server::new(
+            socket_in_memory(commands),
+            Guid::generate().into(),
+            Some(geteuid().as_raw()),
+            mechanism,
+            None,
+        )
+        .unwrap();
+
+        crate::utils::block_on(server.perform())
+    }
+
+    /// A socket in memory. `bytes` are all that comes in on it. What goes out is lost.
+    ///
+    /// It holds any number of bytes. By default, a unix socket on macOS only holds 8 KiB. A test
+    /// that writes more to it before anything reads from it never ends.
+    fn socket_in_memory(bytes: Vec<u8>) -> BoxedSplit {
+        Split::new(Box::new(Cursor::new(bytes)), Box::new(io::sink()))
+    }
+
+    #[async_trait]
+    impl ReadHalf for Cursor<Vec<u8>> {
+        async fn recvmsg(&mut self, buffer: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
+            Ok((io::Read::read(self, buffer)?, vec![]))
+        }
+    }
+
+    #[async_trait]
+    impl WriteHalf for io::Sink {
+        async fn sendmsg(&mut self, buffer: &[u8], _: &[BorrowedFd<'_>]) -> io::Result<usize> {
+            Ok(buffer.len())
+        }
+
+        async fn close(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
 }
