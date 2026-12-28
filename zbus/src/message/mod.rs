@@ -337,11 +337,15 @@ impl Message {
     /// The position is set on the message itself, unless a clone of it is held elsewhere, such as
     /// by the sender of one that came over a channel. That clone keeps its own position, so the
     /// message is then a new one, which shares the bytes and the file descriptors of this one, and
-    /// what was parsed of them.
-    #[cfg(feature = "p2p")]
+    /// what was parsed of them. A message that is at the position already stays as it is.
+    #[cfg(feature = "comms")]
     pub(crate) fn at_position(mut self, recv_seq: u64) -> Self {
+        let recv_seq = Sequence { recv_seq };
+        if self.inner.recv_seq == recv_seq {
+            return self;
+        }
         if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            inner.recv_seq = Sequence { recv_seq };
+            inner.recv_seq = recv_seq;
 
             return self;
         }
@@ -353,7 +357,7 @@ impl Message {
                 quick_fields: inner.quick_fields.clone(),
                 bytes: inner.bytes.clone(),
                 body_offset: inner.body_offset,
-                recv_seq: Sequence { recv_seq },
+                recv_seq,
             }),
         }
     }

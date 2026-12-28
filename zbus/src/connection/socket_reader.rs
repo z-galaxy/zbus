@@ -280,7 +280,8 @@ impl SocketReader {
             msg.validate_body()?;
         }
 
-        Ok(msg)
+        // A read half of the program's own can't set the position of a message.
+        Ok(msg.at_position(self.prev_seq))
     }
 }
 
@@ -341,9 +342,26 @@ pub(super) struct SocketStatus {
 
 #[cfg(all(test, feature = "p2p"))]
 mod tests {
+    #[cfg(unix)]
+    use std::{
+        io::Write,
+        os::{fd::OwnedFd, unix::net::UnixStream},
+        sync::Arc,
+    };
+
     use futures_util::{StreamExt, stream::FusedStream};
     use ntest::timeout;
 
+    #[cfg(unix)]
+    use crate::{
+        Connection, Message,
+        connection::socket::{ReadHalf, Split, WriteHalf},
+        runtime::{
+            Runtime,
+            io::{Reader, UnixOps, registered},
+            test_runtime::under_every_runtime,
+        },
+    };
     use crate::{
         Guid, MessageStream,
         connection::{Builder, socket::Channel},
@@ -486,6 +504,38 @@ mod tests {
         });
     }
 
+    /// A read half of your own can't set the positions of the messages that it makes. The
+    /// connection sets them.
+    #[cfg(unix)]
+    #[test]
+    #[timeout(15000)]
+    fn positions_over_a_read_half_of_your_own() {
+        let msg = Message::signal("/", "org.zbus.Test", "Ticked")
+            .build(&())
+            .unwrap();
+        let bytes = msg.data().repeat(3);
+
+        under_every_runtime(|runtime| {
+            let bytes = &bytes;
+
+            async move {
+                for is_bus in [false, true] {
+                    let (conn, mut peer) = over_a_read_half(&runtime, is_bus, |reader| {
+                        Box::new(Messages(Box::new(reader)))
+                    })
+                    .await;
+                    let received = MessageStream::from(&conn).take(3);
+
+                    peer.write_all(bytes).unwrap();
+
+                    let positions = received.map(|msg| msg.unwrap().recv_position());
+                    let positions: Vec<_> = positions.collect().await;
+                    assert!(positions.is_sorted_by(|a, b| a < b), "{positions:?}");
+                }
+            }
+        });
+    }
+
     /// A connection that checks the bodies of the messages that it receives ends on one whose body
     /// doesn't hold what its signature says, after it handed on the messages before it.
     #[cfg(feature = "bus-impl")]
@@ -535,5 +585,47 @@ mod tests {
             receiver.closed().await;
             assert!(stream.next().await.is_none(), "the stream lives on");
         });
+    }
+
+    /// A connection to a bus, or a peer-to-peer one, and the other end of its socket. `make_half`
+    /// makes the read half of the connection out of zbus's own.
+    #[cfg(unix)]
+    async fn over_a_read_half<M>(
+        runtime: &Runtime,
+        is_bus: bool,
+        make_half: M,
+    ) -> (Connection, UnixStream)
+    where
+        M: FnOnce(Reader<UnixOps>) -> Box<dyn ReadHalf>,
+    {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let socket = Arc::new(registered(runtime, ours, UnixOps).unwrap());
+        let split = Split::new(
+            make_half(Reader::new(socket.clone())),
+            Box::new(socket) as Box<dyn WriteHalf>,
+        );
+        let builder = Builder::authenticated_socket(split, Guid::generate());
+        let builder = if is_bus { builder } else { builder.p2p() };
+
+        (builder.on_runtime(runtime).build().await.unwrap(), theirs)
+    }
+
+    /// A read half of your own that makes the messages itself.
+    #[cfg(unix)]
+    #[derive(Debug)]
+    struct Messages(Box<dyn ReadHalf>);
+
+    #[cfg(unix)]
+    #[async_trait::async_trait]
+    impl ReadHalf for Messages {
+        async fn receive_message(
+            &mut self,
+            _seq: u64,
+            bytes: &mut Vec<u8>,
+            fds: &mut Vec<OwnedFd>,
+        ) -> crate::Result<Message> {
+            // Only zbus can set the position of a message, so each one is at position 0.
+            self.0.receive_message(0, bytes, fds).await
+        }
     }
 }

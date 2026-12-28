@@ -197,8 +197,9 @@ fn with_sender() {
 }
 
 /// A message that nothing else holds gets its position in place, and one held elsewhere
-/// becomes a new message, which leaves the position of the one held elsewhere as it was.
-#[cfg(feature = "p2p")]
+/// becomes a new message, which leaves the position of the one held elsewhere as it was. One that
+/// is at the position already isn't copied.
+#[cfg(feature = "comms")]
 #[test]
 fn at_position() {
     use std::sync::Arc;
@@ -207,6 +208,9 @@ fn at_position() {
 
     let msg = Message::method_call("/", "Test").build(&()).unwrap();
     let held = msg.clone();
+
+    let msg = msg.at_position(0);
+    assert!(Arc::ptr_eq(&msg.inner, &held.inner));
 
     let msg = msg.at_position(1);
     assert_eq!(msg.recv_position(), Sequence { recv_seq: 1 });
