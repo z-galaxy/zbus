@@ -1,4 +1,6 @@
 use crate::wire::{Endian, NATIVE_ENDIAN};
+#[cfg(feature = "proxy")]
+use futures_util::StreamExt;
 use futures_util::TryStreamExt;
 use ntest::timeout;
 use test_log::test;
@@ -7,6 +9,8 @@ use zruntime::sync::Event;
 #[cfg(unix)]
 use super::test_utils::over_a_half_of_your_own;
 use super::{Builder, Connection, socket};
+#[cfg(feature = "proxy")]
+use crate::Proxy;
 #[cfg(all(unix, feature = "tokio", feature = "default-rt"))]
 use crate::runtime::Runtime;
 #[cfg(unix)]
@@ -200,6 +204,59 @@ fn a_message_of_an_unknown_type_leaves_the_connection_open() {
         assert_eq!(msg.data().bytes(), signal.data().bytes());
         assert!(!conn.is_closed(), "the connection is closed");
     });
+}
+
+// A peer can send a `NameOwnerChanged` signal with any arguments. We ignore one with the wrong
+// arguments. A proxy then still waits for the reply with the owner of its destination, and
+// `receive_owner_changed` for the next signal.
+#[cfg(feature = "proxy")]
+#[test]
+#[timeout(15000)]
+fn name_owner_changed_with_wrong_arguments_is_ignored() {
+    use futures_lite::FutureExt;
+
+    const BUS: &str = "org.freedesktop.DBus";
+    const NAME: &str = "org.zbus.p2p";
+    const OWNER: &str = ":1.1";
+
+    let name_owner_changed =
+        || Message::signal("/org/freedesktop/DBus", BUS, "NameOwnerChanged").sender(BUS);
+
+    crate::utils::block_on(async {
+        let (client, peer) = create_channel_pair().await;
+        let proxy = Proxy::new(&client, NAME, "/", NAME).await?;
+        let mut calls = MessageStream::from(&peer);
+
+        let watch = async {
+            let mut signals = proxy.receive_signal("Test").await?;
+            for sender in [":1.2", OWNER] {
+                let signal = Message::signal("/", NAME, "Test").sender(sender);
+                peer.send(&signal.build(&())?).await?;
+            }
+            let signal = signals.next().await.unwrap();
+            assert_eq!(signal.header().sender().unwrap(), OWNER);
+
+            let mut owners = proxy.receive_owner_changed().await?;
+            peer.send(&name_owner_changed().build(&NAME)?).await?;
+            let changed = name_owner_changed().build(&(NAME, "", ":1.3"))?;
+            peer.send(&changed).await?;
+            assert_eq!(owners.next().await.unwrap().unwrap(), ":1.3");
+
+            Result::Ok(())
+        };
+        let answer_calls = async {
+            // The proxy only calls `GetNameOwner`.
+            while let Some(call) = calls.try_next().await? {
+                peer.send(&name_owner_changed().build(&NAME)?).await?;
+                peer.reply(&call.header(), &OWNER).await?;
+            }
+
+            Ok(())
+        };
+
+        watch.or(answer_calls).await
+    })
+    .unwrap();
 }
 
 // A connection built outside every Tokio context lands on zruntime, even where Tokio is
