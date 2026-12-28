@@ -18,8 +18,8 @@ use serde::{
 };
 
 use crate::wire::{
-    Array, Dict, DynamicType, ObjectPath, OwnedVariant, Signature, Str, Structure, Type,
-    array_display_fmt, dict_display_fmt,
+    Array, Dict, DynamicType, ObjectPath, OwnedVariant, Signature, Str, Structure,
+    StructureBuilder, Type, array_display_fmt, dict_display_fmt,
     shared_signature::{SharedSignature, SignatureRef},
     structure_display_fmt,
     utils::*,
@@ -763,7 +763,7 @@ impl SignatureSeed<'_> {
             ));
         };
 
-        let mut builder = Structure::builder();
+        let mut builder = StructureBuilder::with_capacity(fields.len());
         for field_signature in (0..fields.len()).filter_map(|i| self.signature.field(i)) {
             if let Some(field) = visitor.next_element_seed(ValueSeed::<Variant<'_>> {
                 signature: field_signature,
@@ -1115,6 +1115,15 @@ mod tests {
             assert_eq!(decoded, value);
             check(&decoded, decoded.value_signature());
         }
+    }
+
+    #[test]
+    fn a_deserialized_structure_takes_no_memory_for_more_fields_than_it_has() {
+        let encoded = to_bytes(Context::new(LE, 0), &Variant::from((1_u8, "a"))).unwrap();
+        let (decoded, _) = encoded.deserialize::<Variant<'_>>().unwrap();
+
+        let fields = Structure::try_from(decoded).unwrap().into_fields();
+        assert_eq!(fields.capacity(), 2);
     }
 
     #[test]
