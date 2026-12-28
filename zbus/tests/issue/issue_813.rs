@@ -103,7 +103,7 @@ fn issue_813() {
     .unwrap();
 }
 
-/// Sends `bytes` down `socket` in one `sendmsg`, with `fds` attached.
+/// Sends `bytes` down `socket` in one write, with `fds` attached.
 ///
 /// The socket is blocking, so the call returns once the whole buffer is with the kernel; a
 /// shorter count is a failure of the test's premise, not a reason to send the rest.
@@ -112,9 +112,7 @@ fn send_with_fds(
     bytes: &[u8],
     fds: &[std::os::fd::BorrowedFd<'_>],
 ) -> std::io::Result<()> {
-    use std::io::IoSlice;
-
-    let sent = zocket::sendmsg(socket, &[IoSlice::new(bytes)], fds)?;
+    let sent = zocket::Socket::new(socket).send(&zocket::Message::new(bytes).with_fds(fds))?;
     assert_eq!(
         sent,
         bytes.len(),

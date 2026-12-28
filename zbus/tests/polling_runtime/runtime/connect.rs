@@ -21,7 +21,7 @@ use super::Handle;
 
 /// A stream socket connected to the TCP endpoint at `address`.
 pub(super) async fn tcp(handle: &Handle, address: SocketAddr) -> io::Result<IoSource> {
-    made(handle, zocket::connect_tcp_nonblocking(&address)?).await
+    made(handle, zocket::Connection::tcp(&address)?).await
 }
 
 /// A stream socket connected to the unix-domain socket at `path`.
@@ -33,7 +33,7 @@ pub(super) async fn unix(handle: &Handle, path: &Path) -> io::Result<IoSource> {
     let address = unix_address(path)?;
 
     loop {
-        match zocket::connect_nonblocking(&address) {
+        match zocket::Connection::unix(&address) {
             Ok(connection) => return made(handle, connection).await,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 traits::Runtime::sleep(handle, BACKLOG_INTERVAL).await

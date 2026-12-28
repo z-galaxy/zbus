@@ -444,7 +444,7 @@ pub(super) struct SocketStatus {
 mod tests {
     #[cfg(unix)]
     use std::{
-        io::{ErrorKind, IoSlice, Write},
+        io::{ErrorKind, Write},
         net::Shutdown,
         os::{
             fd::{AsFd, OwnedFd},
@@ -673,7 +673,9 @@ mod tests {
                 let mut stream = MessageStream::from(&conn);
                 for invalid in invalid {
                     let bytes = [&invalid[..], &next.data()[..]].concat();
-                    zocket::sendmsg(&bus, &[IoSlice::new(&bytes)], &[ignored, taken]).unwrap();
+                    zocket::Socket::new(&bus)
+                        .send(&zocket::Message::new(&bytes).with_fds(&[ignored, taken]))
+                        .unwrap();
 
                     let msg = stream.next().await.unwrap().unwrap();
 
@@ -990,7 +992,9 @@ mod tests {
 
                 // The header of the message doesn't count any.
                 for _ in 0..4 {
-                    zocket::sendmsg(&peer, &[IoSlice::new(msg.data())], &[fd.as_fd()]).unwrap();
+                    zocket::Socket::new(&peer)
+                        .send(&zocket::Message::new(msg.data()).with_fds(&[fd.as_fd()]))
+                        .unwrap();
                 }
 
                 let error = stream.try_for_each(async |_| Ok(())).await.unwrap_err();

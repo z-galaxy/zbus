@@ -21,12 +21,12 @@ pub(crate) struct UnixOps;
 impl SocketOps for UnixOps {
     #[cfg(unix)]
     fn recv(&self, source: &IoSource, buffer: &mut [u8]) -> io::Result<Recv> {
-        let received = zocket::recvmsg(source, buffer)?;
+        let message = zocket::Socket::new(source).recv(buffer)?;
 
         Ok(Recv {
-            len: received.len,
-            fds: received.fds,
-            control_truncated: received.control_truncated,
+            len: message.bytes().len(),
+            control_truncated: message.is_control_truncated(),
+            fds: message.into_fds(),
         })
     }
 
@@ -42,7 +42,9 @@ impl SocketOps for UnixOps {
         buffers: &[IoSlice<'_>],
         fds: &[BorrowedFd<'_>],
     ) -> io::Result<usize> {
-        zocket::sendmsg(source, buffers, fds)
+        let message = zocket::Message::vectored(buffers).with_fds(fds);
+
+        zocket::Socket::new(source).send(&message)
     }
 
     #[cfg(windows)]
@@ -151,5 +153,7 @@ fn credentials_from_socket(
 /// for, so a `WouldBlock` from here is waited on the same way any other send's is.
 #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
 pub(super) fn send_credentials_byte(source: &IoSource) -> io::Result<usize> {
-    zocket::sendmsg_with_own_credentials(source, &[IoSlice::new(&[0])], &[])
+    let message = zocket::Message::new(&[0]).with_own_credentials();
+
+    zocket::Socket::new(source).send(&message)
 }

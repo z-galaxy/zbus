@@ -63,7 +63,7 @@ impl ConnectionCredentials {
     target_os = "netbsd"
 ))]
 fn socket_credentials(fd: BorrowedFd<'_>) -> io::Result<ConnectionCredentials> {
-    let peer = zocket::peer_credentials(fd)?;
+    let peer = zocket::Socket::new(fd).peer_credentials()?;
     let creds = ConnectionCredentials::default().set_unix_user_id(peer.uid.as_raw());
     let creds = match peer.pid {
         Some(pid) => creds.set_process_id(pid.as_raw()),
