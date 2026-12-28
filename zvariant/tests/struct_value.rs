@@ -1,7 +1,9 @@
 #![cfg_attr(feature = "gvariant", allow(deprecated))]
 
 use serde::{Deserialize, Serialize};
-use zvariant::{LE, Str, Structure, Type, Value, as_value, serialized::Context, to_bytes};
+use zvariant::{
+    Error, LE, OwnedValue, Str, Structure, Type, Value, as_value, serialized::Context, to_bytes,
+};
 
 #[macro_use]
 mod common {
@@ -81,4 +83,18 @@ fn struct_value() {
         assert_eq!(encoded.len(), 1);
         let _decoded: NoFields = encoded.deserialize().unwrap().0;
     }
+}
+
+#[test]
+fn tuple_from_structure_with_fewer_fields() {
+    type Tuple<'a> = (Str<'a>, u32);
+
+    let structure = Structure::from(("a",));
+    assert_eq!(Tuple::try_from(structure), Err(Error::IncorrectType));
+
+    let value = Value::from(("a",));
+    assert_eq!(Tuple::try_from(&value), Err(Error::IncorrectType));
+    let owned = OwnedValue::try_from(&value).unwrap();
+    assert_eq!(Tuple::try_from(owned), Err(Error::IncorrectType));
+    assert_eq!(Tuple::try_from(value), Err(Error::IncorrectType));
 }
