@@ -16,9 +16,9 @@ mod vsock;
 
 #[cfg(feature = "async-io")]
 use async_io::Async;
+use std::io;
 #[cfg(feature = "async-io")]
 use std::sync::Arc;
-use std::{io, mem};
 use tracing::trace;
 
 use crate::{
@@ -98,47 +98,19 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
     ) -> crate::Result<Message> {
         #[cfg(unix)]
         let mut fds = vec![];
-        let mut bytes = if already_received_bytes.len() < MIN_MESSAGE_SIZE {
-            let mut bytes = vec![];
-            if !already_received_bytes.is_empty() {
-                mem::swap(already_received_bytes, &mut bytes);
-            }
-            let mut pos = bytes.len();
-            bytes.resize(MIN_MESSAGE_SIZE, 0);
-            // We don't have enough data to make a proper message header yet.
-            // Some partial read may be in raw_in_buffer, so we try to complete it
-            // until we have MIN_MESSAGE_SIZE bytes
-            //
-            // Given that MIN_MESSAGE_SIZE is 16, this codepath is actually extremely unlikely
-            // to be taken more than once
-            while pos < MIN_MESSAGE_SIZE {
-                let res = self.recvmsg(&mut bytes[pos..]).await?;
-                let len = {
-                    #[cfg(unix)]
-                    {
-                        fds.extend(res.1);
-                        res.0
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        res
-                    }
-                };
-                pos += len;
-                if len == 0 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "failed to receive message",
-                    )
-                    .into());
-                }
-            }
+        let mut bytes = vec![];
+        read_up_to(
+            self,
+            MIN_MESSAGE_SIZE,
+            &mut bytes,
+            already_received_bytes,
+            #[cfg(unix)]
+            &mut fds,
+        )
+        .await?;
 
-            bytes
-        } else {
-            already_received_bytes.drain(..MIN_MESSAGE_SIZE).collect()
-        };
-
+        // By this point we have a full primary header, so we know the exact length of the complete
+        // message.
         let (primary_header, fields_len) = PrimaryHeader::read(&bytes)?;
         let header_len = MIN_MESSAGE_SIZE + fields_len as usize;
         let body_padding = padding_for_8_bytes(header_len);
@@ -147,43 +119,15 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
         if total_len > MAX_MESSAGE_SIZE {
             return Err(crate::Error::ExcessData);
         }
-
-        // By this point we have a full primary header, so we know the exact length of the complete
-        // message.
-        if !already_received_bytes.is_empty() {
-            // still have some bytes buffered.
-            let pending = total_len - bytes.len();
-            let to_take = std::cmp::min(pending, already_received_bytes.len());
-            bytes.extend(already_received_bytes.drain(..to_take));
-        }
-        let mut pos = bytes.len();
-        bytes.resize(total_len, 0);
-
-        // Read the rest, if any
-        while pos < total_len {
-            let res = self.recvmsg(&mut bytes[pos..]).await?;
-            let read = {
-                #[cfg(unix)]
-                {
-                    fds.extend(res.1);
-                    res.0
-                }
-                #[cfg(not(unix))]
-                {
-                    res
-                }
-            };
-            pos += read;
-            if read == 0 {
-                return Err(crate::Error::InputOutput(
-                    std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "failed to receive message",
-                    )
-                    .into(),
-                ));
-            }
-        }
+        read_up_to(
+            self,
+            total_len,
+            &mut bytes,
+            already_received_bytes,
+            #[cfg(unix)]
+            &mut fds,
+        )
+        .await?;
 
         // If we reach here, the message is complete; return it
         let endian = Endian::from(primary_header.endian_sig());
@@ -329,6 +273,44 @@ pub trait WriteHalf: std::fmt::Debug + Send + Sync + 'static {
     async fn peer_credentials(&mut self) -> io::Result<ConnectionCredentials> {
         Ok(ConnectionCredentials::default())
     }
+}
+
+/// Read the rest of the first `len` bytes of a message, after those in `bytes`.
+///
+/// What the handshake already received comes first. The rest comes from `socket`. The file
+/// descriptors that come along with it go in `fds`.
+async fn read_up_to<S>(
+    socket: &mut S,
+    len: usize,
+    bytes: &mut Vec<u8>,
+    already_received_bytes: &mut Vec<u8>,
+    #[cfg(unix)] fds: &mut Vec<OwnedFd>,
+) -> crate::Result<()>
+where
+    S: ReadHalf + ?Sized,
+{
+    let num_received = already_received_bytes.len().min(len - bytes.len());
+    bytes.extend(already_received_bytes.drain(..num_received));
+
+    let mut pos = bytes.len();
+    bytes.resize(len, 0);
+    while pos < len {
+        let received = socket.recvmsg(&mut bytes[pos..]).await?;
+        #[cfg(unix)]
+        let (read, received_fds) = received;
+        #[cfg(unix)]
+        fds.extend(received_fds);
+        #[cfg(not(unix))]
+        let read = received;
+        if read == 0 {
+            return Err(
+                io::Error::new(io::ErrorKind::UnexpectedEof, "failed to receive message").into(),
+            );
+        }
+        pos += read;
+    }
+
+    Ok(())
 }
 
 #[async_trait::async_trait]
