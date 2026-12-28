@@ -59,6 +59,18 @@ use primary_header::primary_header;
 ///
 /// What follows the fields, from the padding before the body on, isn't looked at.
 pub(crate) fn parse(bytes: &[u8]) -> Result<(PrimaryHeader, usize, QuickFields)> {
+    let (primary_header, len, quick_fields) = parse_any_type(bytes)?;
+    let primary_header = primary_header.ok_or(ParseError::MessageType)?;
+
+    Ok((primary_header, len, quick_fields))
+}
+
+/// Like [`parse`], for a message that can also be of a type that the specification doesn't define.
+/// There's no primary header for a message of such a type.
+///
+/// The specification requires such a message to be ignored only if it's well-formed. So the rest of
+/// its header is checked like that of any other message.
+pub(crate) fn parse_any_type(bytes: &[u8]) -> Result<(Option<PrimaryHeader>, usize, QuickFields)> {
     let input = &mut Input::new(bytes);
     let header = match bytes.first() {
         Some(b'l') => header::<LittleEndian>(input),
@@ -90,18 +102,23 @@ pub(crate) fn validate_header(bytes: &[u8], fds: u32) -> Result<()> {
 /// Parse the primary header at the start of `bytes`, and the length of the header fields after it.
 pub(super) fn parse_primary_header(bytes: &[u8]) -> Result<(PrimaryHeader, u32)> {
     let input = &mut Input::new(bytes);
-    match bytes.first() {
+    let (primary_header, fields_len) = match bytes.first() {
         Some(b'l') => (primary_header::<LittleEndian>, LittleEndian::u32).parse_next(input),
         Some(b'B') => (primary_header::<BigEndian>, BigEndian::u32).parse_next(input),
         Some(_) => Err(ParseError::Endian),
         None => Err(ParseError::Truncated),
-    }
-    .map_err(Error::from)
+    }?;
+    let primary_header = primary_header.ok_or(ParseError::MessageType)?;
+
+    Ok((primary_header, fields_len))
 }
 
 /// The header of a message in byte order `O`: its primary header, then its fields, parsed from the
-/// bytes up to where their length says they end, so that none can run past it.
-fn header<O: ByteOrder>(input: &mut Input<'_>) -> PResult<(PrimaryHeader, usize, QuickFields)> {
+/// bytes up to where their length says they end, so that none can run past it. A message of an
+/// unknown type has no primary header.
+fn header<O: ByteOrder>(
+    input: &mut Input<'_>,
+) -> PResult<(Option<PrimaryHeader>, usize, QuickFields)> {
     (
         primary_header::<O>,
         length_and_then(fields_len::<O>, fields::<O>),

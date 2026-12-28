@@ -36,6 +36,8 @@ use crate::wire::MAX_ARRAY_LEN;
 use header::PRIMARY_HEADER_SIZE;
 pub use header::{EndianSig, Flags, Header, NATIVE_ENDIAN_SIG, PrimaryHeader, Type};
 use header::{MAX_MESSAGE_SIZE, PROTOCOL_VERSION};
+#[cfg(feature = "comms")]
+use header::{MIN_MESSAGE_SIZE, message_len};
 
 pub(crate) mod parser;
 use parser::QuickFields;
@@ -301,7 +303,9 @@ impl Message {
             )
         };
 
-        Ok(msg)
+        // There's no `Message` for a message of an unknown type. Such a message already failed
+        // above, where its length was read.
+        msg.ok_or(Error::InvalidField)
     }
 
     /// Create a message from its full contents.
@@ -314,21 +318,18 @@ impl Message {
         if bytes.len() > MAX_MESSAGE_SIZE {
             return Err(Error::ExcessData);
         }
-        let (primary_header, header_len, quick_fields) = parser::parse(&bytes)?;
-        if Endian::from(primary_header.endian_sig()) != bytes.context().endian() {
-            return Err(Error::IncorrectEndian);
-        }
-        let received = Received::checked(
-            primary_header,
-            header_len,
-            quick_fields,
+        let received = Received::check(
             &bytes,
             #[cfg(unix)]
             bytes.fds().len(),
         )?;
-
         // SAFETY: `bytes` are those that were just checked.
-        Ok(unsafe { received.message_of(bytes, recv_seq) })
+        let msg = unsafe { received.message_of(bytes, recv_seq) }.ok_or(Error::InvalidField)?;
+        if Endian::from(msg.primary_header().endian_sig()) != msg.data().context().endian() {
+            return Err(Error::IncorrectEndian);
+        }
+
+        Ok(msg)
     }
 
     /// The message, at position `recv_seq` of those that a connection received.
@@ -583,75 +584,52 @@ impl Message {
 /// A message whose bytes were checked where they lie, before they are taken out of what was read,
 /// as a connection checks a message that it receives: what was parsed of them, which the message is
 /// then made of, so that its header is parsed once.
+///
+/// The message can also be of a type that the specification doesn't define. The specification
+/// requires such a message to be ignored if it's well-formed. A connection takes it out of what was
+/// read along with its file descriptors. It then goes on with the next message.
 pub(crate) struct Received {
-    primary_header: PrimaryHeader,
+    /// The primary header, unless the message is one to ignore.
+    primary_header: Option<PrimaryHeader>,
     quick_fields: QuickFields,
     body_offset: usize,
 }
 
 impl Received {
-    /// Check the message of `bytes`, which start with it and end where it does, with `fds` file
-    /// descriptors waiting for it, as [`Received::checked`] does.
+    /// The length of the message that starts `bytes`, whatever its type. This needs the first 16
+    /// bytes.
+    ///
+    /// This only checks the byte order and the lengths in those bytes. [`Received::check`] checks
+    /// the whole message.
+    #[cfg(feature = "comms")]
+    pub(crate) fn message_len(bytes: &[u8]) -> Result<usize> {
+        let start = bytes
+            .first_chunk::<MIN_MESSAGE_SIZE>()
+            .ok_or(Error::OutOfBounds)?;
+        let endian = Endian::from(EndianSig::try_from(start[0])?);
+
+        message_len(endian.read_u32(&start[4..8]), endian.read_u32(&start[12..]))
+    }
+
+    /// Check the message that `bytes` hold, with `fds` file descriptors waiting for it. `bytes`
+    /// start with the message and end where it does.
+    ///
+    /// Parsing the header checks each of its fields. This also checks what makes the message whole:
+    /// its protocol version, the fields that its type requires, and the padding between its header
+    /// and its body, which must be 0. On Unix, `fds` must be no less than the number of file
+    /// descriptors that its header counts.
+    ///
+    /// Only a received message is checked so: one that zbus builds may lack a field that the
+    /// specification requires, if it was built so.
     pub(crate) fn check(bytes: &[u8], #[cfg(unix)] fds: usize) -> Result<Self> {
-        let (primary_header, header_len, quick_fields) = parser::parse(bytes)?;
-
-        Self::checked(
-            primary_header,
-            header_len,
-            quick_fields,
-            bytes,
-            #[cfg(unix)]
-            fds,
-        )
-    }
-
-    /// How many file descriptors the message takes: as many as its header counts.
-    #[cfg(unix)]
-    pub(crate) fn fds(&self) -> usize {
-        self.quick_fields.unix_fds().unwrap_or(0) as usize
-    }
-
-    /// The message, of the bytes that were checked and of the file descriptors that it takes, at
-    /// position `recv_seq` of those that a connection received.
-    ///
-    /// # Safety
-    ///
-    /// `bytes` must be those that were checked, as the message reads the names in its header out
-    /// of them where they were found, without checking them again.
-    pub(crate) unsafe fn into_message(
-        self,
-        bytes: Vec<u8>,
-        #[cfg(unix)] fds: Vec<OwnedFd>,
-        recv_seq: u64,
-    ) -> Message {
-        #[cfg(unix)]
-        debug_assert_eq!(
-            fds.len(),
-            self.fds(),
-            "the message takes the FDs that it counts"
-        );
-        let ctxt = Context::new(self.primary_header.endian_sig().into(), 0);
-        #[cfg(unix)]
-        let bytes = serialized::Data::new_fds(bytes, ctxt, fds);
-        #[cfg(not(unix))]
-        let bytes = serialized::Data::new(bytes, ctxt);
-
-        // SAFETY: The caller ensures that `bytes` are those that were checked.
-        unsafe { self.message_of(bytes, recv_seq) }
-    }
-
-    /// Check what makes the message whose header, `header_len` bytes of `bytes`, was parsed into
-    /// `primary_header` and `quick_fields` whole: its header, as [`check_header`] checks it, the
-    /// padding between its header and its body, which must be 0, and, on Unix, that the `fds` file
-    /// descriptors that came with it are no fewer than its header counts.
-    fn checked(
-        primary_header: PrimaryHeader,
-        header_len: usize,
-        quick_fields: QuickFields,
-        bytes: &[u8],
-        #[cfg(unix)] fds: usize,
-    ) -> Result<Self> {
-        check_header(&primary_header, &quick_fields)?;
+        let (primary_header, header_len, quick_fields) = parser::parse_any_type(bytes)?;
+        // The fourth byte is the version, whatever the type of the message.
+        if bytes[3] != PROTOCOL_VERSION {
+            return Err(Error::InvalidField);
+        }
+        if let Some(primary_header) = &primary_header {
+            quick_fields.check_required(primary_header.msg_type())?;
+        }
         let body_offset = header_len + padding_for_8_bytes(header_len);
         let Some(padding) = bytes.get(header_len..body_offset) else {
             return Err(Error::OutOfBounds);
@@ -672,7 +650,43 @@ impl Received {
         Ok(received)
     }
 
-    /// The message of `bytes`, at position `recv_seq`.
+    /// How many file descriptors the message takes: as many as its header counts.
+    #[cfg(unix)]
+    pub(crate) fn fds(&self) -> usize {
+        self.quick_fields.unix_fds().unwrap_or(0) as usize
+    }
+
+    /// The message, of the bytes that were checked and of the file descriptors that it takes, at
+    /// position `recv_seq` of those that a connection received. `None` if it's one to ignore.
+    ///
+    /// # Safety
+    ///
+    /// `bytes` must be those that were checked, as the message reads the names in its header out
+    /// of them where they were found, without checking them again.
+    pub(crate) unsafe fn into_message(
+        self,
+        bytes: Vec<u8>,
+        #[cfg(unix)] fds: Vec<OwnedFd>,
+        recv_seq: u64,
+    ) -> Option<Message> {
+        #[cfg(unix)]
+        debug_assert_eq!(
+            fds.len(),
+            self.fds(),
+            "the message takes the FDs that it counts"
+        );
+        let endian = Endian::from(self.primary_header.as_ref()?.endian_sig());
+        let ctxt = Context::new(endian, 0);
+        #[cfg(unix)]
+        let bytes = serialized::Data::new_fds(bytes, ctxt, fds);
+        #[cfg(not(unix))]
+        let bytes = serialized::Data::new(bytes, ctxt);
+
+        // SAFETY: The caller ensures that `bytes` are those that were checked.
+        unsafe { self.message_of(bytes, recv_seq) }
+    }
+
+    /// The message of `bytes`, at position `recv_seq`. `None` if it's one to ignore.
     ///
     /// # Safety
     ///
@@ -681,30 +695,17 @@ impl Received {
         self,
         bytes: serialized::Data<'static, 'static>,
         recv_seq: u64,
-    ) -> Message {
-        Message {
+    ) -> Option<Message> {
+        Some(Message {
             inner: Arc::new(Inner {
-                primary_header: self.primary_header,
+                primary_header: self.primary_header?,
                 quick_fields: self.quick_fields.into(),
                 bytes,
                 body_offset: self.body_offset,
                 recv_seq: Sequence { recv_seq },
             }),
-        }
+        })
     }
-}
-
-/// Check what makes the header of a message whole, beyond each of its fields, which parsing the
-/// header checks: its protocol version, and the fields that its type requires.
-///
-/// Only a received message is checked so: one that zbus builds may lack a field that the
-/// specification requires, if it was built so.
-fn check_header(primary_header: &PrimaryHeader, quick_fields: &QuickFields) -> Result<()> {
-    if primary_header.protocol_version() != PROTOCOL_VERSION {
-        return Err(Error::InvalidField);
-    }
-
-    quick_fields.check_required(primary_header.msg_type())
 }
 
 impl fmt::Debug for Message {

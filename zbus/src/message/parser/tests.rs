@@ -6,7 +6,7 @@ use std::{
 use serde::de::IgnoredAny;
 use test_log::test;
 
-use super::{parse, validate_header};
+use super::{parse, parse_any_type, validate_header};
 use crate::{
     Error, MaxDepthExceeded, ObjectPath, Signature, Variant,
     message::{FieldCode, Fields, Header, Message, PrimaryHeader, Type, header::MIN_MESSAGE_SIZE},
@@ -265,8 +265,12 @@ fn primary_header() {
     assert_eq!(primary.flags().bits(), 0x9);
     assert_eq!(primary.protocol_version(), 2);
 
+    // There's no primary header for an unknown type. Type 0 is invalid.
     bytes[1] = 5;
+    assert!(parse_any_type(&bytes).unwrap().0.is_none());
     assert_eq!(parse(&bytes).unwrap_err(), Error::InvalidField);
+    bytes[1] = 0;
+    assert_eq!(parse_any_type(&bytes).unwrap_err(), Error::InvalidField);
     bytes[1] = 1;
 
     bytes[8..12].copy_from_slice(&[0; 4]);

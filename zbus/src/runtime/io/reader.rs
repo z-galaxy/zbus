@@ -10,7 +10,7 @@ use crate::{
     conn::AuthMechanism,
     connection::socket::{ReadHalf, RecvmsgResult},
     fdo::ConnectionCredentials,
-    message::{PrimaryHeader, Received, header::MIN_MESSAGE_SIZE},
+    message::{Received, header::MIN_MESSAGE_SIZE},
 };
 
 /// The half of a [`RegisteredIo`] that a connection receives its messages through.
@@ -118,9 +118,66 @@ where
         if self.start < self.end || !self.long.is_empty() || bytes.len() < MIN_MESSAGE_SIZE {
             return None;
         }
-        let (_, len) = PrimaryHeader::parse_with_len(bytes).ok()?;
+        let len = Received::message_len(bytes).ok()?;
 
         (len > BUFFER_SIZE && bytes.len() <= len).then_some(len)
+    }
+
+    /// Waits until the next message has come in, checks it, and takes out its bytes. The result
+    /// also has what was parsed of the message.
+    ///
+    /// The message is checked where it lies, in the buffer or in its own allocation, before it is
+    /// taken out of there, so that an error leaves it in this half with the file descriptors that
+    /// wait, and its header is parsed once.
+    async fn next_whole(&mut self) -> crate::Result<(Received, Vec<u8>)> {
+        loop {
+            if !self.long.is_empty() {
+                while self.long_filled < self.long.len() {
+                    // Disjoint fields: the socket is borrowed shared, `long` mutably. What a read
+                    // brings is counted as soon as it returns, so a call dropped while it waits
+                    // for the next one loses nothing.
+                    let received = self.socket.recv(&mut self.long[self.long_filled..]).await;
+                    self.long_filled += self.received(received)?;
+                }
+                let received = self.check(&self.long)?;
+                let bytes = mem::take(&mut self.long);
+                self.long_filled = 0;
+
+                return Ok((received, bytes));
+            }
+
+            let buffered = &self.buffer[self.start..self.end];
+            if buffered.len() >= MIN_MESSAGE_SIZE {
+                let len = Received::message_len(buffered)?;
+                if buffered.len() >= len {
+                    let received = self.check(&buffered[..len])?;
+                    let bytes = buffered[..len].to_vec();
+                    self.start += len;
+                    if self.start == self.end {
+                        self.start = 0;
+                        self.end = 0;
+                    }
+                    self.shrink();
+
+                    return Ok((received, bytes));
+                } else if len > BUFFER_SIZE {
+                    // The message gets an allocation of its own, which takes over what the buffer
+                    // holds of it and has the rest read straight into it. That goes for a buffer
+                    // that grew too, which then has no more than the start of this message.
+                    self.long = Vec::with_capacity(len);
+                    self.long.extend_from_slice(buffered);
+                    self.long_filled = self.long.len();
+                    self.long.resize(len, 0);
+                    self.start = 0;
+                    self.end = 0;
+                    self.shrink();
+
+                    continue;
+                }
+            }
+
+            self.fill().await?;
+        }
     }
 
     /// Gives back the room that the buffer grew by, once what it holds fits in a buffer of the
@@ -249,72 +306,25 @@ where
             already_received_fds,
         );
 
-        // A message is checked where it lies, in the buffer or in its own allocation, before it is
-        // taken out of there, so that an error leaves it in this half with the file descriptors
-        // that wait, and its header is parsed once.
-        let (received, bytes) = loop {
-            if !self.long.is_empty() {
-                while self.long_filled < self.long.len() {
-                    // Disjoint fields: the socket is borrowed shared, `long` mutably. What a read
-                    // brings is counted as soon as it returns, so a call dropped while it waits
-                    // for the next one loses nothing.
-                    let received = self.socket.recv(&mut self.long[self.long_filled..]).await;
-                    self.long_filled += self.received(received)?;
-                }
-                let received = self.check(&self.long)?;
-                let bytes = mem::take(&mut self.long);
-                self.long_filled = 0;
-
-                break (received, bytes);
+        loop {
+            let (received, bytes) = self.next_whole().await?;
+            #[cfg(unix)]
+            let fds = self.take_fds(received.fds());
+            // SAFETY: `bytes` are those that were checked: the allocation of their own, or a copy
+            // of them out of the buffer.
+            let msg = unsafe {
+                received.into_message(
+                    bytes,
+                    #[cfg(unix)]
+                    fds,
+                    seq,
+                )
+            };
+            // There is none for a message to ignore. The next message takes its place.
+            if let Some(msg) = msg {
+                return Ok(msg);
             }
-
-            let buffered = &self.buffer[self.start..self.end];
-            if buffered.len() >= MIN_MESSAGE_SIZE {
-                let (_, len) = PrimaryHeader::parse_with_len(buffered)?;
-                if buffered.len() >= len {
-                    let received = self.check(&buffered[..len])?;
-                    let bytes = buffered[..len].to_vec();
-                    self.start += len;
-                    if self.start == self.end {
-                        self.start = 0;
-                        self.end = 0;
-                    }
-                    self.shrink();
-
-                    break (received, bytes);
-                } else if len > BUFFER_SIZE {
-                    // The message gets an allocation of its own, which takes over what the buffer
-                    // holds of it and has the rest read straight into it. That goes for a buffer
-                    // that grew too, which then has no more than the start of this message.
-                    self.long = Vec::with_capacity(len);
-                    self.long.extend_from_slice(buffered);
-                    self.long_filled = self.long.len();
-                    self.long.resize(len, 0);
-                    self.start = 0;
-                    self.end = 0;
-                    self.shrink();
-
-                    continue;
-                }
-            }
-
-            self.fill().await?;
-        };
-
-        #[cfg(unix)]
-        let fds = self.take_fds(received.fds());
-        // SAFETY: `bytes` are those that were checked: the allocation of their own, or a copy of
-        // them out of the buffer.
-        let msg = unsafe {
-            received.into_message(
-                bytes,
-                #[cfg(unix)]
-                fds,
-                seq,
-            )
-        };
-
-        Ok(msg)
+        }
     }
 
     /// Reads straight from the socket.

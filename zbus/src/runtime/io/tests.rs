@@ -559,6 +559,57 @@ fn a_message_takes_descriptors_that_come_with_any_of_its_bytes() {
     });
 }
 
+/// A message of an unknown type is ignored, along with the file descriptors that its header counts.
+/// It doesn't matter whether the message fits in the buffer of a reader. The next message is
+/// received with its own file descriptors.
+#[cfg(unix)]
+#[test]
+#[timeout(15000)]
+fn a_message_of_an_unknown_type_is_ignored() {
+    let ignored = pipe_with("ignored");
+    let taken = pipe_with("taken");
+    let msg = Message::method_call("/", "Test")
+        .build(&Fd::from(taken.as_fd()))
+        .unwrap();
+
+    for len in [10, 6000] {
+        let unknown = Message::method_call("/", "Test")
+            .build(&(vec![0u8; len], Fd::from(ignored.as_fd())))
+            .unwrap();
+        let mut unknown = unknown.data().to_vec();
+        unknown[1] = 5;
+
+        under_every_runtime(|runtime| {
+            let reads = VecDeque::from([
+                (unknown.clone(), vec![ignored.try_clone().unwrap()]),
+                (msg.data().to_vec(), vec![taken.try_clone().unwrap()]),
+            ]);
+            let (msg, taken) = (&msg, &taken);
+
+            async move {
+                let (left, mut right) = UnixStream::pair().unwrap();
+                // The reads don't take this byte, so the socket stays readable for any runtime
+                // that waits for it to be before each read.
+                right.write_all(b"!").unwrap();
+                let mut receiver = Reader::new(half(&runtime, left, Scripted(Mutex::new(reads))));
+
+                let received = receiver
+                    .receive_message(0, &mut vec![], &mut vec![])
+                    .await
+                    .unwrap();
+
+                assert_eq!(&received.data()[..], &msg.data()[..]);
+                let inodes: Vec<_> = received.data().fds().iter().map(inode).collect();
+                assert_eq!(
+                    inodes,
+                    [inode(taken)],
+                    "the message took another descriptor"
+                );
+            }
+        });
+    }
+}
+
 /// File descriptors that no header counts wait for the messages after them to take them, but no
 /// more than those of three reads, which is the most that a sender that counts them could have
 /// wait.

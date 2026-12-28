@@ -6,7 +6,7 @@ use std::num::NonZeroU32;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use test_log::test;
 
-use super::{MAX_MESSAGE_SIZE, Message, Sequence, Type, parser};
+use super::{MAX_MESSAGE_SIZE, Message, Received, Sequence, Type, parser};
 use crate::{
     Error,
     wire::{Endian, serialized::Data},
@@ -251,6 +251,55 @@ fn protocol_version() {
 
     let error = Message::from_raw_parts(data, 0).unwrap_err();
     assert_eq!(error, Error::InvalidField);
+}
+
+/// A message of an unknown type is one to ignore if the rest of it is well-formed. There's no
+/// `Message` for it. The specification defines type 0 as invalid.
+#[test]
+fn unknown_types() {
+    let m = Message::method_call("/org/zbus/Test", "Ping")
+        .build(&())
+        .unwrap();
+    let of_type = |msg_type| {
+        let mut bytes = m.data().bytes().to_vec();
+        bytes[1] = msg_type;
+
+        bytes
+    };
+    let received = |bytes: Vec<u8>| -> crate::Result<Option<Message>> {
+        let received = Received::check(
+            &bytes,
+            #[cfg(unix)]
+            0,
+        )?;
+
+        // SAFETY: `bytes` are those that were just checked.
+        Ok(unsafe {
+            received.into_message(
+                bytes,
+                #[cfg(unix)]
+                vec![],
+                0,
+            )
+        })
+    };
+
+    for msg_type in [5, 255] {
+        let bytes = of_type(msg_type);
+        assert!(received(bytes.clone()).unwrap().is_none(), "{msg_type}");
+        let data = Data::new(bytes, m.data().context());
+        let error = Message::from_raw_parts(data, 0).unwrap_err();
+        assert_eq!(error, Error::InvalidField, "{msg_type}");
+    }
+
+    assert_eq!(received(of_type(0)).unwrap_err(), Error::InvalidField);
+    let mut malformed = of_type(5);
+    let path = malformed
+        .windows(14)
+        .position(|w| w == b"/org/zbus/Test")
+        .unwrap();
+    malformed[path] = b'.';
+    assert_eq!(received(malformed).unwrap_err(), Error::InvalidObjectPath);
 }
 
 #[test]

@@ -711,6 +711,9 @@ impl<'a> Builder<'a> {
     /// dbus-daemon and dbus-broker do. [`Body::validate`] makes the same check of a single message.
     /// Both cover the values of header fields that zbus doesn't know as well.
     ///
+    /// The connection ignores a message of a type that zbus doesn't know, as the D-Bus
+    /// specification requires. The body of such a message isn't checked.
+    ///
     /// This is mainly provided for bus implementations, and hence only available when the
     /// `bus-impl` feature is enabled.
     ///

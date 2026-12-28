@@ -4,9 +4,13 @@ use ntest::timeout;
 use test_log::test;
 use zruntime::sync::Event;
 
+#[cfg(unix)]
+use super::test_utils::over_a_half_of_your_own;
 use super::{Builder, Connection, socket};
 #[cfg(all(unix, feature = "tokio", feature = "default-rt"))]
 use crate::runtime::Runtime;
+#[cfg(unix)]
+use crate::runtime::test_runtime::under_every_runtime;
 use crate::{Guid, Message, MessageStream, Result, conn::AuthMechanism};
 
 // Same numbered client and server are already paired up.
@@ -170,6 +174,32 @@ async fn unix_p2p_pipe() -> Result<(Connection, Connection)> {
         Builder::unix_stream(p1).p2p().build(),
         Builder::unix_stream(p0).server(guid).p2p().build(),
     )
+}
+
+// The D-Bus specification requires messages of unknown types to be ignored. Such a message reaches
+// no stream. The connection goes on with the messages after it.
+#[cfg(unix)]
+#[test]
+#[timeout(15000)]
+fn a_message_of_an_unknown_type_leaves_the_connection_open() {
+    use std::io::Write;
+
+    under_every_runtime(|runtime| async move {
+        let (conn, mut peer, _) = over_a_half_of_your_own(&runtime, None, None).await;
+        let mut stream = MessageStream::from(&conn);
+        let signal = Message::signal("/", "org.zbus.p2p", "Test")
+            .build(&())
+            .unwrap();
+        let mut unknown = signal.data().to_vec();
+        unknown[1] = 5;
+
+        peer.write_all(&unknown).unwrap();
+        peer.write_all(signal.data()).unwrap();
+
+        let msg = stream.try_next().await.unwrap().unwrap();
+        assert_eq!(msg.data().bytes(), signal.data().bytes());
+        assert!(!conn.is_closed(), "the connection is closed");
+    });
 }
 
 // A connection built outside every Tokio context lands on zruntime, even where Tokio is

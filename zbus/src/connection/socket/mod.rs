@@ -21,7 +21,7 @@ use crate::{
     conn::AuthMechanism,
     fdo::ConnectionCredentials,
     log::trace,
-    message::{PrimaryHeader, Received, header::MIN_MESSAGE_SIZE},
+    message::{Received, header::MIN_MESSAGE_SIZE},
 };
 #[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -216,14 +216,25 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
         // and the message gets an allocation of its exact length once it is in. Each read is
         // straight into `already_received_bytes`, no further than the end of the message, and
         // into room for no more than `READ_MAX` bytes of it.
-        let len = loop {
+        loop {
             let have = already_received_bytes.len();
             let want = if have < MIN_MESSAGE_SIZE {
                 MIN_MESSAGE_SIZE
             } else {
-                let (_, len) = PrimaryHeader::parse_with_len(already_received_bytes)?;
+                let len = Received::message_len(already_received_bytes)?;
                 if have >= len {
-                    break len;
+                    let msg = take_message(
+                        seq,
+                        len,
+                        already_received_bytes,
+                        #[cfg(unix)]
+                        already_received_fds,
+                    )?;
+                    match msg {
+                        Some(msg) => return Ok(msg),
+                        // The message is one to ignore, so the next one takes its place.
+                        None => continue,
+                    }
                 }
 
                 len
@@ -255,15 +266,7 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
                     .into());
                 }
             }
-        };
-
-        take_message(
-            seq,
-            len,
-            already_received_bytes,
-            #[cfg(unix)]
-            already_received_fds,
-        )
+        }
     }
 
     /// Attempt to receive bytes from the socket.
@@ -546,7 +549,8 @@ pub trait WriteHalf: std::fmt::Debug + Send + Sync + 'static {
 }
 
 /// Take the message that `bytes` start with, `len` bytes long, which is whole in them, out of them,
-/// with as many of `fds` as its header counts.
+/// with as many of `fds` as its header counts. The result is `None` if the message is one to
+/// ignore.
 ///
 /// The message is checked where it lies, so that an error leaves both `bytes` and `fds` as they
 /// are, and its header is parsed once.
@@ -555,7 +559,7 @@ pub(crate) fn take_message(
     len: usize,
     bytes: &mut Vec<u8>,
     #[cfg(unix)] fds: &mut Vec<OwnedFd>,
-) -> crate::Result<Message> {
+) -> crate::Result<Option<Message>> {
     let received = Received::check(
         &bytes[..len],
         #[cfg(unix)]
@@ -901,6 +905,39 @@ mod tests {
             "the descriptors went with other messages than their own",
         );
         assert!(fds.is_empty(), "descriptors were left over");
+    }
+
+    /// A message of an unknown type is ignored, along with the file descriptors that its header
+    /// counts. The next message is received with its own file descriptors.
+    #[cfg(unix)]
+    #[test]
+    #[timeout(15000)]
+    fn a_message_of_an_unknown_type_is_ignored() {
+        let pipes = [pipe(), pipe()];
+        let [unknown, msg] = pipes.each_ref().map(|pipe| {
+            Message::method_call("/", "Test")
+                .build(&Fd::from(pipe.as_fd()))
+                .unwrap()
+        });
+        let mut unknown = unknown.data().to_vec();
+        unknown[1] = 5;
+        let mut half = Scripted::default();
+        half.push_with_fds([&unknown, &msg.data()[..]].concat(), clones(&pipes));
+        let (mut bytes, mut fds) = (vec![], vec![]);
+
+        let received = half
+            .receive(&mut bytes, &mut fds)
+            .expect("a call waits with the message read")
+            .unwrap();
+
+        assert_eq!(&received.data()[..], &msg.data()[..]);
+        let inodes: Vec<_> = received.data().fds().iter().map(inode).collect();
+        assert_eq!(
+            inodes,
+            [inode(&pipes[1])],
+            "the message took another descriptor"
+        );
+        assert!(bytes.is_empty() && fds.is_empty());
     }
 
     /// A message whose header counts more file descriptors than came in is an error, rather than
