@@ -16,9 +16,9 @@ mod vsock;
 
 #[cfg(feature = "async-io")]
 use async_io::Async;
-use std::io;
 #[cfg(feature = "async-io")]
 use std::sync::Arc;
+use std::{io, mem};
 use tracing::trace;
 
 use crate::{
@@ -26,7 +26,7 @@ use crate::{
     conn::AuthMechanism,
     fdo::ConnectionCredentials,
     message::{
-        self, PrimaryHeader,
+        self, PrimaryHeader, QuickFields,
         header::{MIN_MESSAGE_SIZE, message_len},
     },
 };
@@ -89,8 +89,20 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
     /// - `already_received_bytes`: Sometimes, zbus already received some bytes from the socket
     ///   belonging to the first message(s) (as part of the connection handshake process). This is
     ///   the buffer containing those bytes (if any). If you're implementing this method, most
-    ///   likely you can safely ignore this parameter.
+    ///   likely you can safely ignore this parameter, unless you leave bytes in it on an error.
     /// - `already_received_fds`: Same goes for file descriptors belonging to first messages.
+    ///
+    /// # Errors
+    ///
+    /// An error ends the connection, unless it's about a message that the connection ignores: a
+    /// well-formed message of an unknown type, or an invalid one from a bus
+    /// ([`Connection::is_closed`]). For that, this method has to put the whole message at the start
+    /// of `already_received_bytes`, and drop its file descriptors. The connection takes the message
+    /// out. What is left goes to the next call of this method, which has to use it before anything
+    /// that it reads from the socket. Otherwise, the messages after the ignored one are lost. The
+    /// default implementation does all of this.
+    ///
+    /// [`Connection::is_closed`]: crate::Connection::is_closed
     async fn receive_message(
         &mut self,
         seq: u64,
@@ -101,11 +113,13 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
             #[cfg(unix)]
             let mut fds = vec![];
             let mut bytes = vec![];
+            // The rest of these only goes back if the connection can go on after this message.
+            let mut received = mem::take(already_received_bytes);
             read_up_to(
                 self,
                 MIN_MESSAGE_SIZE,
                 &mut bytes,
-                already_received_bytes,
+                &mut received,
                 #[cfg(unix)]
                 &mut fds,
                 #[cfg(unix)]
@@ -136,7 +150,7 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
                 self,
                 len,
                 &mut bytes,
-                already_received_bytes,
+                &mut received,
                 #[cfg(unix)]
                 &mut fds,
                 #[cfg(unix)]
@@ -149,10 +163,8 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
 
             #[cfg(unix)]
             if !already_received_fds.is_empty() {
-                use crate::message::QuickFields;
-
                 let msg = serialized::Data::new(&bytes, Context::new_dbus(endian, 0));
-                let fields = QuickFields::read(&msg, fields_len)?;
+                let fields = QuickFields::read_numbers(&msg, fields_len)?;
                 let num_fds = fields.unix_fds().unwrap_or(0) as usize;
                 if num_fds > already_received_fds.len() {
                     return Err(crate::Error::MissingParameter("Missing file descriptors"));
@@ -166,9 +178,14 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
             let bytes = serialized::Data::new_fds(bytes, ctxt, fds);
             #[cfg(not(unix))]
             let bytes = serialized::Data::new(bytes, ctxt);
-            let msg = Message::from_raw_parts(bytes, seq)?;
-            if !unknown_type {
-                return Ok(msg);
+            let msg = Message::from_raw_parts(bytes.clone(), seq);
+            if msg.is_err() {
+                // The message goes back too. A connection to a bus can then ignore it.
+                received.splice(..0, bytes.iter().copied());
+            }
+            *already_received_bytes = received;
+            if !unknown_type || msg.is_err() {
+                return msg;
             }
             trace!("Ignored a message of an unknown type");
         }
@@ -347,6 +364,50 @@ where
     }
 
     Ok(())
+}
+
+/// Take the message that [`ReadHalf::receive_message`] failed on out of `bytes`, if the connection
+/// ignores it. The default implementation puts it back there.
+///
+/// Every connection ignores a valid message of an unknown type, as the D-Bus specification
+/// requires. There's no [`Message`] for it, so a read half of the program's own can fail on it. A
+/// connection to a bus (`is_bus`) also ignores an invalid message.
+///
+/// The result is what the message says of itself, but only the fields that are numbers. It's `None`
+/// if `bytes` don't start with a whole message that the connection ignores. It's also `None` for a
+/// message of another version of the protocol. The D-Bus specification requires a connection to end
+/// on such a message.
+pub(super) fn take_ignored_message(
+    bytes: &mut Vec<u8>,
+    is_bus: bool,
+) -> Option<(PrimaryHeader, QuickFields)> {
+    // `PrimaryHeader::read` fails on an unknown type. So a message of one is taken for a signal, as
+    // in `ReadHalf::receive_message`.
+    let mut start = *bytes.first_chunk::<MIN_MESSAGE_SIZE>()?;
+    let unknown_type = start[1] > message::Type::Signal as u8;
+    if unknown_type {
+        start[1] = message::Type::Signal as u8;
+    }
+    let (primary_header, fields_len) = PrimaryHeader::read(&start).ok()?;
+    let len = message_len(primary_header.body_len(), fields_len).ok()?;
+    if len > bytes.len() || primary_header.protocol_version() != 1 {
+        return None;
+    }
+    let ctxt = Context::new_dbus(Endian::from(primary_header.endian_sig()), 0);
+    let msg = serialized::Data::new(&bytes[..len], ctxt);
+    let is_ignored = match QuickFields::read(&msg, fields_len) {
+        // If the type is known, the read half failed on something else.
+        Ok(_) => unknown_type,
+        Err(_) => is_bus,
+    };
+    if !is_ignored {
+        return None;
+    }
+    let fields = QuickFields::read_numbers(&msg, fields_len).ok()?;
+    // The allocation of the message is freed.
+    *bytes = bytes.split_off(len);
+
+    Some((primary_header, fields))
 }
 
 /// The least room to make for the rest of a message, unless less of it is left.
@@ -549,6 +610,87 @@ mod tests {
     }
 
     #[test]
+    fn early_invalid_message() {
+        // The peer sent an invalid message right after the handshake, and a valid one after it.
+        // Each has an FD.
+        let next = msg_with_fd();
+        let invalid = with_invalid_member(&next);
+        let mut bytes = [&invalid[..], &next.data()[..]].concat();
+        let mut fds: Vec<_> = (0..2).flat_map(|_| fds_of(&next)).collect();
+        let fd = fds[1].as_raw_fd();
+
+        receive(&mut bytes, &mut fds).unwrap_err();
+        // The message is still there. A connection to a bus can then ignore it.
+        assert!(take_ignored_message(&mut bytes, true).is_some());
+
+        let received = receive(&mut bytes, &mut fds).unwrap();
+        assert_eq!(received.data()[..], next.data()[..]);
+        assert_eq!(received.data().fds().len(), 1);
+        assert_eq!(received.data().fds()[0].as_raw_fd(), fd);
+        assert!(bytes.is_empty() && fds.is_empty());
+    }
+
+    #[test]
+    fn messages_of_an_unknown_type() {
+        // The default `receive_message` only fails on the invalid one. A read half of the program's
+        // own can fail on the valid one too.
+        let msg = msg_with_fd();
+        let [mut valid, mut invalid] = [msg.data().to_vec(), with_invalid_member(&msg)];
+        valid[1] = 5;
+        invalid[1] = 5;
+        for (unknown, is_bus, is_ignored) in [
+            (&valid, true, true),
+            (&valid, false, true),
+            (&invalid, true, true),
+            (&invalid, false, false),
+        ] {
+            let bytes = [&unknown[..], &msg.data()[..]].concat();
+            let mut left = bytes.clone();
+
+            let ignored = take_ignored_message(&mut left, is_bus);
+
+            assert_eq!(ignored.is_some(), is_ignored, "{is_bus}: {unknown:?}");
+            assert_eq!(left, if is_ignored { &msg.data()[..] } else { &bytes });
+        }
+    }
+
+    #[test]
+    fn messages_not_to_ignore() {
+        let msg = msg_with_fd();
+        let invalid = with_invalid_member(&msg);
+        let mut another_version = invalid.clone();
+        another_version[3] = 2;
+        for bytes in [
+            &[],
+            &msg.data()[..],
+            &another_version,
+            // Parts of an invalid message.
+            &invalid[..10],
+            &invalid[..invalid.len() - 1],
+        ] {
+            let mut left = bytes.to_vec();
+            assert!(take_ignored_message(&mut left, true).is_none(), "{bytes:?}");
+            assert_eq!(left, bytes);
+        }
+
+        // No message has the serial number 0. So there's no telling which call this replies to.
+        let reply = Message::method_return(&msg.header()).unwrap();
+        let mut bytes = reply.build(&()).unwrap().data().to_vec();
+        let field = [5, 1, b'u', 0];
+        let field = bytes.windows(4).position(|bytes| bytes == field).unwrap();
+        bytes[field + 4..][..4].fill(0);
+        receive(&mut bytes, &mut vec![]).unwrap_err();
+        assert!(take_ignored_message(&mut bytes, true).is_none());
+
+        // There's no telling where a message of no known byte order ends. That goes even if an
+        // invalid message follows its start.
+        let mut bytes = [&invalid[..MIN_MESSAGE_SIZE], &invalid].concat();
+        bytes[0] = b'x';
+        receive(&mut bytes, &mut vec![]).unwrap_err();
+        assert!(take_ignored_message(&mut bytes, true).is_none());
+    }
+
+    #[test]
     fn room_for_a_long_message() {
         // A socket that a message comes in on in pieces.
         #[derive(Debug)]
@@ -620,6 +762,15 @@ mod tests {
             .unwrap()
             .build(&Fd::from(&io::stdout()))
             .unwrap()
+    }
+
+    /// The bytes of the message of `msg_with_fd`, with a dot in the name of the method.
+    fn with_invalid_member(msg: &Message) -> Vec<u8> {
+        let mut bytes = msg.data().to_vec();
+        let name = bytes.windows(4).position(|name| name == b"Ping");
+        bytes[name.unwrap() + 1] = b'.';
+
+        bytes
     }
 
     /// Duplicates of the FDs of a message.

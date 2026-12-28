@@ -314,6 +314,33 @@ impl QuickFields {
         Ok(fields)
     }
 
+    /// Read only the header fields of the message in `msg` that are numbers: how many file
+    /// descriptors the message has, and which message it replies to. The fields take `fields_len`
+    /// bytes.
+    ///
+    /// The other fields are skipped. So this also reads the fields of an invalid message, whatever
+    /// is wrong with the others. It only fails if the fields can't be told apart, or if one of the
+    /// two is invalid.
+    pub fn read_numbers(msg: &serialized::Data<'_, '_>, fields_len: u32) -> crate::Result<Self> {
+        let end = MIN_MESSAGE_SIZE + fields_len as usize;
+        let mut fields = Self::default();
+        let mut pos = MIN_MESSAGE_SIZE;
+        while pos < end {
+            let field = msg.slice(pos..end);
+            let ((code,), _) = field.deserialize()?;
+            match code {
+                FieldCode::ReplySerial => {
+                    let serial = NonZeroU32::new(read_value(&field, &mut pos)?);
+                    fields.reply_serial = Some(serial.ok_or(crate::Error::InvalidSerial)?);
+                }
+                FieldCode::UnixFDs => fields.unix_fds = Some(read_value(&field, &mut pos)?),
+                _ => pos = skip_field(&msg.slice(..end), pos)?,
+            }
+        }
+
+        Ok(fields)
+    }
+
     pub fn path<'m>(&self, msg: &'m Message) -> Option<ObjectPath<'m>> {
         self.path.read(msg.data())
     }

@@ -34,6 +34,11 @@ pub struct Sequence {
 impl Sequence {
     /// A sequence number that is higher than any other; used by errors that terminate a stream.
     pub(crate) const LAST: Self = Self { recv_seq: u64::MAX };
+
+    /// The position of the message number `recv_seq` of those that a connection received.
+    pub(crate) fn at(recv_seq: u64) -> Self {
+        Self { recv_seq }
+    }
 }
 
 /// A D-Bus Message.

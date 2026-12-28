@@ -1171,9 +1171,25 @@ impl Connection {
 
     /// Returns `true` if the connection has been closed.
     ///
-    /// A connection is considered closed either when the remote peer disconnects, an I/O error
-    /// occurs on the socket, or [`Connection::close`] is called. It's also closed if the task that
-    /// reads from the socket panics, or if the runtime drops that task.
+    /// A connection is considered closed either when the remote peer disconnects or sends an
+    /// invalid message, an I/O error occurs on the socket, or [`Connection::close`] is called. It's
+    /// also closed if the task that reads from the socket panics, or if the runtime drops that
+    /// task.
+    ///
+    /// A connection to a bus ignores an invalid message instead, unless it's one of these:
+    ///
+    /// * A message of another version of the D-Bus protocol, or of an unknown byte order.
+    /// * A message whose type or serial number is 0.
+    /// * A message that is longer than D-Bus allows, or whose header fields are.
+    /// * A message whose header fields aren't laid out as the D-Bus specification requires.
+    /// * A message with an invalid `REPLY_SERIAL` or `UNIX_FDS` header field.
+    /// * A message whose file descriptors don't all come in at once.
+    /// * A message that a [`ReadHalf::receive_message`] of your own fails on, unless it puts the
+    ///   whole message at the start of `already_received_bytes`.
+    ///
+    /// If an ignored message is a reply, the method call that its reply serial refers to fails.
+    ///
+    /// [`ReadHalf::receive_message`]: socket::ReadHalf::receive_message
     pub fn is_closed(&self) -> bool {
         self.inner.socket_status.closed.load(Ordering::Relaxed)
     }
@@ -1329,6 +1345,7 @@ impl Connection {
                     #[cfg(unix)]
                     already_received_fds,
                     inner.socket_status.clone(),
+                    self.is_bus(),
                 )
                 .spawn(&inner.executor),
             )
