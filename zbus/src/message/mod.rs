@@ -496,6 +496,45 @@ mod tests {
     }
 
     #[test]
+    fn values_of_known_header_fields() {
+        // The code and the type of each field with a string, a value that's valid for it, and two
+        // that aren't.
+        for (code, ty, valid, invalid) in [
+            (1, b'o', "/org/zbus", ["org/zbus", "/org/"]),
+            (2, b's', "org.zbus.Test", ["Test", "org.zbus.1"]),
+            (3, b's', "Ping", ["", "org.zbus.Ping"]),
+            (4, b's', "org.zbus.Error", ["Error", "org..Error"]),
+            (6, b's', "org.zbus.Test", ["Test", ":1"]),
+            (7, b's', ":1.72", ["org.zbus.Test", ""]),
+        ] {
+            let parse = |ty, value: &str| {
+                let mut field = vec![code, 1, ty, 0];
+                field.extend((value.len() as u32).to_le_bytes());
+                field.extend(value.as_bytes());
+                field.push(0);
+
+                Message::from_raw_parts(method_call(&field), 0)
+            };
+
+            assert!(parse(ty, valid).is_ok(), "{code}");
+            for value in invalid {
+                assert!(parse(ty, value).is_err(), "{code}: {value}");
+            }
+            // The same value, but of the other type.
+            let other = if ty == b's' { b'o' } else { b's' };
+            assert!(parse(other, valid).is_err(), "{code}");
+        }
+
+        // A serial number and a number of FDs. The former can't be 0, but the latter can.
+        for (code, value, valid) in [(5, 1, true), (5, 0, false), (9, 0, true)] {
+            for (ty, valid) in [(b'u', valid), (b'i', false)] {
+                let msg = method_call(&[code, 1, ty, 0, value, 0, 0, 0]);
+                assert_eq!(Message::from_raw_parts(msg, 0).is_ok(), valid, "{code}");
+            }
+        }
+    }
+
+    #[test]
     fn invalid_header_field_code() {
         // A field with the code of a member name, and the same one with code 0, which is invalid.
         for (code, valid) in [(3, true), (0, false)] {

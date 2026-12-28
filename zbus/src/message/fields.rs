@@ -14,13 +14,13 @@ use winnow::{
 };
 use zbus_names::{BusName, ErrorName, InterfaceName, MemberName, UniqueName};
 use zvariant::{
-    Endian, ObjectPath, Signature, Type, Value,
+    Endian, ObjectPath, Signature, Type, Value, as_value,
     serialized::{self, Format},
 };
 
 use crate::{
     message::{FieldCode, Message, header::MIN_MESSAGE_SIZE},
-    utils::{padding_for_8_bytes, padding_for_n_bytes},
+    utils::padding_for_n_bytes,
 };
 
 /// A collection of [`Field`] instances.
@@ -268,40 +268,41 @@ impl QuickFields {
         let mut fields = Self::default();
         let mut pos = MIN_MESSAGE_SIZE;
         while pos < end {
-            let code = msg.get(pos + padding_for_8_bytes(pos));
-            if code.is_some_and(|code| *code > FieldCode::UnixFDs as u8) {
-                pos = skip_field(&msg.slice(..end), pos)?;
-                continue;
-            }
-
             let field = msg.slice(pos..end);
-            let ((code, value), len) = field.deserialize::<(FieldCode, Value<'_>)>()?;
-            pos += len;
+            let ((code,), _) = field.deserialize()?;
             match code {
-                FieldCode::Path => fields.path = FieldPos::new(msg, &ObjectPath::try_from(value)?),
+                FieldCode::Path => {
+                    let path: ObjectPath<'_> = read_value(&field, &mut pos)?;
+                    fields.path = FieldPos::new(msg, &path);
+                }
                 FieldCode::Interface => {
-                    fields.interface = FieldPos::new(msg, &InterfaceName::try_from(value)?)
+                    let name: &str = read_value(&field, &mut pos)?;
+                    fields.interface = FieldPos::new(msg, &InterfaceName::try_from(name)?);
                 }
                 FieldCode::Member => {
-                    fields.member = FieldPos::new(msg, &MemberName::try_from(value)?)
+                    let name: &str = read_value(&field, &mut pos)?;
+                    fields.member = FieldPos::new(msg, &MemberName::try_from(name)?);
                 }
                 FieldCode::ErrorName => {
-                    fields.error_name = FieldPos::new(msg, &ErrorName::try_from(value)?)
+                    let name: &str = read_value(&field, &mut pos)?;
+                    fields.error_name = FieldPos::new(msg, &ErrorName::try_from(name)?);
                 }
                 FieldCode::ReplySerial => {
-                    let serial = NonZeroU32::new(value.try_into()?);
-                    fields.reply_serial = Some(serial.ok_or(crate::Error::InvalidSerial)?)
+                    let serial = NonZeroU32::new(read_value(&field, &mut pos)?);
+                    fields.reply_serial = Some(serial.ok_or(crate::Error::InvalidSerial)?);
                 }
                 FieldCode::Destination => {
-                    fields.destination = FieldPos::new(msg, &BusName::try_from(value)?)
+                    let name: &str = read_value(&field, &mut pos)?;
+                    fields.destination = FieldPos::new(msg, &BusName::try_from(name)?);
                 }
                 FieldCode::Sender => {
-                    fields.sender = FieldPos::new(msg, &UniqueName::try_from(value)?)
+                    let name: &str = read_value(&field, &mut pos)?;
+                    fields.sender = FieldPos::new(msg, &UniqueName::try_from(name)?);
                 }
-                FieldCode::Signature => fields.signature = value.try_into()?,
-                FieldCode::UnixFDs => fields.unix_fds = Some(value.try_into()?),
-                // Code 0 is invalid, and those with unknown codes are skipped above.
-                FieldCode::Invalid | FieldCode::Unknown => return Err(crate::Error::InvalidField),
+                FieldCode::Signature => fields.signature = read_value(&field, &mut pos)?,
+                FieldCode::UnixFDs => fields.unix_fds = Some(read_value(&field, &mut pos)?),
+                FieldCode::Invalid => return Err(crate::Error::InvalidField),
+                FieldCode::Unknown => pos = skip_field(&msg.slice(..end), pos)?,
             }
         }
         // zvariant takes a string whose last byte, the 0 that ends it, is past the end of its
@@ -348,6 +349,18 @@ impl QuickFields {
     pub fn unix_fds(&self) -> Option<u32> {
         self.unix_fds
     }
+}
+
+/// Read the value of the field that `field` starts with. The value must be a `T`. This advances
+/// `pos` past the field.
+fn read_value<'f, T>(field: &'f serialized::Data<'_, '_>, pos: &mut usize) -> crate::Result<T>
+where
+    T: Deserialize<'f> + Type + 'f,
+{
+    let ((_, value), len) = field.deserialize::<(FieldCode, as_value::Deserialize<'_, T>)>()?;
+    *pos += len;
+
+    Ok(value.0)
 }
 
 /// Skip the field at `pos` in `header`, whatever the type of its value, and return where it ends.
