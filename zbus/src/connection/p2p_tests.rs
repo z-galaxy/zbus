@@ -311,6 +311,29 @@ async fn test_channel_pair() -> Result<()> {
     test_p2p(server1, client1, server2, client2).await
 }
 
+// A `Channel` passes a message on as it is. One of another version of the protocol still ends the
+// connection.
+#[test]
+#[timeout(15000)]
+fn another_protocol_version_over_a_channel() {
+    crate::utils::block_on(async {
+        let (client, server) = create_channel_pair().await;
+        let mut stream = MessageStream::from(&server);
+        let msg = Message::signal("/", "org.zbus.Test", "Test")
+            .build(&())
+            .unwrap();
+        let mut header = msg.header();
+        header.primary_mut().set_protocol_version(2);
+        let msg = crate::message::Builder::from(header).build(&()).unwrap();
+
+        client.send(&msg).await.unwrap();
+
+        let error = stream.try_next().await.unwrap_err();
+        assert_eq!(error, crate::Error::InvalidField);
+        assert!(stream.try_next().await.unwrap().is_none());
+    });
+}
+
 async fn create_channel_pair() -> (Connection, Connection) {
     let (a, b) = socket::Channel::pair();
 

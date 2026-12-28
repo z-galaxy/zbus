@@ -22,7 +22,7 @@ use crate::{
     Message, OwnedMatchRule,
     connection::{MsgBroadcaster, PendingMethodCalls},
     log::{debug, trace},
-    message::Type,
+    message::{Type, header::PROTOCOL_VERSION},
     runtime::{Runtime, Task, locks::Mutex},
 };
 
@@ -269,6 +269,12 @@ impl SocketReader {
             )
             .await?;
         self.prev_seq = seq;
+        // The default `ReadHalf::receive_message` fails on a message of another version of the
+        // protocol. A `Channel` passes a message on as it is, and so can a read half of the
+        // program's own.
+        if msg.primary_header().protocol_version() != PROTOCOL_VERSION {
+            return Err(crate::Error::InvalidField);
+        }
         #[cfg(feature = "bus-impl")]
         if self.validate_bodies {
             msg.validate_body()?;
