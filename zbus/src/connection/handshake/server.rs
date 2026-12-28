@@ -174,7 +174,19 @@ impl Server {
         trace!("Waiting for authentication data");
         let reply = self.common.read_command().await?;
         match (mech, reply) {
-            (AuthMechanism::External, Command::Data(None)) => self.auth_ok().await?,
+            // The client leaves it to its credentials to say who it is.
+            (AuthMechanism::External, Command::Data(None)) => {
+                #[cfg(any(unix, target_os = "wasi"))]
+                let known = self.client_uid.is_some();
+                #[cfg(windows)]
+                let known = self.client_sid.is_some();
+
+                if known {
+                    self.auth_ok().await?;
+                } else {
+                    self.rejected_error().await?;
+                }
+            }
             (AuthMechanism::External, Command::Data(Some(data))) => {
                 self.check_external_auth(&data).await?;
             }

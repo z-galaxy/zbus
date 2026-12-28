@@ -156,6 +156,7 @@ fn sasl_auth_id() -> Result<String> {
 mod tests {
     use std::{
         io::{self, Cursor, IoSlice, Write},
+        net::Shutdown,
         os::{
             fd::{AsFd, BorrowedFd},
             unix::net::UnixStream,
@@ -401,6 +402,35 @@ mod tests {
             server_greeted_with(&runtime, b"\0AUTH EXTERNAL\r\nDATA\r\nBEGIN\r\n", None)
                 .await
                 .unwrap();
+        });
+    }
+
+    /// A server that has no credentials of its client rejects `EXTERNAL`, whether the client sends
+    /// a user ID or not.
+    #[test]
+    #[timeout(15000)]
+    fn missing_external_data_without_credentials() {
+        under_every_runtime(|runtime| async move {
+            for data in [String::new(), hex::encode(sasl_auth_id().unwrap())] {
+                let (client, server) = UnixStream::pair().unwrap();
+                let commands = format!("\0AUTH EXTERNAL\r\nDATA {data}\r\n");
+                (&client).write_all(commands.as_bytes()).unwrap();
+                client.shutdown(Shutdown::Write).unwrap();
+                let server = Server::new(
+                    registered(&runtime, server, UnixOps).unwrap().into(),
+                    Guid::generate().into(),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+
+                // The client doesn't try again.
+                server.perform().await.unwrap_err();
+
+                let answers = io::read_to_string(&client).unwrap();
+                assert_eq!(answers, "DATA\r\nREJECTED EXTERNAL\r\n");
+            }
         });
     }
 
