@@ -803,6 +803,24 @@ where
             .visit_map(visitor)
             .map(|v| Value::Value(Box::new(v)))
     }
+
+    /// The error for a string in place of a value of another type.
+    fn unexpected_string<E>(&self) -> E
+    where
+        E: Error,
+    {
+        let expected = format!(
+            "`{}`, `{}` or `{}`",
+            <&str>::SIGNATURE_STR,
+            Signature::SIGNATURE_STR,
+            ObjectPath::SIGNATURE_STR,
+        );
+
+        E::invalid_type(
+            Unexpected::Str(&self.signature.to_string()),
+            &expected.as_str(),
+        )
+    }
 }
 
 macro_rules! value_seed_basic_method {
@@ -862,6 +880,22 @@ where
         self.visit_string(String::from(value))
     }
 
+    fn visit_string<E>(self, value: String) -> Result<Value<'de>, E>
+    where
+        E: Error,
+    {
+        match *self.signature {
+            Signature::Str => Ok(Value::Str(Str::from(value))),
+            Signature::Signature => Signature::try_from(value.as_str())
+                .map(Value::Signature)
+                .map_err(Error::custom),
+            Signature::ObjectPath => ObjectPath::try_from(value)
+                .map(Value::ObjectPath)
+                .map_err(Error::custom),
+            _ => Err(self.unexpected_string()),
+        }
+    }
+
     fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E>
     where
         E: Error,
@@ -872,18 +906,7 @@ where
                 .map(Value::Signature)
                 .map_err(Error::custom),
             Signature::ObjectPath => Ok(Value::ObjectPath(ObjectPath::from_str_unchecked(v))),
-            _ => {
-                let expected = format!(
-                    "`{}`, `{}` or `{}`",
-                    <&str>::SIGNATURE_STR,
-                    Signature::SIGNATURE_STR,
-                    ObjectPath::SIGNATURE_STR,
-                );
-                Err(Error::invalid_type(
-                    Unexpected::Str(&self.signature.to_string()),
-                    &expected.as_str(),
-                ))
-            }
+            _ => Err(self.unexpected_string()),
         }
     }
 
@@ -1098,6 +1121,26 @@ mod tests {
             _ => return,
         }
         assert!(std::ptr::eq(value.value_signature(), signature));
+    }
+
+    #[test]
+    fn strings_that_a_value_cannot_borrow() {
+        // A string with an escape sequence in JSON has other bytes than the value has.
+        let from_json = |signature, value| {
+            let json = format!(r#"{{"signature":"{signature}","value":"{value}"}}"#);
+
+            serde_json::from_str::<OwnedValue>(&json)
+        };
+
+        assert_eq!(*from_json("s", r"a\nb").unwrap(), Value::from("a\nb"));
+        let path = ObjectPath::try_from("/a/b").unwrap();
+        assert_eq!(*from_json("o", r"\/a\/b").unwrap(), Value::from(path));
+        let signature = Signature::try_from("ay").unwrap();
+        assert_eq!(*from_json("g", r"a\u0079").unwrap(), Value::from(signature));
+        // Neither a path, nor a signature, nor a number.
+        for signature in ["o", "g", "u"] {
+            from_json(signature, r"a\nb").unwrap_err();
+        }
     }
 
     #[test]
