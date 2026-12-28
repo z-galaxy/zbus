@@ -106,6 +106,8 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
                 already_received_bytes,
                 #[cfg(unix)]
                 &mut fds,
+                #[cfg(unix)]
+                already_received_fds,
             )
             .await?;
 
@@ -135,6 +137,8 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
                 already_received_bytes,
                 #[cfg(unix)]
                 &mut fds,
+                #[cfg(unix)]
+                already_received_fds,
             )
             .await?;
 
@@ -147,16 +151,12 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
 
                 let msg = serialized::Data::new(&bytes, Context::new_dbus(endian, 0));
                 let fields = QuickFields::read(&msg, fields_len)?;
-                let num_required_fds = fields.unix_fds().unwrap_or(0) as usize;
-                let num_pending = num_required_fds
-                    .checked_sub(fds.len())
-                    .ok_or_else(|| crate::Error::ExcessData)?;
-                if num_pending > already_received_fds.len() {
+                let num_fds = fields.unix_fds().unwrap_or(0) as usize;
+                if num_fds > already_received_fds.len() {
                     return Err(crate::Error::MissingParameter("Missing file descriptors"));
                 }
-                // All previously received FDs must go first in the list. The rest of them belong to
-                // the messages after this one.
-                fds.splice(..0, already_received_fds.drain(..num_pending));
+                // The rest of them belong to the messages after this one.
+                fds.extend(already_received_fds.drain(..num_fds));
             }
 
             let ctxt = Context::new_dbus(endian, 0);
@@ -292,13 +292,15 @@ pub trait WriteHalf: std::fmt::Debug + Send + Sync + 'static {
 /// Read the rest of the first `len` bytes of a message, after those in `bytes`.
 ///
 /// What the handshake already received comes first. The rest comes from `socket`. The file
-/// descriptors that come along with it go in `fds`.
+/// descriptors that come along with it go in `fds`. Those that the handshake received stay in
+/// `already_received_fds`.
 async fn read_up_to<S>(
     socket: &mut S,
     len: usize,
     bytes: &mut Vec<u8>,
     already_received_bytes: &mut Vec<u8>,
     #[cfg(unix)] fds: &mut Vec<OwnedFd>,
+    #[cfg(unix)] already_received_fds: &[OwnedFd],
 ) -> crate::Result<()>
 where
     S: ReadHalf + ?Sized,
@@ -319,7 +321,19 @@ where
         #[cfg(unix)]
         let (read, received_fds) = received;
         #[cfg(unix)]
-        fds.extend(received_fds);
+        if !received_fds.is_empty() {
+            // The D-Bus specification has the peer send all the FDs of a message at the same time.
+            // Those that the handshake received are of this message, as it didn't receive any of
+            // the messages after this one.
+            if !fds.is_empty() || !already_received_fds.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "received the file descriptors of a message in parts",
+                )
+                .into());
+            }
+            *fds = received_fds;
+        }
         #[cfg(not(unix))]
         let read = received;
         if read == 0 {
@@ -558,6 +572,34 @@ mod tests {
         let mut socket = Pieces(msg.clone(), 0);
         let received = block_on(socket.receive_message(0, &mut vec![], &mut vec![])).unwrap();
         assert_eq!(received.data()[..], msg.data()[..]);
+    }
+
+    #[test]
+    fn fds_in_parts() {
+        // A socket that a message comes in on a byte at a time, each along with an FD.
+        #[derive(Debug)]
+        struct Parts(Message, usize);
+        #[async_trait::async_trait]
+        impl ReadHalf for Parts {
+            async fn recvmsg(&mut self, buf: &mut [u8]) -> RecvmsgResult {
+                let Self(msg, pos) = self;
+                buf[0] = msg.data()[*pos];
+                *pos += 1;
+
+                Ok((1, fds_of(msg)))
+            }
+        }
+
+        let msg = msg_with_fd();
+        let mut socket = Parts(msg.clone(), 0);
+        block_on(socket.receive_message(0, &mut vec![], &mut vec![])).unwrap_err();
+        assert_eq!(socket.1, 2);
+
+        // The same if the first part came in along with the handshake.
+        let mut socket = Parts(msg.clone(), 1);
+        let mut bytes = msg.data()[..1].to_vec();
+        block_on(socket.receive_message(0, &mut bytes, &mut fds_of(&msg))).unwrap_err();
+        assert_eq!(socket.1, 2);
     }
 
     /// Receive a message that the handshake already received, along with its FDs.
