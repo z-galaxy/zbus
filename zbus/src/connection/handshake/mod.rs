@@ -509,6 +509,82 @@ mod tests {
         }
     }
 
+    /// File descriptors that come along with a line before the last one fail the handshake.
+    #[test]
+    #[timeout(15000)]
+    fn descriptors_before_the_end_of_the_handshake() {
+        under_every_runtime(|runtime| async move {
+            let (client, server) = UnixStream::pair().unwrap();
+            let (pipe, _) = io::pipe().unwrap();
+            zocket::sendmsg(
+                &client,
+                &[IoSlice::new(b"\0AUTH EXTERNAL\r\n")],
+                &[pipe.as_fd()],
+            )
+            .unwrap();
+            let server = Server::new(
+                registered(&runtime, server, UnixOps).unwrap().into(),
+                Guid::generate().into(),
+                Some(geteuid()),
+                None,
+                None,
+            )
+            .unwrap();
+
+            let error = server.perform().await.unwrap_err().to_string();
+
+            let unexpected = "D-Bus handshake failed: Unexpected file descriptors in handshake";
+            assert_eq!(error, unexpected);
+        });
+    }
+
+    /// A client can send its first message along with the last line of its handshake. The
+    /// connection then receives the message with its file descriptors.
+    #[test]
+    #[timeout(15000)]
+    fn descriptors_along_with_the_end_of_the_handshake() {
+        let (pipe, _) = io::pipe().unwrap();
+        let msg = Message::method_call("/", "Test")
+            .build(&Fd::from(pipe.as_fd()))
+            .unwrap();
+        let commands = b"\0AUTH EXTERNAL\r\nDATA\r\nNEGOTIATE_UNIX_FD\r\nBEGIN\r\n";
+
+        under_every_runtime(|runtime| {
+            let msg = msg.clone();
+
+            async move {
+                let (client, server) = UnixStream::pair().unwrap();
+                let bytes = [IoSlice::new(commands), IoSlice::new(&msg.data()[..])];
+                let fds: Vec<_> = msg.data().fds().iter().map(|fd| fd.as_fd()).collect();
+                zocket::sendmsg(&client, &bytes, &fds).unwrap();
+                let server = Server::new(
+                    registered(&runtime, server, UnixOps).unwrap().into(),
+                    Guid::generate().into(),
+                    Some(geteuid()),
+                    None,
+                    None,
+                )
+                .unwrap();
+
+                let mut server = server.perform().await.unwrap();
+                let received = server
+                    .socket_read
+                    .as_mut()
+                    .unwrap()
+                    .receive_message(
+                        0,
+                        &mut server.already_received_bytes,
+                        &mut server.already_received_fds,
+                    )
+                    .await
+                    .unwrap();
+
+                assert_eq!(&received.data()[..], &msg.data()[..]);
+                assert_eq!(received.data().fds().len(), 1);
+            }
+        });
+    }
+
     /// A server handshake over a socket a client has already sent `commands` down.
     ///
     /// Everything the client has to say is in the socket before the server reads a byte, which is
