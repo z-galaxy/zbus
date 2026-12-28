@@ -13,15 +13,14 @@ mod field_code;
 pub(crate) use field_code::FieldCode;
 
 mod fields;
-pub(crate) use fields::Fields;
-use fields::QuickFields;
+pub(crate) use fields::{Fields, QuickFields};
 
 mod body;
 pub use body::Body;
 
 pub(crate) mod header;
+use header::MIN_MESSAGE_SIZE;
 pub use header::{EndianSig, Flags, Header, NATIVE_ENDIAN_SIG, PrimaryHeader, Type};
-use header::{MIN_MESSAGE_SIZE, PRIMARY_HEADER_SIZE};
 
 /// A position in the stream of [`Message`] objects received by a single [`zbus::Connection`].
 ///
@@ -138,13 +137,9 @@ impl Message {
         }
 
         let (primary_header, fields_len) = PrimaryHeader::read_from_data(&bytes)?;
-        let fields_bytes = bytes.slice(PRIMARY_HEADER_SIZE..);
-        let (fields, _) = fields_bytes.deserialize()?;
-        let header = Header::new(primary_header.clone(), fields);
-
+        let quick_fields = QuickFields::read(&bytes, fields_len)?.into();
         let header_len = MIN_MESSAGE_SIZE + fields_len as usize;
         let body_offset = header_len + padding_for_8_bytes(header_len);
-        let quick_fields = QuickFields::new(&bytes, &header).into();
 
         Ok(Self {
             inner: Arc::new(Inner {
@@ -239,9 +234,9 @@ impl Message {
             let bytes = &self.inner.bytes;
             // SAFETY: We ensure that by the time `quick_fields` is called, the header has already
             // been checked.
-            let (header, _): (Header<'_>, _) = bytes.deserialize().unwrap();
+            let (_, fields_len) = PrimaryHeader::read_from_data(bytes).unwrap();
 
-            QuickFields::new(bytes, &header)
+            QuickFields::read(bytes, fields_len).unwrap()
         })
     }
 }

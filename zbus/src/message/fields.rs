@@ -5,9 +5,9 @@ use serde::{
 };
 use std::{borrow::Cow, num::NonZeroU32};
 use zbus_names::{BusName, ErrorName, InterfaceName, MemberName, UniqueName};
-use zvariant::{ObjectPath, Signature, Type, Value};
+use zvariant::{ObjectPath, Signature, Type, Value, serialized};
 
-use crate::message::{FieldCode, Header, Message};
+use crate::message::{FieldCode, Message, header::MIN_MESSAGE_SIZE};
 
 /// A collection of [`Field`] instances.
 ///
@@ -187,13 +187,11 @@ impl FieldPos {
         }
     }
 
-    pub fn new<T>(msg_buf: &[u8], field: Option<&T>) -> Self
+    pub fn new<T>(msg_buf: &[u8], field: &T) -> Self
     where
         T: std::ops::Deref<Target = str>,
     {
-        field
-            .and_then(|f| Self::build(msg_buf, f.deref()))
-            .unwrap_or_else(Self::new_not_present)
+        Self::build(msg_buf, field).unwrap_or_else(Self::new_not_present)
     }
 
     /// Reassemble a previously cached field.
@@ -237,18 +235,51 @@ pub(crate) struct QuickFields {
 }
 
 impl QuickFields {
-    pub fn new(buf: &[u8], header: &Header<'_>) -> Self {
-        Self {
-            path: FieldPos::new(buf, header.path()),
-            interface: FieldPos::new(buf, header.interface()),
-            member: FieldPos::new(buf, header.member()),
-            error_name: FieldPos::new(buf, header.error_name()),
-            reply_serial: header.reply_serial(),
-            destination: FieldPos::new(buf, header.destination()),
-            sender: FieldPos::new(buf, header.sender()),
-            signature: header.signature().clone(),
-            unix_fds: header.unix_fds(),
+    /// Read the header fields, which take `fields_len` bytes, of the message whose bytes are `msg`.
+    pub fn read(msg: &serialized::Data<'_, '_>, fields_len: u32) -> crate::Result<Self> {
+        let end = MIN_MESSAGE_SIZE.saturating_add(fields_len as usize);
+        if end > msg.len() {
+            return Err(crate::Error::InvalidField);
         }
+
+        let mut fields = Self::default();
+        let mut pos = MIN_MESSAGE_SIZE;
+        while pos < end {
+            let field = msg.slice(pos..end);
+            let ((code, value), len) = field.deserialize::<(FieldCode, Value<'_>)>()?;
+            pos += len;
+            match code {
+                FieldCode::Path => fields.path = FieldPos::new(msg, &ObjectPath::try_from(value)?),
+                FieldCode::Interface => {
+                    fields.interface = FieldPos::new(msg, &InterfaceName::try_from(value)?)
+                }
+                FieldCode::Member => {
+                    fields.member = FieldPos::new(msg, &MemberName::try_from(value)?)
+                }
+                FieldCode::ErrorName => {
+                    fields.error_name = FieldPos::new(msg, &ErrorName::try_from(value)?)
+                }
+                FieldCode::ReplySerial => {
+                    let serial = NonZeroU32::new(value.try_into()?);
+                    fields.reply_serial = Some(serial.ok_or(crate::Error::InvalidSerial)?)
+                }
+                FieldCode::Destination => {
+                    fields.destination = FieldPos::new(msg, &BusName::try_from(value)?)
+                }
+                FieldCode::Sender => {
+                    fields.sender = FieldPos::new(msg, &UniqueName::try_from(value)?)
+                }
+                FieldCode::Signature => fields.signature = value.try_into()?,
+                FieldCode::UnixFDs => fields.unix_fds = Some(value.try_into()?),
+            }
+        }
+        // zvariant takes a string whose last byte, the 0 that ends it, is past the end of its
+        // input.
+        if pos > end {
+            return Err(crate::Error::InvalidField);
+        }
+
+        Ok(fields)
     }
 
     pub fn path<'m>(&self, msg: &'m Message) -> Option<ObjectPath<'m>> {
