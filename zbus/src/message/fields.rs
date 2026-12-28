@@ -1,13 +1,27 @@
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
-    de::{Error, SeqAccess, Visitor},
+    de::{Error, SeqAccess, Unexpected, Visitor},
     ser::{SerializeSeq, SerializeStruct},
 };
 use std::{borrow::Cow, num::NonZeroU32};
+use winnow::{
+    LocatingSlice, Parser,
+    binary::length_take,
+    combinator::{repeat, terminated},
+    error::EmptyError,
+    stream::{Location, Stream},
+    token::{any, take},
+};
 use zbus_names::{BusName, ErrorName, InterfaceName, MemberName, UniqueName};
-use zvariant::{ObjectPath, Signature, Type, Value};
+use zvariant::{
+    Endian, ObjectPath, Signature, Type, Value,
+    serialized::{self, Format},
+};
 
-use crate::message::{FieldCode, Header, Message};
+use crate::{
+    message::{FieldCode, Message, header::MIN_MESSAGE_SIZE},
+    utils::{padding_for_8_bytes, padding_for_n_bytes},
+};
 
 /// A collection of [`Field`] instances.
 ///
@@ -152,6 +166,13 @@ impl<'de> Visitor<'de> for FieldsVisitor {
                 FieldCode::UnixFDs => {
                     fields.unix_fds = Some(u32::try_from(value).map_err(V::Error::custom)?)
                 }
+                FieldCode::Invalid => {
+                    return Err(V::Error::invalid_value(
+                        Unexpected::Unsigned(0),
+                        &"the code of a header field",
+                    ));
+                }
+                FieldCode::Unknown => (),
             }
         }
 
@@ -187,13 +208,11 @@ impl FieldPos {
         }
     }
 
-    pub fn new<T>(msg_buf: &[u8], field: Option<&T>) -> Self
+    pub fn new<T>(msg_buf: &[u8], field: &T) -> Self
     where
         T: std::ops::Deref<Target = str>,
     {
-        field
-            .and_then(|f| Self::build(msg_buf, f.deref()))
-            .unwrap_or_else(Self::new_not_present)
+        Self::build(msg_buf, field).unwrap_or_else(Self::new_not_present)
     }
 
     /// Reassemble a previously cached field.
@@ -237,18 +256,61 @@ pub(crate) struct QuickFields {
 }
 
 impl QuickFields {
-    pub fn new(buf: &[u8], header: &Header<'_>) -> Self {
-        Self {
-            path: FieldPos::new(buf, header.path()),
-            interface: FieldPos::new(buf, header.interface()),
-            member: FieldPos::new(buf, header.member()),
-            error_name: FieldPos::new(buf, header.error_name()),
-            reply_serial: header.reply_serial(),
-            destination: FieldPos::new(buf, header.destination()),
-            sender: FieldPos::new(buf, header.sender()),
-            signature: header.signature().clone(),
-            unix_fds: header.unix_fds(),
+    /// Read the header fields, which take `fields_len` bytes, of the message whose bytes are `msg`.
+    ///
+    /// Those with unknown codes are ignored, as the D-Bus specification requires.
+    pub fn read(msg: &serialized::Data<'_, '_>, fields_len: u32) -> crate::Result<Self> {
+        let end = MIN_MESSAGE_SIZE.saturating_add(fields_len as usize);
+        if end > msg.len() {
+            return Err(crate::Error::InvalidField);
         }
+
+        let mut fields = Self::default();
+        let mut pos = MIN_MESSAGE_SIZE;
+        while pos < end {
+            let code = msg.get(pos + padding_for_8_bytes(pos));
+            if code.is_some_and(|code| *code > FieldCode::UnixFDs as u8) {
+                pos = skip_field(&msg.slice(..end), pos)?;
+                continue;
+            }
+
+            let field = msg.slice(pos..end);
+            let ((code, value), len) = field.deserialize::<(FieldCode, Value<'_>)>()?;
+            pos += len;
+            match code {
+                FieldCode::Path => fields.path = FieldPos::new(msg, &ObjectPath::try_from(value)?),
+                FieldCode::Interface => {
+                    fields.interface = FieldPos::new(msg, &InterfaceName::try_from(value)?)
+                }
+                FieldCode::Member => {
+                    fields.member = FieldPos::new(msg, &MemberName::try_from(value)?)
+                }
+                FieldCode::ErrorName => {
+                    fields.error_name = FieldPos::new(msg, &ErrorName::try_from(value)?)
+                }
+                FieldCode::ReplySerial => {
+                    let serial = NonZeroU32::new(value.try_into()?);
+                    fields.reply_serial = Some(serial.ok_or(crate::Error::InvalidSerial)?)
+                }
+                FieldCode::Destination => {
+                    fields.destination = FieldPos::new(msg, &BusName::try_from(value)?)
+                }
+                FieldCode::Sender => {
+                    fields.sender = FieldPos::new(msg, &UniqueName::try_from(value)?)
+                }
+                FieldCode::Signature => fields.signature = value.try_into()?,
+                FieldCode::UnixFDs => fields.unix_fds = Some(value.try_into()?),
+                // Code 0 is invalid, and those with unknown codes are skipped above.
+                FieldCode::Invalid | FieldCode::Unknown => return Err(crate::Error::InvalidField),
+            }
+        }
+        // zvariant takes a string whose last byte, the 0 that ends it, is past the end of its
+        // input.
+        if pos > end {
+            return Err(crate::Error::InvalidField);
+        }
+
+        Ok(fields)
     }
 
     pub fn path<'m>(&self, msg: &'m Message) -> Option<ObjectPath<'m>> {
@@ -287,3 +349,87 @@ impl QuickFields {
         self.unix_fds
     }
 }
+
+/// Skip the field at `pos` in `header`, whatever the type of its value, and return where it ends.
+///
+/// The value isn't decoded, as zvariant fails to decode some of the values that a bus passes on,
+/// such as a handle whose file descriptor doesn't come with the message.
+fn skip_field(header: &serialized::Data<'_, '_>, pos: usize) -> crate::Result<usize> {
+    let mut input = LocatingSlice::new(header.bytes());
+    input.next_slice(pos);
+    // The variant is in the array of the fields, and in the structure of its field.
+    let variant = |input: &mut _| skip_variant(input, header.context().endian(), 2);
+
+    (padding(8), any, variant)
+        .parse_next(&mut input)
+        .map(|_| input.current_token_start())
+        .map_err(|_| crate::Error::InvalidField)
+}
+
+/// Skip a variant in `depth` containers: the signature of its value, then the value.
+fn skip_variant(input: &mut Input<'_>, endian: Endian, depth: u8) -> Result<(), EmptyError> {
+    let signature = terminated(length_take(any), 0)
+        .try_map(std::str::from_utf8)
+        // zvariant only has a type for handles on Unix. They have the size and alignment of a `u`.
+        .try_map(|signature| signature.replace('h', "u").parse::<Signature>())
+        // An empty signature is of no type, and D-Bus doesn't have the maybe type.
+        .verify(|signature| *signature != Signature::Unit && !signature.contains_maybe())
+        .parse_next(input)?;
+
+    skip_value(input, &signature, endian, depth + 1)
+}
+
+/// Skip a value of the type of `signature`, in `depth` containers. An array is skipped as a whole,
+/// without a look at its elements.
+fn skip_value(
+    input: &mut Input<'_>,
+    signature: &Signature,
+    endian: Endian,
+    depth: u8,
+) -> Result<(), EmptyError> {
+    // A value can be in no more containers, which also keeps the recursion bounded.
+    if depth > MAX_DEPTH {
+        return Err(EmptyError);
+    }
+    let alignment = signature.alignment(Format::DBus);
+    padding(alignment).parse_next(input)?;
+    let len = take(4usize).map(|len: &[u8]| endian.read_u32(len));
+
+    match signature {
+        // The length of a string, or of a signature, doesn't count the 0 that ends it.
+        Signature::Str | Signature::ObjectPath => (length_take(len), any).void().parse_next(input),
+        Signature::Signature => (length_take(any), any).void().parse_next(input),
+        Signature::Variant => skip_variant(input, endian, depth),
+        // The length of an array doesn't count the padding before its first element.
+        Signature::Array(element) => {
+            let element = element.signature().alignment(Format::DBus);
+            length_take(terminated(len, padding(element)))
+                .void()
+                .parse_next(input)
+        }
+        Signature::Dict { .. } => length_take(terminated(len, padding(8)))
+            .void()
+            .parse_next(input),
+        Signature::Structure(fields) => fields
+            .iter()
+            .try_for_each(|field| skip_value(input, field, endian, depth + 1)),
+        // The values of any other type are of a fixed size, which is their alignment.
+        _ => take(alignment).void().parse_next(input),
+    }
+}
+
+/// Skip the padding up to the next multiple of `alignment`, counted from the start of the message.
+/// All bytes of the padding must be 0.
+fn padding<'i>(alignment: usize) -> impl Parser<Input<'i>, (), EmptyError> {
+    move |input: &mut Input<'i>| {
+        let len = padding_for_n_bytes(input.current_token_start(), alignment);
+
+        repeat(len, 0).parse_next(input)
+    }
+}
+
+/// The bytes of a message, from its start on, as the alignment of each value is relative to that.
+type Input<'i> = LocatingSlice<&'i [u8]>;
+
+/// How many containers a value can be in, according to the D-Bus specification.
+const MAX_DEPTH: u8 = 64;

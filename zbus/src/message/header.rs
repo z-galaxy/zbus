@@ -4,7 +4,7 @@ use std::{
 };
 
 use enumflags2::{BitFlags, bitflags};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 
 use zbus_names::{BusName, ErrorName, InterfaceName, MemberName, UniqueName};
@@ -113,6 +113,7 @@ pub enum Flags {
 pub struct PrimaryHeader {
     endian_sig: EndianSig,
     msg_type: Type,
+    #[serde(deserialize_with = "known_flags")]
     flags: BitFlags<Flags>,
     protocol_version: u8,
     body_len: u32,
@@ -312,11 +313,20 @@ impl<'m> Header<'m> {
     }
 }
 
+/// Deserialize message flags, without those that zbus doesn't know, which the D-Bus specification
+/// requires to be ignored.
+fn known_flags<'de, D>(deserializer: D) -> Result<BitFlags<Flags>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    u8::deserialize(deserializer).map(BitFlags::from_bits_truncate)
+}
+
 static SERIAL_NUM: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(test)]
 mod tests {
-    use crate::message::{Fields, Header, PrimaryHeader, Type};
+    use crate::message::{Fields, Flags, Header, PrimaryHeader, Type};
 
     use std::{borrow::Cow, error::Error};
     use test_log::test;
@@ -366,5 +376,16 @@ mod tests {
         assert_eq!(h.unix_fds(), Some(12));
 
         Ok(())
+    }
+
+    #[test]
+    fn unknown_flags() {
+        // All unknown flags, and two of the three that zbus knows.
+        let bytes = [b'l', 1, 0xfc | 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+        let (header, _) = PrimaryHeader::read(&bytes).unwrap();
+        assert_eq!(
+            header.flags(),
+            Flags::NoReplyExpected | Flags::AllowInteractiveAuth
+        );
     }
 }
