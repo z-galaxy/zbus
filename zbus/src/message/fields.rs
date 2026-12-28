@@ -145,7 +145,7 @@ impl<'de> Visitor<'de> for FieldsVisitor {
 ///
 /// The value is deserialized as that type, in a variant whose signature has to be that type
 /// ([`as_variant::Deserialize`]), rather than as a [`Variant`](enum@Variant), as which it could
-/// take far more memory than its bytes, such as 64 bytes for each number of an `aq` on 64-bit
+/// take far more memory than its bytes, such as 48 bytes for each number of an `aq` on 64-bit
 /// targets. In the D-Bus format, a variant of another type is so refused from its signature, before
 /// its value is read. The value of a field with an unknown code, which is ignored, is only skipped.
 enum Field<'f> {

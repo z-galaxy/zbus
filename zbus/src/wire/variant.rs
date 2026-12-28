@@ -19,7 +19,10 @@ use serde::{
 
 use crate::wire::{
     Array, Dict, DynamicType, ObjectPath, OwnedVariant, Signature, Str, Structure, Type,
-    array_display_fmt, dict_display_fmt, structure_display_fmt, utils::*,
+    array_display_fmt, dict_display_fmt,
+    shared_signature::{SharedSignature, SignatureRef},
+    structure_display_fmt,
+    utils::*,
 };
 
 #[cfg(unix)]
@@ -74,13 +77,14 @@ use crate::Fd;
 ///
 /// # Memory
 ///
-/// A `Variant` takes 64 bytes on 64-bit targets, and 32 on 32-bit ones, whatever the type of its
+/// A `Variant` takes 48 bytes on 64-bit targets, and 24 on 32-bit ones, whatever the type of its
 /// value, and holds each value of an array, a dictionary or a structure as a `Variant` of its own,
 /// but for the bytes of an array of bytes (`ay`), which it holds as they are (see
 /// [`Array::inner`]). Most D-Bus messages are small, so this rarely matters, but a large array of
 /// small values takes many times as much memory as a `Variant` as it does in a message: an array of
-/// `u16`s (`aq`) at least 32 times as much. Where you know the type of a value, deserialize it as
-/// that type instead, such as an `aq` as a `Vec<u16>`.
+/// `u16`s (`aq`) at least 24 times as much on 64-bit targets, and 12 times on 32-bit ones. Where
+/// you know the type of a value, deserialize it as that type instead, such as an `aq` as a
+/// `Vec<u16>`.
 ///
 /// The same goes for the values that a service receives: the `Set` method of the
 /// `org.freedesktop.DBus.Properties` interface, which every object that a zbus service serves has,
@@ -681,8 +685,9 @@ impl<'de> Visitor<'de> for ValueVisitor {
         let signature = visitor.next_element::<Signature>()?.ok_or_else(|| {
             Error::invalid_value(Unexpected::Other("nothing"), &"a Variant signature")
         })?;
+        let signature = SharedSignature::new(signature);
         let seed = ValueSeed::<Variant<'_>> {
-            signature: &signature,
+            signature: signature.as_ref(),
             phantom: PhantomData,
         };
 
@@ -700,8 +705,9 @@ impl<'de> Visitor<'de> for ValueVisitor {
         })?;
         let _ = visitor.next_key::<&str>()?;
 
+        let signature = SharedSignature::new(signature);
         let seed = ValueSeed::<Variant<'_>> {
-            signature: &signature,
+            signature: signature.as_ref(),
             phantom: PhantomData,
         };
         visitor.next_value_seed(seed)
@@ -709,7 +715,7 @@ impl<'de> Visitor<'de> for ValueVisitor {
 }
 
 pub(crate) struct SignatureSeed<'sig> {
-    pub signature: &'sig Signature,
+    pub signature: SignatureRef<'sig>,
 }
 
 impl SignatureSeed<'_> {
@@ -717,16 +723,13 @@ impl SignatureSeed<'_> {
     where
         V: SeqAccess<'de>,
     {
-        let element_signature = match self.signature {
-            Signature::Array(child) => child.signature(),
-            _ => {
-                return Err(Error::invalid_type(
-                    Unexpected::Str(&self.signature.to_string()),
-                    &"an array signature",
-                ));
-            }
+        let Some(element_signature) = self.signature.element() else {
+            return Err(Error::invalid_type(
+                Unexpected::Str(&self.signature.to_string()),
+                &"an array signature",
+            ));
         };
-        if element_signature == &Signature::U8 {
+        if *element_signature == Signature::U8 {
             // Take the bytes as they are, which an array of bytes holds, rather than a `Variant` of
             // each.
             let mut bytes = Vec::new();
@@ -753,18 +756,15 @@ impl SignatureSeed<'_> {
     where
         V: SeqAccess<'de>,
     {
-        let fields_signatures = match self.signature {
-            Signature::Structure(fields) => fields.iter(),
-            _ => {
-                return Err(Error::invalid_type(
-                    Unexpected::Str(&self.signature.to_string()),
-                    &"a structure signature",
-                ));
-            }
+        let Signature::Structure(fields) = &*self.signature else {
+            return Err(Error::invalid_type(
+                Unexpected::Str(&self.signature.to_string()),
+                &"a structure signature",
+            ));
         };
 
         let mut builder = Structure::builder();
-        for field_signature in fields_signatures {
+        for field_signature in (0..fields.len()).filter_map(|i| self.signature.field(i)) {
             if let Some(field) = visitor.next_element_seed(ValueSeed::<Variant<'_>> {
                 signature: field_signature,
                 phantom: PhantomData,
@@ -804,7 +804,7 @@ impl<'sig, T> From<ValueSeed<'sig, T>> for SignatureSeed<'sig> {
 }
 
 struct ValueSeed<'sig, T> {
-    signature: &'sig Signature,
+    signature: SignatureRef<'sig>,
     phantom: PhantomData<T>,
 }
 
@@ -858,7 +858,7 @@ where
     where
         E: Error,
     {
-        E::invalid_type(Unexpected::Str(value), &ValueOf(self.signature))
+        E::invalid_type(Unexpected::Str(value), &ValueOf(&self.signature))
     }
 }
 
@@ -878,7 +878,7 @@ where
         E: serde::de::Error,
     {
         // Numbers are deserialized as the types of their signatures, so only an FD comes here.
-        if self.signature != &Signature::Fd {
+        if *self.signature != Signature::Fd {
             return Err(Error::invalid_type(Unexpected::Signed(value.into()), &self));
         }
 
@@ -901,7 +901,7 @@ where
     where
         E: Error,
     {
-        match &self.signature {
+        match *self.signature {
             Signature::Str => Ok(Variant::Str(Str::from(value))),
             Signature::Signature => Signature::try_from(value.as_str())
                 .map(Variant::Signature)
@@ -917,7 +917,7 @@ where
     where
         E: Error,
     {
-        match &self.signature {
+        match *self.signature {
             Signature::Str => Ok(Variant::Str(Str::from(v))),
             Signature::Signature => Signature::try_from(v)
                 .map(Variant::Signature)
@@ -931,12 +931,12 @@ where
     where
         V: SeqAccess<'de>,
     {
-        match &self.signature {
+        match *self.signature {
             // For some reason rustc doesn't like us using ARRAY_SIGNATURE_CHAR const
             Signature::Array(_) => self.visit_array(visitor),
             Signature::Structure(_) => self.visit_struct(visitor),
             Signature::Variant => self.visit_variant_as_seq(visitor),
-            s => Err(Error::invalid_value(
+            ref s => Err(Error::invalid_value(
                 Unexpected::Str(&s.to_string()),
                 &"a Variant signature",
             )),
@@ -947,26 +947,25 @@ where
     where
         V: MapAccess<'de>,
     {
-        let (key_signature, value_signature) = match &self.signature {
-            Signature::Dict { key, value } => (key.signature().clone(), value.signature().clone()),
-            Signature::Variant => return self.visit_variant_as_map(visitor),
-            _ => {
-                return Err(Error::invalid_type(
-                    Unexpected::Str(&self.signature.to_string()),
-                    &"a dict signature",
-                ));
-            }
+        if *self.signature == Signature::Variant {
+            return self.visit_variant_as_map(visitor);
+        }
+        let Some((key_signature, value_signature)) = self.signature.entry() else {
+            return Err(Error::invalid_type(
+                Unexpected::Str(&self.signature.to_string()),
+                &"a dict signature",
+            ));
         };
 
         let mut dict = Dict::new_full_signature(self.signature);
 
         while let Some((key, value)) = visitor.next_entry_seed(
             ValueSeed::<Variant<'_>> {
-                signature: &key_signature,
+                signature: key_signature,
                 phantom: PhantomData,
             },
             ValueSeed::<Variant<'_>> {
-                signature: &value_signature,
+                signature: value_signature,
                 phantom: PhantomData,
             },
         )? {
@@ -1016,7 +1015,7 @@ where
         // need the corresponding typed deserializer. Serde's implementations of the numeric types
         // also convert a number that a format hands out as another type, such as JSON's `u64`s,
         // checking its range.
-        match self.signature {
+        match *self.signature {
             Signature::U8 => u8::deserialize(deserializer).map(Variant::U8),
             Signature::Bool => bool::deserialize(deserializer).map(Variant::Bool),
             Signature::I16 => i16::deserialize(deserializer).map(Variant::I16),
@@ -1067,7 +1066,56 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::wire::as_variant::deserialize_for_property;
+    use crate::wire::{LE, as_variant::deserialize_for_property, serialized::Context, to_bytes};
+
+    #[test]
+    fn the_containers_of_a_value_share_its_signature() {
+        /// Checks that the signature of each container in `value` is its part of `signature`.
+        fn check(value: &Variant<'_>, signature: &Signature) {
+            match (value, signature) {
+                (Variant::Array(array), Signature::Array(element_signature)) => {
+                    for element in array.elements() {
+                        check(element, element_signature);
+                    }
+                }
+                (
+                    Variant::Dict(dict),
+                    Signature::Dict {
+                        key: key_signature,
+                        value: value_signature,
+                    },
+                ) => {
+                    for (key, value) in dict.iter() {
+                        check(key, key_signature);
+                        check(value, value_signature);
+                    }
+                }
+                (Variant::Structure(structure), Signature::Structure(signatures)) => {
+                    for (field, signature) in structure.fields().iter().zip(signatures.iter()) {
+                        check(field, signature);
+                    }
+                }
+                _ => return,
+            }
+            assert!(std::ptr::eq(value.value_signature(), signature));
+        }
+
+        let value = Variant::from(vec![(
+            HashMap::from([("key", vec![(1_u8, 2_u8), (3, 4)])]),
+            (vec![Vec::<u32>::new()], Variant::from(vec!["a"])),
+        )]);
+        let encoded = to_bytes(Context::new(LE, 0), &value).unwrap();
+        let (decoded, _) = encoded.deserialize::<Variant<'_>>().unwrap();
+        let (owned, _) = encoded.deserialize::<OwnedVariant>().unwrap();
+        let cloned = owned.try_clone().unwrap();
+        let from_json =
+            serde_json::from_str::<OwnedVariant>(&serde_json::to_string(&value).unwrap()).unwrap();
+
+        for decoded in [decoded, owned.into(), cloned.into(), from_json.into()] {
+            assert_eq!(decoded, value);
+            check(&decoded, decoded.value_signature());
+        }
+    }
 
     #[test]
     fn strings_deserialize_where_they_cant_be_borrowed() {
