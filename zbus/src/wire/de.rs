@@ -87,15 +87,15 @@ impl<'de, F> DeserializerCommon<'de, '_, '_, F> {
     }
 
     pub fn next_slice(&mut self, len: usize) -> Result<&'de [u8]> {
-        if self.pos + len > self.bytes.len() {
+        // A length in a message can be too large to add to the position on a 32-bit platform.
+        let end = self.pos.saturating_add(len);
+        let Some(slice) = self.bytes.get(self.pos..end) else {
             return Err(serde::de::Error::invalid_length(
                 self.bytes.len(),
-                &format!(">= {}", self.pos + len).as_str(),
+                &format!(">= {end}").as_str(),
             ));
-        }
-
-        let slice = &self.bytes[self.pos..self.pos + len];
-        self.pos += len;
+        };
+        self.pos = end;
 
         Ok(slice)
     }
