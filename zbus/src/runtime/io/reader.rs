@@ -85,8 +85,9 @@ where
         }
     }
 
-    /// Puts what the handshake read past its own end, or what a connection that was handed over
-    /// left unread, ahead of what this half has read itself.
+    /// Puts what the handshake read past its own end, what a connection that was handed over left
+    /// unread, or what this half read after a message that the connection dropped, ahead of what
+    /// this half has read itself.
     ///
     /// A message longer than the buffer, or the start of one, and nothing else, as a reader that
     /// was stopped in the middle of one hands it over, becomes the allocation of the message
@@ -394,8 +395,7 @@ where
     /// for the sets that waited here, of which there was at least one, so no more sets wait in
     /// that reader than would have in this one, and a sender that counts its descriptors still
     /// never has more than `MAX_FD_SETS` wait.
-    #[cfg(all(target_os = "linux", feature = "handover"))]
-    fn take_unread(&mut self, bytes: &mut Vec<u8>, fds: &mut Vec<OwnedFd>) {
+    fn take_unread(&mut self, bytes: &mut Vec<u8>, #[cfg(unix)] fds: &mut Vec<OwnedFd>) {
         if !self.long.is_empty() {
             let mut long = mem::take(&mut self.long);
             long.truncate(self.long_filled);
@@ -416,6 +416,7 @@ where
         }
         self.start = 0;
         self.end = 0;
+        #[cfg(unix)]
         fds.extend(self.fds.drain(..).flatten());
     }
 }

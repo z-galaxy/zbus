@@ -56,6 +56,12 @@ impl Sequence {
     /// A sequence number that is higher than any other; used by errors that terminate a stream.
     #[cfg(feature = "comms")]
     pub(crate) const LAST: Self = Self { recv_seq: u64::MAX };
+
+    /// The position of the message number `recv_seq` of those that a connection received.
+    #[cfg(feature = "comms")]
+    pub(crate) fn at(recv_seq: u64) -> Self {
+        Self { recv_seq }
+    }
 }
 
 /// A D-Bus Message.
@@ -650,6 +656,13 @@ impl Received {
         Ok(received)
     }
 
+    /// Whether the specification defines the type of the message. If it doesn't, the message is one
+    /// to ignore.
+    #[cfg(feature = "comms")]
+    pub(crate) fn has_known_type(&self) -> bool {
+        self.primary_header.is_some()
+    }
+
     /// How many file descriptors the message takes: as many as its header counts.
     #[cfg(unix)]
     pub(crate) fn fds(&self) -> usize {
@@ -704,6 +717,43 @@ impl Received {
                 body_offset: self.body_offset,
                 recv_seq: Sequence { recv_seq },
             }),
+        })
+    }
+}
+
+/// What goes with a message that [`Received::check`] fails on. A connection that ignores such a
+/// message has to know this to go on with the messages after it.
+#[cfg(feature = "comms")]
+pub(crate) struct Invalid {
+    /// How many file descriptors the message takes: as many as its header counts.
+    #[cfg(unix)]
+    pub(crate) num_fds: usize,
+    /// The serial number of the call that the message replies to, if it's a reply.
+    pub(crate) reply_serial: Option<NonZeroU32>,
+}
+
+#[cfg(feature = "comms")]
+impl Invalid {
+    /// What goes with the message that `bytes` hold. `bytes` start with the message and end where
+    /// it does.
+    ///
+    /// This fails if the message is of another version of the protocol. The specification requires
+    /// a connection to end on such a message. This also fails if the message doesn't tell what goes
+    /// with it. Its fields then can't be told apart, or one of those that tell comes twice or has a
+    /// wrong value.
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
+        if bytes[3] != PROTOCOL_VERSION {
+            return Err(Error::InvalidField);
+        }
+        let fields = parser::parse_invalid(bytes)?;
+        let is_reply = [Type::MethodReturn, Type::Error]
+            .map(|t| t as u8)
+            .contains(&bytes[1]);
+
+        Ok(Self {
+            #[cfg(unix)]
+            num_fds: fields.unix_fds().unwrap_or(0) as usize,
+            reply_serial: fields.reply_serial().filter(|_| is_reply),
         })
     }
 }

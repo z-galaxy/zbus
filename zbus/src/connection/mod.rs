@@ -1377,22 +1377,34 @@ impl Connection {
 
     /// Returns `true` if the connection has been closed.
     ///
-    /// A connection is considered closed either when the remote peer disconnects, an I/O error
-    /// occurs on the socket, or [`Connection::close`] is called.
+    /// A connection is considered closed either when the remote peer disconnects or sends an
+    /// invalid message, an I/O error occurs on the socket, or [`Connection::close`] is called.
+    ///
+    /// A connection to a bus ignores an invalid message instead, unless it's one of these:
+    ///
+    /// * A message of another version of the D-Bus protocol, or of an unknown byte order.
+    /// * A message that is longer than D-Bus allows, or whose header fields are.
+    /// * A message whose header fields aren't laid out as the D-Bus specification requires.
+    /// * A message with an invalid or repeated `REPLY_SERIAL` or `UNIX_FDS` header field.
+    /// * A message that came in without all of its file descriptors.
+    /// * A message that a [`ReadHalf::receive_message`] of your own fails on, unless it leaves the
+    ///   whole message in `already_received_bytes`, and its file descriptors in
+    ///   `already_received_fds`.
+    /// * A message whose body `Builder::validate_bodies` finds invalid.
+    ///
+    /// If an ignored message is a reply, the method call that its reply serial refers to fails.
     ///
     /// With the `handover` feature, on Linux, it is also closed once it was handed over
     /// (`Connection::hand_over`).
+    ///
+    /// [`ReadHalf::receive_message`]: socket::ReadHalf::receive_message
     pub fn is_closed(&self) -> bool {
         self.inner.is_closed()
     }
 
     /// Waits until the connection is closed.
     ///
-    /// A connection is considered closed either when the remote peer disconnects, an I/O error
-    /// occurs on the socket, or [`Connection::close`] is called.
-    ///
-    /// With the `handover` feature, on Linux, it is also closed once it was handed over
-    /// (`Connection::hand_over`).
+    /// See [`Connection::is_closed`] for what closes a connection.
     ///
     /// Returns immediately if the connection is already closed.
     pub async fn closed(&self) {
@@ -1545,13 +1557,11 @@ impl Connection {
             .can_stop
             .store(socket_read.can_take_unread(), Ordering::Release);
         let reader = SocketReader::new(
+            self,
             socket_read,
-            inner.msg_senders.clone(),
-            inner.pending_method_calls.clone(),
             already_read,
             #[cfg(unix)]
             already_received_fds,
-            inner.socket_status.clone(),
             #[cfg(feature = "bus-impl")]
             validate_bodies,
         );

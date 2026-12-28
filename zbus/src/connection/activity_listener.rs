@@ -16,7 +16,10 @@ use zruntime::sync::EventListener;
 ///   with [`Error::Unsupported`] before it sends anything, and a `send_all` given no messages,
 ///   return at once without notifying.
 /// * The connection's reader notifies each time it starts to read a message: once as it starts, and
-///   again after each message it has received and handed on. It notifies no more once a read fails.
+///   again after each message that it has handed on. On a connection to a bus, it also notifies
+///   after each invalid message that it ignores. It doesn't notify after a message of an unknown
+///   type, which it ignores too, unless a read half of your own fails on that message. It notifies
+///   no more once a failed read ends the connection.
 /// * [`Connection::close`] notifies on entry, before it closes anything.
 ///
 /// So a listener that completes does not mean that a message went out or came in: the send may

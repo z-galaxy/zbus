@@ -1,3 +1,5 @@
+#[cfg(feature = "comms")]
+use std::num::NonZeroU32;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -6,6 +8,8 @@ use std::{
 use serde::de::IgnoredAny;
 use test_log::test;
 
+#[cfg(feature = "comms")]
+use super::parse_invalid;
 use super::{parse, parse_any_type, validate_header};
 use crate::{
     Error, MaxDepthExceeded, ObjectPath, Signature, Variant,
@@ -265,6 +269,64 @@ fn arrays_nested_too_deep_in_unknown_fields() {
         assert_eq!(header(&bytes).member().unwrap(), "Ping", "{signature:?}");
         assert!(!is_valid(&bytes), "{signature:?}");
         assert_same(&bytes);
+    }
+}
+
+/// An invalid message tells how many file descriptors it has and which message it replies to. It
+/// doesn't matter what is wrong with its other fields, nor where those are.
+#[cfg(feature = "comms")]
+#[test]
+fn fields_of_an_invalid_message() {
+    let nested = [&[8, 1, b'g', 0, 34][..], &[b'a'; 33], b"y\0"].concat();
+    for invalid in [
+        // A member that isn't a name, and one whose value isn't a string.
+        &[3, 1, b's', 0, 4, 0, 0, 0, b'P', b'.', b'n', b'g', 0][..],
+        &[3, 1, b'u', 0, 7, 0, 0, 0],
+        // A destination that only some buses take for a unique name.
+        &[6, 1, b's', 0, 2, 0, 0, 0, b':', b'1', 0],
+        // The signature of a body that has more nested arrays than the specification allows.
+        &nested,
+        // The code that the specification defines as invalid.
+        &[0, 1, b'u', 0, 7, 0, 0, 0],
+    ] {
+        for fields in [
+            [&UNIX_FDS, &REPLY_SERIAL, invalid],
+            [&REPLY_SERIAL, invalid, &UNIX_FDS],
+            [invalid, &UNIX_FDS, &REPLY_SERIAL],
+        ] {
+            let bytes = header_of(&fields);
+            assert!(parse(&bytes).is_err(), "{fields:?}");
+
+            let parsed = parse_invalid(&bytes).unwrap();
+            assert_eq!(parsed.unix_fds(), Some(2), "{fields:?}");
+            assert_eq!(parsed.reply_serial(), NonZeroU32::new(7), "{fields:?}");
+        }
+    }
+}
+
+/// An invalid message doesn't tell what goes with it if its fields can't be told apart, or if a
+/// field that tells comes twice or has a wrong value.
+#[cfg(feature = "comms")]
+#[test]
+fn fields_of_an_invalid_message_that_dont_tell() {
+    for (fields, error) in [
+        (&[&UNIX_FDS[..], &UNIX_FDS][..], Error::InvalidField),
+        (&[&REPLY_SERIAL, &REPLY_SERIAL], Error::InvalidField),
+        // An `i32` for a `u32`, and a serial number of 0.
+        (&[&[9, 1, b'i', 0, 2, 0, 0, 0]], Error::InvalidField),
+        (&[&[5, 1, b'i', 0, 7, 0, 0, 0]], Error::InvalidField),
+        (&[&[5, 1, b'u', 0, 0, 0, 0, 0]], Error::InvalidField),
+        // A value of no known type, one that runs past the end of the fields, and padding that
+        // isn't 0.
+        (&[&[3, 1, b'z', 0, 0, 0, 0, 0]], Error::InvalidField),
+        (&[&[3, 1, b's', 0, 2, 0, 0, 0, b'P', 0]], Error::OutOfBounds),
+        (
+            &[&[3, 1, b'y', 0, 7, 1, 0, 0], &UNIX_FDS],
+            Error::PaddingNot0(1),
+        ),
+    ] {
+        let bytes = header_of(fields);
+        assert_eq!(parse_invalid(&bytes).unwrap_err(), error, "{fields:?}");
     }
 }
 
@@ -552,6 +614,13 @@ fn raw_header(fields: &[u8]) -> Vec<u8> {
 
     bytes
 }
+
+/// The bytes of a field that says that 2 file descriptors go with the message.
+#[cfg(feature = "comms")]
+const UNIX_FDS: [u8; 8] = [9, 1, b'u', 0, 2, 0, 0, 0];
+/// The bytes of a field that says that the message replies to the one with serial number 7.
+#[cfg(feature = "comms")]
+const REPLY_SERIAL: [u8; 8] = [5, 1, b'u', 0, 7, 0, 0, 0];
 
 /// Headers with every field, of every type of message, and with unknown fields, in both byte
 /// orders.

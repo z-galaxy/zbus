@@ -19,16 +19,16 @@ use zruntime::sync::Event;
 use zruntime::sync::EventListener;
 
 use crate::{
-    Message, OwnedMatchRule,
+    Connection, Message, OwnedMatchRule,
     connection::{MsgBroadcaster, PendingMethodCalls},
     log::{debug, trace},
-    message::{Type, header::PROTOCOL_VERSION},
+    message::{Sequence, Type, header::PROTOCOL_VERSION},
     runtime::{Runtime, Task, locks::Mutex},
 };
 
 #[cfg(all(target_os = "linux", feature = "handover"))]
 use super::handover::{ReadParts, ReaderEnd, StopStatus, ends_input, stopped_error};
-use super::socket::ReadHalf;
+use super::socket::{ReadHalf, drop_ignored_message};
 #[cfg(all(target_os = "linux", feature = "handover"))]
 use super::socket_write::Prepared;
 
@@ -43,30 +43,33 @@ pub(crate) struct SocketReader {
     already_received_fds: Vec<std::os::fd::OwnedFd>,
     prev_seq: u64,
     socket_status: Arc<SocketStatus>,
+    /// Whether the connection is to a bus. Such a connection ignores invalid messages.
+    is_bus: bool,
     /// Whether the body of each message is checked against its signature as it's received.
     #[cfg(feature = "bus-impl")]
     validate_bodies: bool,
 }
 
 impl SocketReader {
+    /// The reader of the messages of `conn`. The messages come in through `socket`, after what was
+    /// already received of them.
     pub fn new(
+        conn: &Connection,
         socket: Box<dyn ReadHalf>,
-        senders: Arc<Mutex<HashMap<Option<OwnedMatchRule>, MsgBroadcaster>>>,
-        pending_method_calls: PendingMethodCalls,
         already_received_bytes: Vec<u8>,
         #[cfg(unix)] already_received_fds: Vec<std::os::fd::OwnedFd>,
-        socket_status: Arc<SocketStatus>,
         #[cfg(feature = "bus-impl")] validate_bodies: bool,
     ) -> Self {
         Self {
             socket: Some(socket),
-            senders,
-            pending_method_calls,
+            senders: conn.inner.msg_senders.clone(),
+            pending_method_calls: conn.inner.pending_method_calls.clone(),
             already_received_bytes,
             #[cfg(unix)]
             already_received_fds,
             prev_seq: 0,
-            socket_status,
+            socket_status: conn.inner.socket_status.clone(),
+            is_bus: conn.is_bus(),
             #[cfg(feature = "bus-impl")]
             validate_bodies,
         }
@@ -252,23 +255,29 @@ impl SocketReader {
 
     #[cfg_attr(feature = "tracing", tracing::instrument(skip(self), level = "trace"))]
     async fn read_socket(&mut self) -> crate::Result<Message> {
-        self.socket_status.activity_event.notify(usize::MAX);
-        let seq = self.prev_seq + 1;
-        // Through the socket itself rather than through the `Box`, whose own implementation would
-        // box the future of the call a second time.
-        let socket = self
-            .socket
-            .as_deref_mut()
-            .expect("the reader reads only until it stops");
-        let msg = socket
-            .receive_message(
-                seq,
-                &mut self.already_received_bytes,
-                #[cfg(unix)]
-                &mut self.already_received_fds,
-            )
-            .await?;
-        self.prev_seq = seq;
+        let msg = loop {
+            // Each read that starts is activity, also the one after a message that is ignored.
+            self.socket_status.activity_event.notify(usize::MAX);
+            // Through the socket itself rather than through the `Box`, whose own implementation
+            // would box the future of the call a second time.
+            let socket = self
+                .socket
+                .as_deref_mut()
+                .expect("the reader reads only until it stops");
+            let received = socket
+                .receive_message(
+                    self.prev_seq + 1,
+                    &mut self.already_received_bytes,
+                    #[cfg(unix)]
+                    &mut self.already_received_fds,
+                )
+                .await;
+            match received {
+                Err(e) if self.ignore_message(&e) => (),
+                received => break received?,
+            }
+        };
+        self.prev_seq += 1;
         // The default `ReadHalf::receive_message` fails on a message of another version of the
         // protocol. A `Channel` passes a message on as it is, and so can a read half of the
         // program's own.
@@ -282,6 +291,47 @@ impl SocketReader {
 
         // A read half of the program's own can't set the position of a message.
         Ok(msg.at_position(self.prev_seq))
+    }
+
+    /// Drop the message that the read half failed on with `error`, if the connection ignores it.
+    /// The result is whether the reader can go on with the messages after it.
+    ///
+    /// Every connection ignores a valid message of an unknown type, as the D-Bus specification
+    /// requires. A connection to a bus also ignores an invalid message. The specification
+    /// recommends to drop the connection on one, but it allows for exceptions, such as for a known
+    /// quirk of a widely deployed implementation. This is such an exception: the buses check the
+    /// messages that they pass on, but they don't agree on what makes a message valid. The
+    /// connection is to the bus, and not to the peer that made the message. sd-bus ignores such
+    /// messages too.
+    fn ignore_message(&mut self, error: &crate::Error) -> bool {
+        self.socket
+            .as_deref_mut()
+            .expect("the reader reads only until it stops")
+            .take_unread(
+                &mut self.already_received_bytes,
+                #[cfg(unix)]
+                &mut self.already_received_fds,
+            );
+        let Some(ignored) = drop_ignored_message(
+            &mut self.already_received_bytes,
+            #[cfg(unix)]
+            &mut self.already_received_fds,
+            self.is_bus,
+        ) else {
+            return false;
+        };
+        debug!("Ignored a message: {error}");
+        // The message takes a position too, so that a call fails on its reply in the right place
+        // among the other messages.
+        self.prev_seq += 1;
+        // No other reply comes for the call.
+        if let Some(serial) = ignored.reply_serial {
+            let position = Sequence::at(self.prev_seq);
+            self.pending_method_calls
+                .complete_call(serial, position, Err(error.clone()));
+        }
+
+        true
     }
 }
 
@@ -344,23 +394,33 @@ pub(super) struct SocketStatus {
 mod tests {
     #[cfg(unix)]
     use std::{
-        io::Write,
-        os::{fd::OwnedFd, unix::net::UnixStream},
+        io::{IoSlice, Write},
+        os::{
+            fd::{AsFd, OwnedFd},
+            unix::net::UnixStream,
+        },
         sync::Arc,
     };
 
+    #[cfg(unix)]
+    use futures_util::future::join3;
     use futures_util::{StreamExt, stream::FusedStream};
     use ntest::timeout;
 
     #[cfg(unix)]
     use crate::{
-        Connection, Message,
-        connection::socket::{ReadHalf, Split, WriteHalf},
+        Connection, Error, Fd, Message, Signature,
+        connection::{
+            socket::{ReadHalf, RecvmsgResult, Split, WriteHalf, inode},
+            test_utils::{over_a_half_of_your_own, to_a_bus_over_a_half_of_your_own},
+        },
+        message::Flags,
         runtime::{
             Runtime,
             io::{Reader, UnixOps, registered},
             test_runtime::under_every_runtime,
         },
+        wire::Endian,
     };
     use crate::{
         Guid, MessageStream,
@@ -504,6 +564,356 @@ mod tests {
         });
     }
 
+    /// A connection to a bus ignores an invalid message, along with its file descriptor. It then
+    /// receives the next message with the file descriptor of that one.
+    #[cfg(unix)]
+    #[test]
+    #[timeout(60000)]
+    fn a_connection_to_a_bus_ignores_invalid_messages() {
+        let pipes = [(); 2].map(|()| OwnedFd::from(std::io::pipe().unwrap().0));
+        let [ignored, taken] = pipes.each_ref().map(|pipe| pipe.as_fd());
+        let signal = || Message::signal("/", "org.zbus.Test", "Ticked");
+        let next = signal().build(&Fd::from(taken)).unwrap();
+        // What makes a signal invalid. Not every bus finds all of these.
+        let changes: [fn(&mut [u8]); 5] = [
+            // The type that the specification defines as invalid.
+            |bytes| bytes[1] = 0,
+            // An error needs fields that a signal doesn't have.
+            |bytes| bytes[1] = Type::Error as u8,
+            // The serial number of a message can't be 0.
+            |bytes| bytes[8..12].fill(0),
+            // The name of a member can't have a dot in it. That goes for a message of an unknown
+            // type too.
+            put_a_dot_in_the_member,
+            |bytes| {
+                bytes[1] = 5;
+                put_a_dot_in_the_member(bytes);
+            },
+        ];
+        let mut invalid = vec![];
+        for change in changes {
+            // The second one is longer than what a read takes in at once.
+            for len in [10, 6000] {
+                for endian in [Endian::Little, Endian::Big] {
+                    let msg = signal()
+                        .endian(endian)
+                        .build(&(vec![0u8; len], Fd::from(ignored)))
+                        .unwrap();
+                    let mut bytes = msg.data().to_vec();
+                    change(&mut bytes);
+                    invalid.push(bytes);
+                }
+            }
+        }
+        // A body of more arrays in each other than the specification allows.
+        let arrays = (0..33).fold(Signature::U8, |child, _| Signature::array(child));
+        let fds = vec![ignored.try_clone_to_owned().unwrap().into()];
+        // SAFETY: The body is an empty array. No value in it refers to the file descriptor of the
+        // message.
+        let msg = unsafe { signal().build_raw_body(&[0; 4], arrays, fds) }.unwrap();
+        invalid.push(msg.data().to_vec());
+
+        under_every_runtime(|runtime| {
+            let (invalid, next) = (&invalid, &next);
+
+            async move {
+                let (conn, bus, _) = to_a_bus_over_a_half_of_your_own(&runtime, None, None).await;
+                let mut stream = MessageStream::from(&conn);
+                for invalid in invalid {
+                    let bytes = [&invalid[..], &next.data()[..]].concat();
+                    zocket::sendmsg(&bus, &[IoSlice::new(&bytes)], &[ignored, taken]).unwrap();
+
+                    let msg = stream.next().await.unwrap().unwrap();
+
+                    assert_eq!(msg.data().bytes(), next.data().bytes());
+                    let inodes: Vec<_> = msg.data().fds().iter().map(inode).collect();
+                    assert_eq!(inodes, [inode(&taken)], "it took another descriptor");
+                }
+            }
+        });
+    }
+
+    /// A read half of your own can fail on a message of an unknown type, as there's no `Message`
+    /// for it. The connection still ignores such a message, unless it's invalid and from the peer
+    /// of a peer-to-peer connection.
+    #[cfg(unix)]
+    #[test]
+    #[timeout(60000)]
+    fn a_read_half_of_your_own_that_fails_on_unknown_types() {
+        /// Fails on the first of the messages in `received`, once the peer sends a byte. It leaves
+        /// them all in the buffer of the connection. `half` receives the messages after that.
+        #[derive(Debug)]
+        struct FailsOnce {
+            half: Reader<UnixOps>,
+            received: Option<Vec<u8>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ReadHalf for FailsOnce {
+            async fn receive_message(
+                &mut self,
+                seq: u64,
+                bytes: &mut Vec<u8>,
+                fds: &mut Vec<OwnedFd>,
+            ) -> crate::Result<Message> {
+                let Some(received) = self.received.take() else {
+                    return self.half.receive_message(seq, bytes, fds).await;
+                };
+                self.half.recvmsg(&mut [0]).await?;
+                *bytes = received;
+
+                Err(Error::InvalidField)
+            }
+        }
+
+        let next = Message::signal("/", "org.zbus.Test", "Ticked")
+            .build(&())
+            .unwrap();
+        let mut unknown = next.data().to_vec();
+        unknown[1] = 5;
+        let mut invalid = unknown.clone();
+        put_a_dot_in_the_member(&mut invalid);
+
+        under_every_runtime(|runtime| {
+            let (next, unknown, invalid) = (&next, &unknown, &invalid);
+
+            async move {
+                for (is_bus, first, is_ignored) in [
+                    (true, unknown, true),
+                    (true, invalid, true),
+                    (false, unknown, true),
+                    (false, invalid, false),
+                ] {
+                    let received = Some([&first[..], &next.data()[..]].concat());
+                    let (conn, mut peer) = over_a_read_half(&runtime, is_bus, |half| {
+                        Box::new(FailsOnce { half, received })
+                    })
+                    .await;
+                    let mut stream = MessageStream::from(&conn);
+
+                    peer.write_all(&[0]).unwrap();
+
+                    let received = stream.next().await.unwrap();
+                    assert_eq!(received.is_ok(), is_ignored, "{is_bus}: {received:?}");
+                    if let Ok(msg) = received {
+                        assert_eq!(msg.data().bytes(), next.data().bytes());
+                    }
+                }
+            }
+        });
+    }
+
+    /// An invalid message from a bus is activity on the connection, although the connection ignores
+    /// it. The connection starts to read the next message then.
+    #[cfg(unix)]
+    #[test]
+    #[timeout(15000)]
+    fn an_ignored_message_is_activity() {
+        let msg = Message::signal("/", "org.zbus.Test", "Test")
+            .build(&())
+            .unwrap();
+        let mut invalid = msg.data().to_vec();
+        // The serial number of a message can't be 0.
+        invalid[8..12].fill(0);
+
+        under_every_runtime(|runtime| {
+            let invalid = &invalid;
+
+            async move {
+                let (conn, mut bus, _) =
+                    to_a_bus_over_a_half_of_your_own(&runtime, None, None).await;
+                // The start of the first read is activity too. It can end one of the two waits, but
+                // not both.
+                for _ in 0..2 {
+                    let activity = conn.monitor_activity();
+                    bus.write_all(invalid).unwrap();
+
+                    activity.await;
+                }
+            }
+        });
+    }
+
+    /// An invalid reply from a bus fails the method call that it replies to. The error says what is
+    /// wrong with the reply. The connection and its other calls go on.
+    #[cfg(unix)]
+    #[test]
+    #[timeout(15000)]
+    fn an_invalid_reply_from_a_bus_fails_its_call() {
+        under_every_runtime(|runtime| async move {
+            let (conn, mut bus, _) = to_a_bus_over_a_half_of_your_own(&runtime, None, None).await;
+            let calls = registered(&runtime, bus.try_clone().unwrap(), UnixOps).unwrap();
+            let mut calls = Reader::new(Arc::new(calls));
+            let call = || conn.call_method(None::<()>, "/", None::<()>, "Test", &());
+
+            let (first, second, ()) = join3(call(), call(), async {
+                for i in 0..2 {
+                    let call = calls
+                        .receive_message(0, &mut vec![], &mut vec![])
+                        .await
+                        .unwrap();
+                    let reply = Message::method_return(&call.header()).build(&()).unwrap();
+                    let mut reply = reply.data().to_vec();
+                    if i == 0 {
+                        // The serial number of a message can't be 0.
+                        reply[8..12].fill(0);
+                    }
+                    bus.write_all(&reply).unwrap();
+                }
+            })
+            .await;
+
+            assert_eq!(first.unwrap_err(), Error::InvalidSerial);
+            second.unwrap();
+        });
+    }
+
+    /// The error of an invalid reply from a bus has the place of the reply among the messages of
+    /// the connection. So a join of the call with a stream of signals yields the error before the
+    /// signals that came in after the reply. That is so over a read half of your own too.
+    #[cfg(unix)]
+    #[test]
+    #[timeout(15000)]
+    fn an_invalid_reply_from_a_bus_keeps_its_place() {
+        let call = Message::method_call("/", "Test").build(&()).unwrap();
+        let reply = Message::method_return(&call.header()).build(&()).unwrap();
+        let mut reply = reply.data().to_vec();
+        // The serial number of a message can't be 0.
+        reply[8..12].fill(0);
+        let signal = |number: u8| {
+            Message::signal("/", "org.zbus.Test", "Ticked")
+                .build(&number)
+                .unwrap()
+        };
+        let bytes = [&signal(1).data()[..], &reply, &signal(2).data()[..]].concat();
+        let number = |msg: Message| msg.body().deserialize::<u8>().unwrap();
+        let halves: [MakeHalf; 2] = [
+            |reader| Box::new(reader),
+            |reader| Box::new(Messages(Box::new(Bytes(reader)))),
+        ];
+
+        under_every_runtime(|runtime| {
+            let (call, bytes) = (&call, &bytes);
+
+            async move {
+                for half in halves {
+                    let (conn, mut bus) = over_a_read_half(&runtime, true, half).await;
+                    let signals = MessageStream::from(&conn);
+                    let mut received = signals.clone();
+                    let reply = conn
+                        .send_method_call(call.clone(), Flags::empty())
+                        .await
+                        .unwrap()
+                        .unwrap();
+
+                    bus.write_all(bytes).unwrap();
+                    // Everything is queued once the last signal is.
+                    for i in [1, 2] {
+                        assert_eq!(number(received.next().await.unwrap().unwrap()), i);
+                    }
+
+                    let joined = {
+                        use ordered_stream::{FromFuture, OrderedStreamExt, join};
+
+                        join(signals, FromFuture::from(reply)).into_stream()
+                    };
+                    let joined: Vec<_> = joined.take(3).map(|msg| msg.map(number)).collect().await;
+                    assert_eq!(joined, [Ok(1), Err(Error::InvalidSerial), Ok(2)]);
+                }
+            }
+        });
+    }
+
+    /// A read half of your own can leave it to zbus to make messages of the bytes that it receives.
+    /// A connection to a bus over such a half also ignores an invalid message. If the half makes
+    /// the messages itself, the connection only ignores an invalid message that the half leaves in
+    /// the buffers of the connection. Otherwise, the error of the half ends the connection.
+    #[cfg(unix)]
+    #[test]
+    #[timeout(15000)]
+    fn a_read_half_of_your_own_to_a_bus() {
+        let msg = Message::signal("/", "org.zbus.Test", "Ticked")
+            .build(&())
+            .unwrap();
+        let mut invalid = msg.data().to_vec();
+        put_a_dot_in_the_member(&mut invalid);
+        let bytes = [&invalid[..], &msg.data()[..]].concat();
+        // What makes each half, and whether the connection ignores the invalid message.
+        let halves: [(MakeHalf, bool); 3] = [
+            (|reader| Box::new(Bytes(reader)), true),
+            // `Bytes` leaves the message in the buffers of the connection.
+            (|reader| Box::new(Messages(Box::new(Bytes(reader)))), true),
+            // `Reader` keeps the message in a buffer of its own.
+            (|reader| Box::new(Messages(Box::new(reader))), false),
+        ];
+
+        under_every_runtime(|runtime| {
+            let (msg, bytes) = (&msg, &bytes);
+
+            async move {
+                for (half, ignores_it) in halves {
+                    let (conn, mut bus) = over_a_read_half(&runtime, true, half).await;
+                    let mut stream = MessageStream::from(&conn);
+
+                    bus.write_all(bytes).unwrap();
+
+                    match stream.next().await.unwrap() {
+                        Ok(received) => {
+                            assert!(ignores_it, "the connection goes on");
+                            assert_eq!(received.data().bytes(), msg.data().bytes());
+                        }
+                        Err(error) => {
+                            assert!(!ignores_it, "the connection ended: {error:?}");
+                            assert!(matches!(error, Error::InvalidName(_)), "{error:?}");
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// A message of another version of the protocol ends a connection to a bus. The D-Bus
+    /// specification requires that. Any invalid message ends a peer-to-peer connection. The stream
+    /// of the connection ends with what is wrong with the message.
+    #[cfg(unix)]
+    #[test]
+    #[timeout(15000)]
+    fn what_ends_a_connection() {
+        let msg = Message::signal("/", "org.zbus.Test", "Test")
+            .build(&())
+            .unwrap();
+        let mut another_version = msg.data().to_vec();
+        another_version[3] = 2;
+        let mut invalid = msg.data().to_vec();
+        // The serial number of a message can't be 0.
+        invalid[8..12].fill(0);
+
+        under_every_runtime(|runtime| {
+            let (another_version, invalid) = (&another_version, &invalid);
+
+            async move {
+                for (is_bus, bytes, error) in [
+                    (true, another_version, Error::InvalidField),
+                    (false, another_version, Error::InvalidField),
+                    (false, invalid, Error::InvalidSerial),
+                ] {
+                    let (conn, mut peer, _) = if is_bus {
+                        to_a_bus_over_a_half_of_your_own(&runtime, None, None).await
+                    } else {
+                        over_a_half_of_your_own(&runtime, None, None).await
+                    };
+                    let mut stream = MessageStream::from(&conn);
+
+                    peer.write_all(bytes).unwrap();
+
+                    assert_eq!(stream.next().await.unwrap().unwrap_err(), error);
+                    assert!(stream.next().await.is_none(), "the stream lives on");
+                    assert!(conn.is_closed(), "the connection is open still");
+                }
+            }
+        });
+    }
+
     /// A read half of your own can't set the positions of the messages that it makes. The
     /// connection sets them.
     #[cfg(unix)]
@@ -610,6 +1020,10 @@ mod tests {
         (builder.on_runtime(runtime).build().await.unwrap(), theirs)
     }
 
+    /// Makes a read half out of zbus's own.
+    #[cfg(unix)]
+    type MakeHalf = fn(Reader<UnixOps>) -> Box<dyn ReadHalf>;
+
     /// A read half of your own that makes the messages itself.
     #[cfg(unix)]
     #[derive(Debug)]
@@ -627,5 +1041,26 @@ mod tests {
             // Only zbus can set the position of a message, so each one is at position 0.
             self.0.receive_message(0, bytes, fds).await
         }
+    }
+
+    /// A read half of your own that leaves it to zbus to make messages of the bytes that it
+    /// receives.
+    #[cfg(unix)]
+    #[derive(Debug)]
+    struct Bytes(Reader<UnixOps>);
+
+    #[cfg(unix)]
+    #[async_trait::async_trait]
+    impl ReadHalf for Bytes {
+        async fn recvmsg(&mut self, buffer: &mut [u8]) -> RecvmsgResult {
+            self.0.recvmsg(buffer).await
+        }
+    }
+
+    /// Puts a dot in the name of the member of a signal, `Ticked`.
+    #[cfg(unix)]
+    fn put_a_dot_in_the_member(bytes: &mut [u8]) {
+        let member = bytes.windows(6).position(|name| name == b"Ticked");
+        bytes[member.unwrap()] = b'.';
     }
 }

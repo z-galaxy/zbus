@@ -33,6 +33,31 @@ pub(super) fn fields<O: ByteOrder>(input: &mut Input<'_>) -> PResult<QuickFields
         .parse_next(input)
 }
 
+/// The header fields of an invalid message, up to the end of `input`. That is where the fields end.
+///
+/// Only the fields that tell what goes with the message are read: how many file descriptors it has,
+/// and which message it replies to. The others are skipped, like those with unknown codes. So it
+/// doesn't matter what is wrong with their values.
+#[cfg(feature = "comms")]
+pub(super) fn invalid_fields(input: &mut Input<'_>, endian: Endian) -> PResult<QuickFields> {
+    let number = |input: &mut Input<'_>| match variant_signature(input)? {
+        b'u' => take(4usize)
+            .map(|bytes: &[u8]| endian.read_u32(bytes))
+            .parse_next(input),
+        _ => Err(ParseError::Field),
+    };
+    let skipped = |input: &mut Input<'_>| skip_variant(input, endian, 2);
+    let field = dispatch! {any;
+        REPLY_SERIAL => number.try_map(reply_serial).map(Field::ReplySerial),
+        UNIX_FDS => number.map(Field::UnixFds),
+        _ => skipped.map(|()| Field::Unknown),
+    };
+
+    repeat_till(0.., preceded(padding(8), field), eof)
+        .map(|(fields, _)| fields)
+        .parse_next(input)
+}
+
 /// A header field: a known one, or one with an unknown code, which is ignored.
 #[inline(always)]
 fn field<O: ByteOrder>(input: &mut Input<'_>) -> PResult<Field> {

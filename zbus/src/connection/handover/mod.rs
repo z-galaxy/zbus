@@ -2952,6 +2952,55 @@ mod tests {
         });
     }
 
+    /// A connection to a bus can stop for a hand-over in the middle of an invalid message. It hands
+    /// over the part of the message that it read. The connection that takes over ignores the
+    /// message once it's whole.
+    #[test]
+    #[timeout(15000)]
+    fn an_invalid_message_cut_short_is_handed_over() {
+        let mut invalid = signal(0).data().to_vec();
+        // The serial number of a message can't be 0.
+        invalid[8..12].fill(0);
+        let (start, end) = invalid.split_at(20);
+        let msgs = [signal(1), signal(2)];
+
+        under_every_runtime(|runtime| {
+            let (invalid, msgs) = (&invalid, &msgs);
+
+            async move {
+                let (bus, ours) = UnixStream::pair().unwrap();
+                let probe = ours.try_clone().unwrap();
+                let handover = handover(HandoverSocket::UnixStream(ours), false);
+                let mut stream = Builder::handover(handover)
+                    .on_runtime(&runtime)
+                    .build_message_stream()
+                    .await
+                    .unwrap();
+                (&bus)
+                    .write_all(&[invalid, &msgs[0].data()[..], start].concat())
+                    .unwrap();
+                let received = stream.next().await.unwrap().unwrap();
+                assert_eq!(&received.data()[..], &msgs[0].data()[..]);
+                // The reader waits for the rest of the message.
+                wait_until(|| unread_len(&probe) == 0);
+
+                let handover = Connection::from(&stream).take_handover().await.unwrap();
+
+                assert_eq!(unread(&handover), start);
+                let mut stream = Builder::handover(handover)
+                    .on_runtime(&runtime)
+                    .build_message_stream()
+                    .await
+                    .unwrap();
+                (&bus)
+                    .write_all(&[end, &msgs[1].data()[..]].concat())
+                    .unwrap();
+                let received = stream.next().await.unwrap().unwrap();
+                assert_eq!(&received.data()[..], &msgs[1].data()[..]);
+            }
+        });
+    }
+
     /// The file descriptors that came in with the part of a message that was read are handed over
     /// with it, in the order that they came in, and the message carries them once a connection
     /// that takes over has the rest of it.

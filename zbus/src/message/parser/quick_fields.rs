@@ -41,6 +41,12 @@ impl QuickFields {
         self.unix_fds
     }
 
+    /// The serial number of the message that the message replies to.
+    #[cfg(feature = "comms")]
+    pub(crate) fn reply_serial(&self) -> Option<NonZeroU32> {
+        self.reply_serial
+    }
+
     /// Check that the fields that a message of type `msg_type` requires are all there.
     pub(crate) fn check_required(&self, msg_type: Type) -> Result<(), Error> {
         let present = match msg_type {
