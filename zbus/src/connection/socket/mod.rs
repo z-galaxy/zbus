@@ -194,21 +194,16 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
 
             let msg = serialized::Data::new(&bytes, Context::new_dbus(endian, 0));
             let fields = QuickFields::read(&msg, fields_len)?;
-            let num_required_fds = match fields.unix_fds() {
-                Some(num_fds) => num_fds as usize,
-                _ => 0,
-            };
+            let num_required_fds = fields.unix_fds().unwrap_or(0) as usize;
             let num_pending = num_required_fds
                 .checked_sub(fds.len())
                 .ok_or_else(|| crate::Error::ExcessData)?;
-            // If we had previously received FDs, `num_pending` has to be > 0
-            if num_pending == 0 {
+            if num_pending > already_received_fds.len() {
                 return Err(crate::Error::MissingParameter("Missing file descriptors"));
             }
-            // All previously received FDs must go first in the list.
-            let mut already_received: Vec<_> = already_received_fds.drain(..num_pending).collect();
-            mem::swap(&mut already_received, &mut fds);
-            fds.extend(already_received);
+            // All previously received FDs must go first in the list. The rest of them belong to the
+            // messages after this one.
+            fds.splice(..0, already_received_fds.drain(..num_pending));
         }
 
         let ctxt = Context::new_dbus(endian, 0);
@@ -438,25 +433,76 @@ mod tests {
 
     #[test]
     fn unknown_field_and_early_fds() {
-        let stdout = io::stdout();
-        let msg = Message::method_call("/", "Ping")
-            .unwrap()
-            .build(&Fd::from(&stdout))
-            .unwrap();
+        let msg = msg_with_fd();
         let (_, fields_len) = PrimaryHeader::read(msg.data()).unwrap();
         // The same message with an extra field ahead of the others: a handle, with an unknown code.
         let mut bytes = msg.data().to_vec();
         bytes[12..16].copy_from_slice(&(fields_len + 8).to_ne_bytes());
         bytes.splice(16..16, [10, 1, b'h', 0, 7, 0, 0, 0]);
-        let mut fds = vec![stdout.as_fd().try_clone_to_owned().unwrap()];
+        let mut fds = fds_of(&msg);
 
-        // The handshake has read all of it, so there's nothing more to read.
+        let msg = receive(&mut bytes, &mut fds).unwrap();
+        assert_eq!(msg.header().member().unwrap(), "Ping");
+        assert_eq!(msg.data().fds().len(), 1);
+    }
+
+    #[test]
+    fn early_fds_of_a_later_message() {
+        // The peer sent two messages right after the handshake. Only the second has an FD.
+        let first = Message::method_call("/", "First")
+            .unwrap()
+            .build(&())
+            .unwrap();
+        let second = msg_with_fd();
+        let mut bytes = [&first.data()[..], &second.data()[..]].concat();
+        let mut fds = fds_of(&second);
+
+        let msg = receive(&mut bytes, &mut fds).unwrap();
+        assert_eq!(msg.header().member().unwrap(), "First");
+        assert!(msg.data().fds().is_empty());
+        let msg = receive(&mut bytes, &mut fds).unwrap();
+        assert_eq!(msg.header().member().unwrap(), "Ping");
+        assert_eq!(msg.data().fds().len(), 1);
+        assert!(bytes.is_empty() && fds.is_empty());
+    }
+
+    #[test]
+    fn fewer_early_fds_than_the_header_says() {
+        let msg = msg_with_fd();
+        let mut bytes = msg.data().to_vec();
+        // The number of FDs is the last field of the header.
+        let (_, fields_len) = PrimaryHeader::read(&bytes).unwrap();
+        let fields_end = MIN_MESSAGE_SIZE + fields_len as usize;
+        bytes[fields_end - 4..fields_end].copy_from_slice(&2u32.to_ne_bytes());
+
+        let error = receive(&mut bytes, &mut fds_of(&msg)).unwrap_err();
+        assert!(matches!(error, crate::Error::MissingParameter(_)));
+    }
+
+    /// Receive a message that the handshake already received, along with its FDs.
+    fn receive(bytes: &mut Vec<u8>, fds: &mut Vec<OwnedFd>) -> crate::Result<Message> {
         #[derive(Debug)]
         struct NoInput;
         #[async_trait::async_trait]
         impl ReadHalf for NoInput {}
-        let msg = block_on(NoInput.receive_message(0, &mut bytes, &mut fds)).unwrap();
-        assert_eq!(msg.header().member().unwrap(), "Ping");
-        assert_eq!(msg.data().fds().len(), 1);
+
+        block_on(NoInput.receive_message(0, bytes, fds))
+    }
+
+    /// A call of a method named `Ping`, whose argument is an FD.
+    fn msg_with_fd() -> Message {
+        Message::method_call("/", "Ping")
+            .unwrap()
+            .build(&Fd::from(&io::stdout()))
+            .unwrap()
+    }
+
+    /// Duplicates of the FDs of a message.
+    fn fds_of(msg: &Message) -> Vec<OwnedFd> {
+        msg.data()
+            .fds()
+            .iter()
+            .map(|fd| fd.as_fd().try_clone_to_owned().unwrap())
+            .collect()
     }
 }
