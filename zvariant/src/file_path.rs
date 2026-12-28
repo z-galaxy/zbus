@@ -5,6 +5,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(unix)]
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
 use crate::Type;
 
 /// File name represented as a nul-terminated byte array.
@@ -117,27 +120,42 @@ impl<'f> AsRef<FilePath<'f>> for FilePath<'f> {
     }
 }
 
+/// On Unix, the bytes stay as they are. Elsewhere, invalid UTF-8 sequences are replaced with
+/// `U+FFFD REPLACEMENT CHARACTER`.
 impl From<FilePath<'_>> for OsString {
     fn from(value: FilePath<'_>) -> Self {
-        // SAFETY: user is responsible of handling conversion from [FilePath] to [OsString]
-        // since FilePath is a set of null terminated bytes and it's interpretations mainly
-        // depends on the underlying platform.
-        // see [std::ffi::os_str::OsString::from_encoded_bytes_unchecked]
-        unsafe { OsString::from_encoded_bytes_unchecked(value.0.to_bytes().to_vec()) }
+        #[cfg(unix)]
+        {
+            OsString::from_vec(value.0.into_owned().into_bytes())
+        }
+        #[cfg(not(unix))]
+        {
+            value.to_string_lossy().into_owned().into()
+        }
     }
 }
 
+/// The bytes stay as they are.
+///
+/// # Panics
+///
+/// On platforms other than Unix, if the path isn't valid UTF-8. The conversion to a [`PathBuf`]
+/// takes such a path too.
 impl<'f> From<&'f FilePath<'f>> for &'f Path {
     fn from(value: &'f FilePath<'f>) -> Self {
-        // This method should fail if FilePath does not represent UTF-8 valid chars
-        // since [Path] is akin to [str], hence the unwrap.
-        Path::new(value.0.as_ref().to_str().unwrap())
+        #[cfg(unix)]
+        let path = OsStr::from_bytes(value.0.to_bytes());
+        #[cfg(not(unix))]
+        let path = value.0.to_str().unwrap();
+
+        Path::new(path)
     }
 }
 
+/// Like the conversion to an [`OsString`].
 impl<'f> From<FilePath<'f>> for PathBuf {
     fn from(value: FilePath<'f>) -> Self {
-        PathBuf::from(value.0.to_string_lossy().to_string())
+        OsString::from(value).into()
     }
 }
 
@@ -233,6 +251,23 @@ mod file_path_test {
         assert_eq!(first, second);
         assert_eq!(third, forth);
         assert_eq!(fifth, sixth);
+    }
+
+    #[test]
+    fn non_utf8_into_test() {
+        let file_path = FilePath::from(c"/hello/\xff\xfe/world");
+        #[cfg(unix)]
+        let expected = {
+            let expected = OsStr::from_bytes(b"/hello/\xff\xfe/world");
+            assert_eq!(<&Path>::from(&file_path), Path::new(expected));
+
+            expected
+        };
+        #[cfg(not(unix))]
+        let expected = OsStr::new("/hello/\u{fffd}\u{fffd}/world");
+
+        assert_eq!(PathBuf::from(file_path.clone()), Path::new(expected));
+        assert_eq!(OsString::from(file_path), expected);
     }
 
     #[test]
