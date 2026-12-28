@@ -306,6 +306,9 @@ impl<'m> Header<'m> {
     }
 
     /// The signature of the message body.
+    ///
+    /// On platforms other than Unix, it has a `u32` (`u`) in the place of a file descriptor (`h`),
+    /// as [`Body::signature`](super::Body::signature) does.
     pub fn signature(&self) -> &Signature {
         &self.fields.signature
     }

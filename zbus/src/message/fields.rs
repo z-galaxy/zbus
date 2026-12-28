@@ -299,7 +299,10 @@ impl QuickFields {
                     let name: &str = read_value(&field, &mut pos)?;
                     fields.sender = FieldPos::new(msg, &UniqueName::try_from(name)?);
                 }
-                FieldCode::Signature => fields.signature = read_value(&field, &mut pos)?,
+                FieldCode::Signature => {
+                    let SignatureStr(signature) = read_value(&field, &mut pos)?;
+                    fields.signature = parse_signature(signature)?;
+                }
                 FieldCode::UnixFDs => fields.unix_fds = Some(read_value(&field, &mut pos)?),
                 FieldCode::Invalid => return Err(crate::Error::InvalidField),
                 FieldCode::Unknown => pos = skip_field(&msg.slice(..end), pos)?,
@@ -361,6 +364,23 @@ where
     *pos += len;
 
     Ok(value.0)
+}
+
+/// A signature that is yet to be parsed.
+#[derive(Deserialize, Type)]
+#[zvariant(signature = "g")]
+struct SignatureStr<'s>(&'s str);
+
+/// Parse a signature in the header of a message.
+///
+/// Off Unix, zvariant has no type for a file descriptor. There, this puts the type `u32` in the
+/// place of that type. The body of a message holds a file descriptor as a `u32`: its index among
+/// those that came along with the message.
+fn parse_signature(signature: &str) -> Result<Signature, zvariant::signature::Error> {
+    #[cfg(not(unix))]
+    let signature = signature.replace('h', "u");
+
+    signature.parse()
 }
 
 /// Skip the field at `pos` in `header`, whatever the type of its value, and return where it ends.

@@ -454,6 +454,23 @@ mod tests {
         }
     }
 
+    /// Off Unix, file descriptors in a body are read as the `u32`s that they are in the bytes of
+    /// the message.
+    #[cfg(not(unix))]
+    #[test]
+    fn file_descriptors_in_a_body() {
+        let mut bytes = method_call(&[8, 1, b'g', 0, 2, b'a', b'h', 0]).to_vec();
+        let body = [4, 0, 0, 0, 7, 0, 0, 0];
+        bytes[4] = body.len() as u8;
+        bytes.extend(body);
+        let data = Data::new(bytes, Context::new_dbus(Endian::Little, 0));
+        let msg = Message::from_raw_parts(data, 0).unwrap();
+
+        assert_eq!(msg.header().signature(), "au");
+        assert_eq!(msg.body().signature(), "au");
+        assert_eq!(msg.body().deserialize::<Vec<u32>>().unwrap(), [7]);
+    }
+
     #[test]
     fn nesting_in_unknown_header_fields() {
         // A value can be in 64 containers, 2 of which are the array of the fields and the structure
