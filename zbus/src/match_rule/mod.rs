@@ -7,11 +7,14 @@ use std::{
     str::FromStr,
 };
 
-use serde::{Deserialize, Serialize, de};
+use serde::{
+    Deserialize, Serialize,
+    de::{self, IgnoredAny},
+};
 
 use crate::{
-    Error, ObjectPath, Result, Str, Structure, Type as VariantType,
-    message::Type,
+    Error, ObjectPath, Result, Signature, Str, Type as VariantType,
+    message::{Message, Type},
     names::{BusName, InterfaceName, MemberName, UniqueName},
 };
 
@@ -313,37 +316,56 @@ impl<'m> MatchRule<'m> {
         if self.args().is_empty() && self.arg_paths().is_empty() {
             return Ok(true);
         }
+
+        Ok(self.matches_args(msg))
+    }
+
+    /// Whether `msg` has all the arguments of this rule.
+    ///
+    /// This reads the arguments of `msg` one by one, up to the last one that the rule has. It skips
+    /// those that the rule doesn't have, without making values of them.
+    fn matches_args(&self, msg: &Message) -> bool {
+        // Both are in the order of the indices.
+        let args = self.args().iter().map(|(i, arg)| (*i, arg.as_str()));
+        let paths = self.arg_paths().iter().map(|(i, path)| (*i, path.as_str()));
+        let (mut args, mut paths) = (args.peekable(), paths.peekable());
         let body = msg.body();
-        let structure = match body.deserialize::<Structure<'_>>() {
-            Ok(s) => s,
-            Err(_) => return Ok(false),
-        };
-        let args = structure.fields();
+        let (mut index, mut start) = (0, 0);
 
-        for (i, arg) in self.args() {
-            match args.get(*i as usize) {
-                Some(msg_arg) => match <&str>::try_from(msg_arg) {
-                    Ok(msg_arg) if arg != msg_arg => return Ok(false),
-                    Ok(_) => (),
-                    Err(_) => return Ok(false),
+        while args.peek().is_some() || paths.peek().is_some() {
+            let signature = match body.signature() {
+                Signature::Structure(signatures) => signatures.get(index.into()),
+                signature => (index == 0).then_some(signature),
+            };
+            // `msg` has no such argument.
+            let Some(signature) = signature else {
+                return false;
+            };
+            let arg = args.next_if(|(i, _)| *i == index);
+            let path = paths.next_if(|(i, _)| *i == index);
+            let data = body.data().slice(start..);
+            let len = match (signature, arg, path) {
+                (_, None, None) => match data.deserialize_for_signature(signature) {
+                    Ok((IgnoredAny, len)) => len,
+                    Err(_) => return false,
                 },
-                None => return Ok(false),
-            }
+                (Signature::Str, Some((_, expected)), None)
+                | (Signature::ObjectPath, None, Some((_, expected))) => {
+                    match data.deserialize_for_signature::<_, &str>(signature) {
+                        Ok((arg, len)) if arg == expected => len,
+                        _ => return false,
+                    }
+                }
+                // The argument is of another type.
+                _ => return false,
+            };
+            // If the 0 that ends a string is missing, the end of the string is past that of the
+            // body.
+            start = body.len().min(start + len);
+            index += 1;
         }
 
-        // Path args
-        for (i, path) in self.arg_paths() {
-            match args.get(*i as usize) {
-                Some(msg_arg) => match <ObjectPath<'_>>::try_from(msg_arg) {
-                    Ok(msg_arg) if *path != msg_arg => return Ok(false),
-                    Ok(_) => (),
-                    Err(_) => return Ok(false),
-                },
-                None => return Ok(false),
-            }
-        }
-
-        Ok(true)
+        true
     }
 
     #[cfg(feature = "comms")]
