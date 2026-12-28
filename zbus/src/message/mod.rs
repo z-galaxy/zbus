@@ -131,6 +131,9 @@ impl Message {
         bytes: serialized::Data<'static, 'static>,
         recv_seq: u64,
     ) -> Result<Self> {
+        if bytes.len() < MIN_MESSAGE_SIZE {
+            return Err(Error::InvalidField);
+        }
         let endian = Endian::from(EndianSig::try_from(bytes[0])?);
         if endian != bytes.context().endian() {
             return Err(Error::IncorrectEndian);
@@ -140,6 +143,9 @@ impl Message {
         let quick_fields = QuickFields::read(&bytes, fields_len)?.into();
         let header_len = MIN_MESSAGE_SIZE + fields_len as usize;
         let body_offset = header_len + padding_for_8_bytes(header_len);
+        if body_offset > bytes.len() {
+            return Err(Error::InvalidField);
+        }
 
         Ok(Self {
             inner: Arc::new(Inner {
@@ -558,6 +564,17 @@ mod tests {
             let bytes = method_call(&[code, 1, b's', 0, 1, 0, 0, 0, b'a', 0]);
             assert_eq!(bytes.deserialize::<Header<'_>>().is_ok(), valid);
             assert_eq!(Message::from_raw_parts(bytes, 0).is_ok(), valid);
+        }
+    }
+
+    #[test]
+    fn incomplete_headers() {
+        let msg = method_call(&[3, 1, b's', 0, 1, 0, 0, 0, b'a', 0]);
+        assert!(msg.len() > 26);
+        // The header ends with the padding that comes before the body, even if there's no body.
+        for len in 0..msg.len() {
+            let data = Data::new(msg[..len].to_vec(), msg.context());
+            Message::from_raw_parts(data, 0).unwrap_err();
         }
     }
 
