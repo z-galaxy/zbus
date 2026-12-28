@@ -26,6 +26,7 @@ enum ServerHandshakeStep {
 pub struct Server {
     common: Common,
     step: ServerHandshakeStep,
+    num_rejections: usize,
     guid: OwnedGuid,
     #[cfg(unix)]
     client_uid: Option<u32>,
@@ -48,6 +49,7 @@ impl Server {
         Ok(Server {
             common: Common::new(socket, mechanism),
             step: ServerHandshakeStep::WaitingForAuth,
+            num_rejections: 0,
             #[cfg(unix)]
             client_uid,
             #[cfg(windows)]
@@ -105,6 +107,10 @@ impl Server {
         let cmd = Command::Rejected(self.common.mechanism().as_str().into());
         trace!("Sending authentication error");
         self.common.write_command(cmd).await?;
+        self.num_rejections += 1;
+        if self.num_rejections == MAX_REJECTIONS {
+            return Err(Error::Handshake("Client rejected too many times".into()));
+        }
         self.step = ServerHandshakeStep::WaitingForAuth;
 
         Ok(())
@@ -241,3 +247,9 @@ impl Handshake for Server {
         })
     }
 }
+
+/// How many times the server rejects a client before it gives up on the client.
+///
+/// The D-Bus specification has the server disconnect a client that it rejected too many times. It
+/// doesn't say how many times that is. This is the limit of the reference implementation.
+const MAX_REJECTIONS: usize = 6;

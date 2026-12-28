@@ -369,6 +369,25 @@ mod tests {
         assert_eq!(server.already_received_fds.len(), 1);
     }
 
+    /// A client that the server rejected can try again. The handshake fails once the server
+    /// rejected the client too many times.
+    #[test]
+    #[timeout(15000)]
+    fn rejected_too_many_times() {
+        let commands = |rejected| {
+            format!(
+                "\0{}AUTH EXTERNAL\r\nDATA\r\nBEGIN\r\n",
+                "AUTH ANONYMOUS\r\n".repeat(rejected),
+            )
+        };
+
+        server_greeted_with(commands(5).as_bytes()).unwrap();
+
+        let error = server_greeted_with(commands(6).as_bytes()).unwrap_err();
+        let too_many = "D-Bus handshake failed: Client rejected too many times";
+        assert_eq!(error.to_string(), too_many);
+    }
+
     /// The handshake of a server whose client has already sent `commands`.
     fn server_greeted_with(commands: &[u8]) -> Result<Authenticated> {
         let (mut client, server) = create_async_socket_pair();
