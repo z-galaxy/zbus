@@ -7,6 +7,7 @@ use std::fmt::{Display, Write};
 
 use crate::{
     DynamicDeserialize, DynamicType, Error, Result, Signature, Type, Value,
+    shared_signature::{SharedSignature, SignatureRef},
     value::{SignatureSeed, value_display_fmt},
 };
 
@@ -19,7 +20,7 @@ use crate::{
 #[derive(Debug, Hash, PartialEq, PartialOrd, Eq, Ord)]
 pub struct Array<'a> {
     elements: Vec<Value<'a>>,
-    signature: Signature,
+    signature: SharedSignature,
 }
 
 impl<'a> Array<'a> {
@@ -29,16 +30,16 @@ impl<'a> Array<'a> {
 
         Array {
             elements: vec![],
-            signature,
+            signature: SharedSignature::new(signature),
         }
     }
 
-    pub(crate) fn new_full_signature(signature: &Signature) -> Array<'a> {
-        assert!(matches!(signature, Signature::Array(_)));
+    pub(crate) fn new_full_signature(signature: SignatureRef<'_>) -> Array<'a> {
+        assert!(matches!(*signature, Signature::Array(_)));
 
         Array {
             elements: vec![],
-            signature: signature.clone(),
+            signature: signature.into(),
         }
     }
 
@@ -48,7 +49,7 @@ impl<'a> Array<'a> {
     ///
     /// if `element`'s signature doesn't match the element signature `self` was created for.
     pub fn append<'e: 'a>(&mut self, element: Value<'e>) -> Result<()> {
-        match &self.signature {
+        match &*self.signature {
             Signature::Array(child) if element.value_signature() != child.signature() => {
                 return Err(Error::SignatureMismatch(
                     element.value_signature().clone(),
@@ -97,7 +98,7 @@ impl<'a> Array<'a> {
 
     /// Get the signature of the elements in the `Array`.
     pub fn element_signature(&self) -> &Signature {
-        match &self.signature {
+        match &*self.signature {
             Signature::Array(child) => child.signature(),
             _ => unreachable!("Incorrect `Array` signature"),
         }
@@ -197,14 +198,14 @@ pub(crate) fn array_display_fmt(
 
 /// Use this to deserialize an [Array].
 pub struct ArraySeed {
-    signature: Signature,
+    signature: SharedSignature,
     phantom: std::marker::PhantomData<()>,
 }
 
 impl ArraySeed {
     fn new(signature: &Signature) -> ArraySeed {
         ArraySeed {
-            signature: signature.clone(),
+            signature: signature.into(),
             phantom: std::marker::PhantomData,
         }
     }
@@ -212,13 +213,13 @@ impl ArraySeed {
 
 impl DynamicType for Array<'_> {
     fn signature(&self) -> Signature {
-        self.signature.clone()
+        Signature::clone(&self.signature)
     }
 }
 
 impl DynamicType for ArraySeed {
     fn signature(&self) -> Signature {
-        self.signature.clone()
+        Signature::clone(&self.signature)
     }
 }
 
@@ -250,13 +251,11 @@ where
     T: Type + Into<Value<'a>>,
 {
     fn from(values: Vec<T>) -> Self {
-        let element_signature = T::SIGNATURE.clone();
         let elements = values.into_iter().map(Value::new).collect();
-        let signature = Signature::array(element_signature);
 
         Self {
             elements,
-            signature,
+            signature: SharedSignature::from_static(Vec::<T>::SIGNATURE),
         }
     }
 }
@@ -266,16 +265,14 @@ where
     T: Type + Into<Value<'a>> + Clone,
 {
     fn from(values: &[T]) -> Self {
-        let element_signature = T::SIGNATURE.clone();
         let elements = values
             .iter()
             .map(|value| Value::new(value.clone()))
             .collect();
-        let signature = Signature::array(element_signature);
 
         Self {
             elements,
-            signature,
+            signature: SharedSignature::from_static(<[T]>::SIGNATURE),
         }
     }
 }
@@ -344,7 +341,7 @@ impl<'de> DeserializeSeed<'de> for ArraySeed {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ArrayVisitor {
-    signature: Signature,
+    signature: SharedSignature,
 }
 
 impl<'de> Visitor<'de> for ArrayVisitor {
@@ -359,7 +356,7 @@ impl<'de> Visitor<'de> for ArrayVisitor {
         V: SeqAccess<'de>,
     {
         SignatureSeed {
-            signature: &self.signature,
+            signature: self.signature.as_ref(),
         }
         .visit_array(visitor)
     }

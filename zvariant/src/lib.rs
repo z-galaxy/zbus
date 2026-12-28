@@ -56,6 +56,8 @@ pub mod gvariant;
 pub mod signature;
 pub use signature::Signature;
 
+mod shared_signature;
+
 mod str;
 pub use crate::str::*;
 
