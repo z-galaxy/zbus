@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 5.19.1 - 2026-12-28
+
+### 📦 Dependencies
+- Bump zvariant to 5.15.
+
+### 🐛 Fixed
+- Don't leak auto-created nodes when interface addition fails.
+- Don't destroy objects still in use on interface removal.
+- Prune empty ancestor nodes on interface removal. #1916
+
+### 🔒️ Security
+- Ignore header fields with unknown codes, as the D-Bus specification requires, rather than reject
+  the message and stop reading from the connection (RUSTSEC-2026-0724). On a bus that passes these
+  fields on, such as dbus-broker or dbus-daemon before 1.13, any peer that may send messages to a
+  program could cut it off this way. Code 0, which isn't a valid one, is still an error. #2264
+- Ignore unknown message flags. Previously, a single unknown flag could make zbus stop reading from
+  the connection. dbus-broker and dbus-daemon (including 1.13 and later) both forward these flags.
+
 ## 5.19.0 - 2026-08-09
 
 ### Added

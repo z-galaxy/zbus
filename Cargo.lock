@@ -2150,7 +2150,7 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "5.19.0"
+version = "5.19.1"
 dependencies = [
  "async-broadcast",
  "async-executor",
@@ -2194,7 +2194,7 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "5.19.0"
+version = "5.19.1"
 dependencies = [
  "async-io",
  "futures-util",
