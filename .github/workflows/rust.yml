@@ -2,9 +2,9 @@ name: Lint, Build and Test
 
 on:
   push:
-    branches: [main]
+    branches: [zbus-5]
   pull_request:
-    branches: [main]
+    branches: [zbus-5]
 
 env:
   # The last release of Rust that warns about nothing on this branch, whose code isn't changed for
