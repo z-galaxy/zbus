@@ -58,7 +58,8 @@ pub(crate) struct ConnectionInner {
     registered_names: Mutex<HashMap<WellKnownName<'static>, NameStatus>>,
 
     socket_status: Arc<SocketStatus>,
-    socket_write: Mutex<Box<dyn socket::WriteHalf>>,
+    /// In an `Arc`, so that the socket reader can close the socket without holding the connection.
+    socket_write: Arc<Mutex<Box<dyn socket::WriteHalf>>>,
 
     // Our executor
     executor: Executor<'static>,
@@ -1117,7 +1118,7 @@ impl Connection {
                     closed_event: Event::new(),
                     reader_ended: AtomicBool::new(false),
                 }),
-                socket_write: Mutex::new(auth.socket_write),
+                socket_write: Arc::new(Mutex::new(auth.socket_write)),
                 server_guid: auth.server_guid,
                 #[cfg(unix)]
                 cap_unix_fd,
@@ -1182,6 +1183,16 @@ impl Connection {
     ///   whole message at the start of `already_received_bytes`.
     ///
     /// If an ignored message is a reply, the method call that its reply serial refers to fails.
+    ///
+    /// If an invalid message ends the connection, zbus then closes the socket, as
+    /// [`Connection::close`] does. The peer sees the end of the connection, even if your program
+    /// keeps the `Connection`. The close waits for any send that is under way, while the connection
+    /// already counts as closed.
+    ///
+    /// zbus also closes the socket on an I/O error of the kind [`io::ErrorKind::InvalidData`], such
+    /// as the one for file descriptors of a message that come in parts. If the peer disconnects, or
+    /// if any other I/O error occurs, the socket stays open until your program closes the
+    /// connection, or drops it.
     ///
     /// [`ReadHalf::receive_message`]: socket::ReadHalf::receive_message
     pub fn is_closed(&self) -> bool {
@@ -1256,20 +1267,19 @@ impl Connection {
     /// After this call, all reading and writing operations will fail.
     pub async fn close(self) -> Result<()> {
         self.inner.socket_status.activity_event.notify(usize::MAX);
-        let result = self
-            .inner
-            .socket_write
-            .lock()
-            .await
-            .close()
-            .await
-            .map_err(Into::into);
+        let result = self.inner.socket_write.lock().await.close().await;
         self.inner
             .socket_status
             .closed
             .store(true, Ordering::Release);
         self.inner.socket_status.closed_event.notify(usize::MAX);
-        result
+
+        match result {
+            // The socket isn't connected any more, so nothing is left to close. That's the case if
+            // the socket reader closed it after an invalid message, and the peer is gone too.
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(()),
+            result => result.map_err(Into::into),
+        }
     }
 
     /// Gracefully close the connection, waiting for all other references to be dropped.
@@ -1332,14 +1342,11 @@ impl Connection {
             .socket_reader_task
             .set(
                 SocketReader::new(
+                    self,
                     socket_read,
-                    inner.msg_senders.clone(),
-                    inner.pending_method_calls.clone(),
                     already_read,
                     #[cfg(unix)]
                     already_received_fds,
-                    inner.socket_status.clone(),
-                    self.is_bus(),
                 )
                 .spawn(&inner.executor),
             )
@@ -1704,6 +1711,33 @@ mod p2p_tests {
         let (server2, client2) = tcp_p2p_pipe().await?;
 
         test_p2p(server1, client1, server2, client2).await
+    }
+
+    /// An invalid message ends a connection, and closes its socket. A program that then closes the
+    /// connection too gets no error, even if the peer is gone by then.
+    #[test]
+    #[timeout(15000)]
+    fn close_after_an_invalid_message() {
+        crate::utils::block_on(async {
+            let (conn, peer) = tcp_p2p_pipe().await.unwrap();
+            {
+                let mut write = peer.inner.socket_write.lock().await;
+                let invalid = [0; 16];
+                write
+                    .sendmsg(
+                        &invalid,
+                        #[cfg(unix)]
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+            }
+            conn.closed().await;
+            peer.closed().await;
+            peer.close().await.unwrap();
+
+            conn.close().await.unwrap();
+        });
     }
 
     async fn tcp_p2p_pipe() -> Result<(Connection, Connection)> {

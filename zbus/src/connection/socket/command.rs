@@ -190,6 +190,23 @@ mod tests {
         });
     }
 
+    /// The input also ends if the child process sends an invalid message, as that ends the
+    /// connection.
+    #[test]
+    #[timeout(15000)]
+    fn an_invalid_message_ends_the_input_of_the_child() {
+        crate::utils::block_on(async {
+            let (conn, cat) = connection_to_cat().await;
+
+            {
+                let mut write = conn.inner.socket_write.lock().await;
+                write.sendmsg(&[0; 16], &[]).await.unwrap();
+            }
+
+            wait_for_exit(cat).await;
+        });
+    }
+
     /// A connection to `cat`, and the process itself. `cat` sends back what it gets, until its
     /// input ends.
     async fn connection_to_cat() -> (Connection, Child) {
