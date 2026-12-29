@@ -1013,20 +1013,6 @@ where
 
         Ok(Variant::Dict(dict))
     }
-
-    fn visit_some<D>(self, _deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        panic!("`Maybe` types are not valid in the D-Bus format; use the `zgvariant` crate");
-    }
-
-    fn visit_none<E>(self) -> Result<Self::Value, E>
-    where
-        E: Error,
-    {
-        panic!("`Maybe` types are not valid in the D-Bus format; use the `zgvariant` crate");
-    }
 }
 
 /// A visitor that takes no value, for the errors of the values that aren't of `self.0`.
@@ -1272,6 +1258,17 @@ mod tests {
             r#"{"signature":"ai","value":[1,"x"]}"#,
         ] {
             serde_json::from_str::<Variant<'_>>(json).unwrap_err();
+        }
+    }
+
+    #[test]
+    fn an_optional_value_is_refused() {
+        // RON tells that a value is optional. In JSON, a `null` is a unit instead.
+        for ron in [
+            r#"(signature: "ai", value: None)"#,
+            r#"(signature: "ai", value: Some([1]))"#,
+        ] {
+            ron::from_str::<Variant<'_>>(ron).unwrap_err();
         }
     }
 
