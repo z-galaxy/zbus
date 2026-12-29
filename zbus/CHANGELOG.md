@@ -5,6 +5,64 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 6.11.0 - 2026-12-29
+
+### ✨ Added
+- Add an option to serve method calls one at a time, in the order in which they arrive:
+  `ObjectServer::serve_calls_sequentially` and `connection::Builder::serve_calls_sequentially`.
+  `ObjectServer::serves_calls_sequentially` tells whether it's on. The option covers all interfaces,
+  including the standard ones, such as `org.freedesktop.DBus.Properties`. It also limits how many
+  calls zbus keeps in memory. Turn it on for a peer-to-peer connection whose peer you don't trust.
+  With the option on, don't make D-Bus method calls over the same connection from your interfaces.
+  Such a call may never get its reply. #1596
+- Add `match_rule::Builder::path_arg`, `match_rule::Builder::add_path_arg` and
+  `MatchRule::path_args`. They take and give any string as the value of an `argNpath` key, not only
+  valid object paths.
+- Convert an `ObjectPath` or an `OwnedObjectPath` into a `Str`, and a `Str` into an `ObjectPath`.
+
+### 📦 Dependencies
+- Update zocket to 0.3.
+- Update zruntime to 0.3.1 and zoter to 0.3.1.
+
+### 🗑️ Deprecated
+- Deprecate `match_rule::Builder::arg_path`, `match_rule::Builder::add_arg_path` and
+  `MatchRule::arg_paths`, which only deal with valid object paths. Use
+  `match_rule::Builder::path_arg`, `match_rule::Builder::add_path_arg` and `MatchRule::path_args`
+  instead. The new builder methods accept any string, even if it isn't a valid object path.
+  `MatchRule::arg_paths` leaves out the values that aren't valid object paths.
+
+### 🐛 Fixed
+- Don't match the path `/a/bc` with the match rule `path_namespace='/a/b'`.
+- Accept any string as the value of an `argNpath` key in a match rule, as the D-Bus specification
+  does. An example is `arg0path='/aa/bb/'`. Previously, `MatchRule::try_from` returned an error if
+  the value wasn't a valid object path.
+- Have the `argNpath` keys of a match rule match strings too. They now also match if the argument or
+  the value of the key ends with a `/` and is a prefix of the other. For example,
+  `arg0path='/aa/bb/'` matches `/aa/bb/cc` and `/aa/`. Previously, these keys only matched an object
+  path equal to their value. So a `MessageStream` missed signals that the bus had sent for its rule.
+- Have the `arg0namespace` key of a match rule only match strings. Previously, it could also match
+  an argument of another type, such as an array of bytes.
+- Don't match messages without a destination, such as broadcast signals, with a match rule that has
+  a `destination`. dbus-broker sends broadcast signals for such a rule. A `MessageStream` now leaves
+  them out. On a peer-to-peer connection, it also leaves out other messages without a destination.
+- Return an error for a match rule string that has both `path` and `path_namespace`. The D-Bus
+  specification doesn't allow that. Previously, only the last of the two counted.
+- Return an error for a match rule string that has a key such as `arg0pathfoo` or `arg+1`.
+  Previously, zbus took these for `arg0path` and `arg1`.
+- Have `match_rule::Builder::add_arg` add the argument after the `argN` key with the highest index.
+  Previously, it could replace an argument. For example, `builder.arg(1, "a").add_arg("b")` left out
+  `a`. `match_rule::Builder::add_arg_path` had the same problem. It only counts the `argNpath` keys,
+  as the new `match_rule::Builder::add_path_arg` does.
+- Wait for room in the socket to send a message with file descriptors on Apple platforms and NetBSD.
+  Previously, such a send failed with `EMSGSIZE` if the peer was slow to read. It still does if the
+  low-water mark of the socket (`SO_SNDLOWAT`) is too small for the file descriptors.
+
+### 🔒️ Security
+- Close a connection without waiting for its peer to read. `Connection::close`, or an invalid
+  message that ends the connection, now also ends the sends that wait for the socket. Such a send
+  tries once more, and fails with an I/O error of kind `NotConnected` if it still has to wait.
+  Previously, the close waited behind such a send for as long as the peer didn't read.
+
 ## 6.10.0 - 2026-12-29
 
 ### ✨ Added
