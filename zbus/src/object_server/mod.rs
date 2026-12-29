@@ -12,7 +12,7 @@ use crate::{
     connection::WeakConnection,
     fdo,
     log::{Instrument, debug, trace, trace_span},
-    message::{Header, Message},
+    message::{Flags, Header, Message},
     names::InterfaceName,
     runtime::locks::RwLock,
 };
@@ -752,8 +752,7 @@ impl ObjectServer {
                     .await
                 {
                     // When not spawning a task, this error is handled by the caller.
-                    debug!("Returning error: {}", e);
-                    if let Err(e) = connection.reply_dbus_error(&hdr, e).await {
+                    if let Err(e) = Self::return_error(&connection, &hdr, e).await {
                         debug!(
                             "Error dispatching message. Message: {:?}, error: {:?}",
                             msg, e
@@ -811,12 +810,22 @@ impl ObjectServer {
             )
             .await
         {
-            debug!("Returning error: {}", e);
-            conn.reply_dbus_error(hdr, e).await?;
+            Self::return_error(conn, hdr, e).await?;
         }
         trace!("Handled: {}", msg);
 
         Ok(())
+    }
+
+    /// Answer the call with the header `hdr` with `error`, unless the call expects no reply.
+    async fn return_error(conn: &Connection, hdr: &Header<'_>, error: BoxDBusError) -> Result<()> {
+        if hdr.primary().flags().contains(Flags::NO_REPLY_EXPECTED) {
+            debug!("A call that expects no reply failed: {}", error);
+            return Ok(());
+        }
+
+        debug!("Returning error: {}", error);
+        conn.reply_dbus_error(hdr, error).await
     }
 
     /// The connection that this object server belongs to, or an error if it's gone.
