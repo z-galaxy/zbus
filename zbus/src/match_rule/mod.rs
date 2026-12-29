@@ -286,29 +286,17 @@ impl<'m> MatchRule<'m> {
 
         // The path.
         if let Some(path_spec) = self.path_spec() {
-            let msg_path = match hdr.path() {
-                Some(p) => p,
-                None => return Ok(false),
-            };
-            match path_spec {
-                PathSpec::Path(path) if path != msg_path => return Ok(false),
-                PathSpec::PathNamespace(path_ns) if !msg_path.starts_with(path_ns.as_str()) => {
-                    return Ok(false);
-                }
-                PathSpec::Path(_) | PathSpec::PathNamespace(_) => (),
+            match hdr.path() {
+                Some(path) if path_spec.matches(path) => (),
+                _ => return Ok(false),
             }
         }
 
         // The arg0 namespace.
         if let Some(arg0_ns) = self.arg0ns() {
-            if let Ok(arg0) = msg.body().deserialize_ignore_signature::<BusName<'_>>() {
-                match arg0.strip_prefix(arg0_ns.as_str()) {
-                    None => return Ok(false),
-                    Some(s) if !s.is_empty() && !s.starts_with('.') => return Ok(false),
-                    _ => (),
-                }
-            } else {
-                return Ok(false);
+            match msg.body().deserialize_ignore_signature::<BusName<'_>>() {
+                Ok(arg0) if is_in_namespace(&arg0, arg0_ns, '.') => (),
+                _ => return Ok(false),
             }
         }
 
@@ -745,6 +733,22 @@ impl PathSpec<'_> {
             PathSpec::PathNamespace(ns) => PathSpec::PathNamespace(ns.into_owned()),
         }
     }
+
+    /// Whether `path` is the path of `self`, or in its namespace.
+    fn matches(&self, path: &ObjectPath<'_>) -> bool {
+        match self {
+            PathSpec::Path(expected) => path == expected,
+            // Every path is in the namespace of the root. No other path ends with a `/`, so the
+            // root needs a check of its own.
+            PathSpec::PathNamespace(ns) => ns == "/" || is_in_namespace(path, ns, '/'),
+        }
+    }
+}
+
+/// Whether `name` is `namespace`, or `namespace` followed by a `separator` and more elements.
+fn is_in_namespace(name: &str, namespace: &str, separator: char) -> bool {
+    name.strip_prefix(namespace)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(separator))
 }
 
 /// Owned sibling of [`MatchRule`].

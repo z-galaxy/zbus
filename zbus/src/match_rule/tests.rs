@@ -403,6 +403,35 @@ fn matches_ignores_eavesdrop() {
 }
 
 #[test]
+fn matches_a_path_or_a_path_namespace() {
+    let signal = |path| {
+        Message::signal(path, "org.zbus.Interface", "Event")
+            .build(&())
+            .unwrap()
+    };
+    let namespace = ["path_namespace='/org/zbus'"];
+
+    for path in ["/org/zbus", "/org/zbus/a", "/org/zbus/a/b"] {
+        assert_matches(&signal(path), namespace);
+    }
+    // The last two start with the namespace, but have another second element.
+    for path in ["/", "/org", "/org/zbu", "/org/zbus2", "/org/zbus_/a"] {
+        assert_no_match(&signal(path), namespace);
+    }
+    for path in ["/", "/org", "/org/zbus"] {
+        assert_matches(&signal(path), ["path_namespace='/'"]);
+    }
+
+    assert_matches(&signal("/org/zbus"), ["path='/org/zbus'"]);
+    assert_no_match(&signal("/org/zbus/a"), ["path='/org/zbus'", "path='/'"]);
+
+    // A reply has no path.
+    let call = Message::method_call("/", "Call").build(&()).unwrap();
+    let reply = Message::method_return(&call.header()).build(&()).unwrap();
+    assert_no_match(&reply, ["path='/'", "path_namespace='/'"]);
+}
+
+#[test]
 fn matches_arguments() {
     let signal = || Message::signal("/org/zbus", "org.zbus.Interface", "Event");
     let path = ObjectPath::try_from("/a").unwrap();
