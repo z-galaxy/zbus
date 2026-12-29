@@ -100,6 +100,8 @@ pub struct MatchRule<'m> {
     pub(crate) path_spec: Option<PathSpec<'m>>,
     pub(crate) destination: Option<UniqueName<'m>>,
     pub(crate) args: Vec<(u8, Str<'m>)>,
+    pub(crate) path_args: Vec<(u8, Str<'m>)>,
+    /// Those of `path_args` that are valid object paths.
     pub(crate) arg_paths: Vec<(u8, ObjectPath<'m>)>,
     pub(crate) arg0ns: Option<Str<'m>>,
     pub(crate) eavesdrop: bool,
@@ -146,7 +148,17 @@ impl<'m> MatchRule<'m> {
         self.args.as_ref()
     }
 
-    /// The argument paths.
+    /// The path arguments.
+    ///
+    /// These can be any strings, so not all of them are valid [`ObjectPath`]s.
+    /// [`Builder::path_arg`] tells what they match.
+    pub fn path_args(&self) -> &[(u8, Str<'_>)] {
+        self.path_args.as_ref()
+    }
+
+    /// The path arguments that are valid object paths.
+    ///
+    /// This leaves out the others. [`MatchRule::path_args`] has them all.
     pub fn arg_paths(&self) -> &[(u8, ObjectPath<'_>)] {
         self.arg_paths.as_ref()
     }
@@ -184,6 +196,11 @@ impl<'m> MatchRule<'m> {
             path_spec: self.path_spec.as_ref().map(|p| p.to_owned()),
             destination: self.destination.as_ref().map(|d| d.to_owned()),
             args: self.args.iter().map(|(i, s)| (*i, s.to_owned())).collect(),
+            path_args: self
+                .path_args
+                .iter()
+                .map(|(i, s)| (*i, s.to_owned()))
+                .collect(),
             arg_paths: self
                 .arg_paths
                 .iter()
@@ -205,6 +222,11 @@ impl<'m> MatchRule<'m> {
             destination: self.destination.map(|d| d.into_owned()),
             args: self
                 .args
+                .into_iter()
+                .map(|(i, s)| (i, s.into_owned()))
+                .collect(),
+            path_args: self
+                .path_args
                 .into_iter()
                 .map(|(i, s)| (i, s.into_owned()))
                 .collect(),
@@ -301,7 +323,7 @@ impl<'m> MatchRule<'m> {
         }
 
         // Args
-        if self.args().is_empty() && self.arg_paths().is_empty() {
+        if self.args().is_empty() && self.path_args().is_empty() {
             return Ok(true);
         }
 
@@ -315,7 +337,7 @@ impl<'m> MatchRule<'m> {
     fn matches_args(&self, msg: &Message) -> bool {
         // Both are in the order of the indices.
         let args = self.args().iter().map(|(i, arg)| (*i, arg.as_str()));
-        let paths = self.arg_paths().iter().map(|(i, path)| (*i, path.as_str()));
+        let paths = self.path_args().iter().map(|(i, path)| (*i, path.as_str()));
         let (mut args, mut paths) = (args.peekable(), paths.peekable());
         let body = msg.body();
         let (mut index, mut start) = (0, 0);
@@ -425,9 +447,9 @@ impl Display for MatchRule<'_> {
             let key = format_args!("arg{i}");
             write_match_rule_string_component(f, key, arg, &mut first_component)?;
         }
-        for (i, arg_path) in self.arg_paths() {
+        for (i, path) in self.path_args() {
             let key = format_args!("arg{i}path");
-            write_match_rule_string_component(f, key, arg_path, &mut first_component)?;
+            write_match_rule_string_component(f, key, path, &mut first_component)?;
         }
         if let Some(arg0namespace) = self.arg0ns() {
             write_match_rule_string_component(
@@ -550,7 +572,7 @@ impl<'m> TryFrom<&'m str> for MatchRule<'m> {
                         let idx = key[3..trailing_idx]
                             .parse::<u8>()
                             .map_err(|_| Error::InvalidMatchRule)?;
-                        builder.arg_path(idx, ObjectPath::try_from(value)?)
+                        builder.path_arg(idx, value)
                     } else {
                         let idx = key[3..]
                             .parse::<u8>()

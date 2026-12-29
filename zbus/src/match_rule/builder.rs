@@ -183,10 +183,61 @@ impl<'m> Builder<'m> {
 
     /// Append a path argument.
     ///
-    /// Use this instead of [`Builder::arg_path`] if you want to sequentially add args. The argument
-    /// comes after the path argument with the highest index so far. The first one has index 0.
+    /// Use this instead of [`Builder::path_arg`] if you want to sequentially add path arguments.
+    /// The argument comes after the path argument with the highest index so far. The first one has
+    /// index 0.
     ///
-    /// Other arguments make no difference here. They have a sequence of their own.
+    /// Other arguments make no difference here. They have a sequence of their own. For example,
+    /// after an argument at index 0, this adds a path argument at index 0 too. To add it at index
+    /// 1, use `.path_arg(1, "/org/zbus/")`.
+    ///
+    /// An attempt to append a path argument after index 63 is reported by [`Builder::build`].
+    pub fn add_path_arg<S>(self, path: S) -> Self
+    where
+        S: Into<Str<'m>>,
+    {
+        let idx = next_index(&self.rule.path_args);
+
+        self.path_arg(idx, path)
+    }
+
+    /// Add a path argument of a specified index.
+    ///
+    /// A message matches if its argument at `idx` is a string or an object path that is equal to
+    /// `path`. It also matches if one of the two ends with a `/` and is a prefix of the other. For
+    /// example, `/aa/bb/` matches `/aa/bb/cc` and `/aa/`, but not `/aa/bb`.
+    ///
+    /// `path` can be any string. It doesn't have to be a valid [`ObjectPath`].
+    ///
+    /// dbus-daemon and dbus-broker only accept one condition for each argument. They refuse a rule
+    /// that also has an argument ([`Builder::arg`]) at `idx`. The same goes for a namespace
+    /// ([`Builder::arg0ns`]) if `idx` is 0.
+    ///
+    /// This replaces any path argument previously added at `idx`.
+    ///
+    /// An `idx` of 64 or greater is reported by [`Builder::build`].
+    pub fn path_arg<S>(mut self, idx: u8, path: S) -> Self
+    where
+        S: Into<Str<'m>>,
+    {
+        if idx >= MAX_ARGS {
+            self.record(Error::InvalidMatchRule);
+
+            return self;
+        }
+        let path = path.into();
+        match ObjectPath::try_from(path.clone()) {
+            Ok(path) => insert_indexed(&mut self.rule.arg_paths, idx, path),
+            Err(_) => self.rule.arg_paths.retain(|(i, _)| *i != idx),
+        }
+        insert_indexed(&mut self.rule.path_args, idx, path);
+
+        self
+    }
+
+    /// Append a path argument that is a valid object path.
+    ///
+    /// The argument gets the same index as with [`Builder::add_path_arg`].
     ///
     /// An invalid path, or an attempt to append a path argument after index 63, is reported by
     /// [`Builder::build`].
@@ -195,12 +246,12 @@ impl<'m> Builder<'m> {
         P: TryInto<ObjectPath<'m>>,
         P::Error: Into<Error>,
     {
-        let idx = next_index(&self.rule.arg_paths);
+        let idx = next_index(&self.rule.path_args);
 
         self.arg_path(idx, arg_path)
     }
 
-    /// Add a path argument of a specified index.
+    /// Add a path argument of a specified index that is a valid object path.
     ///
     /// This replaces any path argument previously added at `idx`.
     ///
@@ -216,7 +267,10 @@ impl<'m> Builder<'m> {
             return self;
         }
         match arg_path.try_into() {
-            Ok(arg_path) => insert_indexed(&mut self.rule.arg_paths, idx, arg_path),
+            Ok(path) => {
+                insert_indexed(&mut self.rule.path_args, idx, Str::from(&path));
+                insert_indexed(&mut self.rule.arg_paths, idx, path);
+            }
             Err(e) => self.record(e.into()),
         }
 
@@ -279,7 +333,8 @@ impl<'m> Builder<'m> {
                 path_spec: None,
                 destination: None,
                 args: Vec::with_capacity(MAX_ARGS as usize),
-                arg_paths: Vec::with_capacity(MAX_ARGS as usize),
+                path_args: Vec::with_capacity(MAX_ARGS as usize),
+                arg_paths: Vec::new(),
                 arg0ns: None,
                 eavesdrop: false,
             },
@@ -343,7 +398,7 @@ pub(crate) fn validate_arg0ns(namespace: Str<'_>) -> Result<Str<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::names::OwnedBusName;
+    use crate::{OwnedObjectPath, names::OwnedBusName};
     use test_log::test;
 
     #[test]
@@ -411,24 +466,97 @@ mod tests {
     }
 
     #[test]
+    fn path_arguments_are_any_strings_or_object_paths() {
+        let path = ObjectPath::try_from("/org/zbus").unwrap();
+        let owned = OwnedObjectPath::from(path.clone());
+        let rule = MatchRule::builder()
+            .add_path_arg("/org/zbus/")
+            .add_path_arg(String::from("not a path"))
+            .add_path_arg(&path)
+            .add_path_arg(path)
+            .add_path_arg(&owned)
+            .add_path_arg(owned.clone())
+            .build()
+            .unwrap();
+        let paths: Vec<_> = rule.path_args().iter().map(|(_, path)| &**path).collect();
+
+        assert_eq!(paths[..2], ["/org/zbus/", "not a path"]);
+        assert_eq!(paths[2..], ["/org/zbus"; 4]);
+    }
+
+    #[test]
+    fn arg_path_only_deals_with_valid_object_paths() {
+        let rule = MatchRule::builder()
+            .add_arg_path("/a")
+            .add_path_arg("/b/")
+            .add_arg_path("/c")
+            .arg_path(4, "/d")
+            .add_path_arg("/e/")
+            .add_arg_path("/f")
+            .build()
+            .unwrap();
+        let paths = |rule: &MatchRule<'_>| -> Vec<_> {
+            let paths = rule.arg_paths().iter();
+            paths.map(|(i, path)| (*i, path.to_string())).collect()
+        };
+        let expected = [(0, "/a"), (2, "/c"), (4, "/d"), (6, "/f")];
+        let expected = expected.map(|(i, path)| (i, path.to_string()));
+
+        assert_eq!(
+            rule.to_string(),
+            "arg0path='/a',arg1path='/b/',arg2path='/c',arg4path='/d',arg5path='/e/',arg6path='/f'",
+        );
+        assert_eq!(paths(&rule), expected);
+        assert_eq!(paths(&rule.to_owned()), expected);
+        assert_eq!(paths(&rule.clone().into_owned()), expected);
+
+        // A later call for the same argument replaces the path, valid or not.
+        let rule = MatchRule::builder()
+            .arg_path(0, "/a")
+            .path_arg(0, "/a/")
+            .build()
+            .unwrap();
+        assert_eq!(rule, MatchRule::try_from("arg0path='/a/'").unwrap());
+        assert_eq!(paths(&rule), []);
+        let rule = MatchRule::builder()
+            .path_arg(0, "/a/")
+            .arg_path(0, "/a")
+            .build()
+            .unwrap();
+        assert_eq!(rule, MatchRule::try_from("arg0path='/a'").unwrap());
+        assert_eq!(paths(&rule), [(0, "/a".to_string())]);
+
+        let err = MatchRule::builder().arg_path(0, "/a/").build().unwrap_err();
+        assert_eq!(err, Error::InvalidObjectPath);
+        // The index is checked first, and 63 is the last one.
+        for builder in [
+            MatchRule::builder().arg_path(64, "/a"),
+            MatchRule::builder().arg_path(64, "/a/"),
+            MatchRule::builder().path_arg(63, "/a/").add_arg_path("/b"),
+        ] {
+            assert_eq!(builder.build().unwrap_err(), Error::InvalidMatchRule);
+        }
+    }
+
+    #[test]
     fn an_appended_argument_comes_after_the_last_one() {
         let rule = MatchRule::builder()
             .arg(1, "a")
             .add_arg("b")
-            .arg_path(4, "/a")
-            .add_arg_path("/b")
+            .path_arg(4, "/a/")
+            .add_path_arg("/b/")
             .build()
             .unwrap();
 
         assert_eq!(
             rule.to_string(),
-            "arg1='a',arg2='b',arg4path='/a',arg5path='/b'",
+            "arg1='a',arg2='b',arg4path='/a/',arg5path='/b/'",
         );
 
         // No index comes after 63.
         for builder in [
             MatchRule::builder().arg(63, "a").add_arg("b"),
-            MatchRule::builder().arg_path(63, "/a").add_arg_path("/b"),
+            MatchRule::builder().path_arg(63, "/a/").add_path_arg("/b/"),
         ] {
             assert_eq!(builder.build().unwrap_err(), Error::InvalidMatchRule);
         }

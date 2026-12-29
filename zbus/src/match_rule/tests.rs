@@ -281,7 +281,7 @@ fn display_round_trips() {
             .msg_type(Type::Signal)
             .sender("org.zbus.Sender")
             .add_arg(value)
-            .arg_path(1, "/org/zbus")
+            .path_arg(1, value)
             .build()
             .unwrap();
         let text = rule.to_string();
@@ -298,7 +298,7 @@ fn display_round_trips() {
         .member("PropertiesChanged")
         .path_namespace("/org/zbus")
         .destination(":1.11")
-        .arg_path(2, "/org/zbus/Arg")
+        .path_arg(2, "/org/zbus/Arg")
         .arg0ns("org.zbus");
     for value in values {
         builder = builder.add_arg(value);
@@ -492,6 +492,22 @@ fn matches_path_arguments() {
         ("arg0path='/'", "/aa", true),
         ("arg0path='/'", "/aa/bb/", true),
         ("arg0path='/'", "aa", false),
+        // The example of the specification.
+        ("arg0path='/aa/bb/'", "/", true),
+        ("arg0path='/aa/bb/'", "/aa/", true),
+        ("arg0path='/aa/bb/'", "/aa/bb/", true),
+        ("arg0path='/aa/bb/'", "/aa/bb/cc/", true),
+        ("arg0path='/aa/bb/'", "/aa/bb/cc", true),
+        ("arg0path='/aa/bb/'", "/aa/b", false),
+        ("arg0path='/aa/bb/'", "/aa", false),
+        ("arg0path='/aa/bb/'", "/aa/bb", false),
+        // Neither has to be a path.
+        ("arg0path='aa'", "aa", true),
+        ("arg0path='aa'", "aa/", false),
+        ("arg0path='aa/'", "aa/b-b", true),
+        ("arg0path=''", "", true),
+        ("arg0path=''", "/", false),
+        ("arg0path='/'", "", false),
         // `MatchRule` takes both keys for the same argument. dbus-daemon and dbus-broker refuse
         // such a rule.
         ("arg0='/aa/',arg0path='/aa/bb'", "/aa/", true),
