@@ -59,6 +59,9 @@ pub trait Interface: Any + Send + Sync {
     ///
     /// Note: When methods are called from separate tasks, they may not be run in the order in which
     /// they were called.
+    ///
+    /// This has no effect if calls are served sequentially (see
+    /// [`ObjectServer::serve_calls_sequentially`]).
     fn spawn_tasks_for_methods(&self) -> bool {
         true
     }

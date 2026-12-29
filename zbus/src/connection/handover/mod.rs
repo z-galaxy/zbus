@@ -192,8 +192,8 @@
 //!   the object server that the connection that goes on is built with, which answers them through
 //!   the interfaces that `Builder::serve_at` adds. It takes the method calls one after the other,
 //!   waits for the method of a call before it takes the next one where the interface says so
-//!   (`spawn = false`), and takes none from when the hand-over starts, so there can be calls that
-//!   it didn't take.
+//!   (`spawn = false`) or it serves calls sequentially (`Builder::serve_calls_sequentially`), and
+//!   takes none from when the hand-over starts, so there can be calls that it didn't take.
 //! * Everything else gets each message that the connection read until it stopped, and none of those
 //!   is handed over for it. The streams of the connection, those of its proxies included, yield
 //!   what was queued for them, and then end. The signals for their match rules that come in after
@@ -446,10 +446,11 @@ impl Connection {
     /// The object server takes the method calls that the connection reads one after the other, in
     /// the order that they came in. A call is under way from then until it is answered: until its
     /// reply is sent, or, if it expects none, until its method returned. The object server runs
-    /// the methods of an interface that says `spawn = false` (see `#[interface]`) itself, so it
-    /// only takes the call after such a call once it is done with that one. It hands every other
-    /// call to a task of its own, and goes on to the next one, so any number of those can be under
-    /// way at once.
+    /// the methods of an interface that says `spawn = false` (see `#[interface]`) itself, and all
+    /// methods if it serves calls sequentially (`Builder::serve_calls_sequentially`). It only
+    /// takes the call after such a call once it is done with that one. It hands every other call to
+    /// a task of its own, and goes on to the next one, so any number of those can be under way at
+    /// once.
     ///
     /// The hand-over waits for those calls, so that each is answered as at any other time: the
     /// connection reads on meanwhile, for the replies to the calls that their methods make to come

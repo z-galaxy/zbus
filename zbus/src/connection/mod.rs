@@ -153,6 +153,11 @@ pub(crate) struct ConnectionInner {
     object_server: OnceLock<ObjectServer>,
     #[cfg(feature = "service")]
     object_server_dispatch_task: OnceLock<Task<()>>,
+    /// Whether the object server serves method calls one at a time
+    /// ([`ObjectServer::serve_calls_sequentially`]). This isn't in the `ObjectServer`, as the
+    /// builder can set it for a connection that only gets its object server later.
+    #[cfg(feature = "service")]
+    pub(crate) serves_calls_sequentially: AtomicBool,
     /// The method calls that the object server has under way, and those that it leaves as the
     /// connection is handed over.
     #[cfg(all(target_os = "linux", feature = "handover"))]
@@ -1344,6 +1349,8 @@ impl Connection {
                 object_server: OnceLock::new(),
                 #[cfg(feature = "service")]
                 object_server_dispatch_task: OnceLock::new(),
+                #[cfg(feature = "service")]
+                serves_calls_sequentially: AtomicBool::new(false),
                 #[cfg(all(target_os = "linux", feature = "handover"))]
                 calls: CallsSlot::default(),
                 #[cfg(all(target_os = "linux", feature = "handover"))]
