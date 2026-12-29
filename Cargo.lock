@@ -1039,7 +1039,7 @@ version = "0.0.0"
 dependencies = [
  "libc",
  "zbus",
- "zocket 0.3.0",
+ "zocket",
 ]
 
 [[package]]
@@ -2079,7 +2079,7 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "6.10.0"
+version = "6.11.0"
 dependencies = [
  "arrayvec",
  "async-executor",
@@ -2123,14 +2123,14 @@ dependencies = [
  "zbus_utils",
  "zbus_xml",
  "zcheapstr",
- "zocket 0.3.0",
+ "zocket",
  "zoter",
  "zruntime",
 ]
 
 [[package]]
 name = "zbus_macros"
-version = "6.10.0"
+version = "6.11.0"
 dependencies = [
  "futures-util",
  "proc-macro2",
@@ -2276,16 +2276,6 @@ checksum = "e6d6085d62852e35540689d1f97ad663e3971fc19cf5eceab364d62c646ea167"
 
 [[package]]
 name = "zocket"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23027b21d353bf1a7f8cad440bd361e40c1c408d240053e94aafb6fc44a45102"
-dependencies = [
- "libc",
- "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "zocket"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be8eafa6d56f6eb4297814ce6df32f8a08a4f48a045e6afcc64704ef7c5cb291"
@@ -2296,13 +2286,13 @@ dependencies = [
 
 [[package]]
 name = "zoter"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f443372a23cd604c033c0ada0ac496fab76f72d77bc994ab6a25b71a293bb71b"
+checksum = "b726c9307cab4f40398255f35c4fcab7388ab2a842a1833cef0c33d25c7e35b8"
 dependencies = [
  "libc",
  "tracing",
- "zocket 0.2.3",
+ "zocket",
 ]
 
 [[package]]
@@ -2316,5 +2306,5 @@ dependencies = [
  "libc",
  "tracing",
  "windows-sys 0.101.0",
- "zocket 0.3.0",
+ "zocket",
 ]
