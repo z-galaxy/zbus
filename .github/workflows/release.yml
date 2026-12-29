@@ -7,6 +7,8 @@
 #   merge commit. So the changelogs also have to list what was merged after the PR was prepared.
 # - zbus_macros always has the same version as zbus. zvariant_derive always has the same major and
 #   minor version as zvariant.
+# - A release PR that bumps zvariant, zvariant_derive or zvariant_utils also has to update
+#   `zvariant/fuzz/Cargo.lock`. CI fails if this lockfile is out of date.
 # - If a run fails or is cancelled, re-run it. Once the branch has a fix, start a new run by hand
 #   instead. Each run skips what is released already.
 # - The token that GitHub gives each run can't tag a commit whose workflow files differ from those
