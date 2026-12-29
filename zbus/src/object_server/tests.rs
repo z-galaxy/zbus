@@ -1,6 +1,6 @@
-use std::{num::NonZeroU32, time::Duration};
+use std::{io, num::NonZeroU32, time::Duration};
 
-use futures_util::{TryStreamExt, try_join};
+use futures_util::{StreamExt, TryStreamExt, try_join};
 use ntest::timeout;
 use serde::Serialize;
 use test_log::test;
@@ -8,9 +8,10 @@ use zruntime::sync::Event;
 
 use super::{Interface, InterfaceRef};
 use crate::{
-    Connection, Guid, Message, MessageStream, Result,
+    Connection, Error, Guid, Message, MessageStream, Result,
     connection::{Builder, socket::Channel},
-    message::Type,
+    fdo,
+    message::{Flags, Type},
     runtime::{Runtime, test_runtime::under_every_runtime},
     wire,
 };
@@ -97,6 +98,86 @@ fn option_can_be_set_without_connection() {
     });
 }
 
+/// An object server that outlives its connection can't register, look up or unregister an
+/// interface.
+#[test]
+#[timeout(15000)]
+fn interfaces_need_the_connection() {
+    under_every_runtime(|runtime| async move {
+        let configure = |builder: Builder<'static>| builder.serve_at(PATH, Spawning);
+        let (service, _client) = connect(&runtime, configure).await;
+        let server = service.object_server().clone();
+        service.graceful_shutdown().await;
+
+        for result in [
+            server.at(PATH, InTurn).await.map(|_| ()),
+            server.at_fallback(PATH, InTurn).await.map(|_| ()),
+            server.interface::<_, Spawning>(PATH).await.map(|_| ()),
+            server.remove::<Spawning, _>(PATH).await.map(|_| ()),
+        ] {
+            let Err(Error::InputOutput(e)) = result else {
+                panic!("the connection is gone, but got {result:?}");
+            };
+            assert_eq!(e.kind(), io::ErrorKind::NotConnected);
+        }
+    });
+}
+
+/// A call that expects no reply doesn't get an error either.
+#[test]
+#[timeout(15000)]
+fn calls_that_expect_no_reply_get_no_error() {
+    under_every_runtime(|runtime| async move {
+        for sequentially in [false, true] {
+            let (service, mut client) = connect(&runtime, |builder| {
+                builder
+                    .serve_calls_sequentially(sequentially)
+                    .serve_at(PATH, Failing)
+            })
+            .await;
+            let calls = |flags| {
+                [
+                    (PATH, "org.zbus.Failing", "Fail"),
+                    // Its argument is missing.
+                    (PATH, "org.zbus.Failing", "Take"),
+                    (PATH, "org.zbus.Failing", "Unknown"),
+                    (PATH, "org.zbus.Unknown", "Fail"),
+                    ("/org/zbus/Unknown", "org.zbus.Failing", "Fail"),
+                ]
+                .map(|(path, interface, member)| {
+                    Message::method_call(path, member)
+                        .interface(interface)
+                        .with_flags(flags)
+                        .build(&())
+                        .unwrap()
+                })
+            };
+            let connection = Connection::from(&client);
+            let unexpecting = calls(Flags::NO_REPLY_EXPECTED);
+            connection.send_all(&unexpecting).await.unwrap();
+            let expecting = calls(Flags::empty());
+            connection.send_all(&expecting).await.unwrap();
+
+            // The other calls get their errors, so the service has all the calls by then. It
+            // completes them before it shuts down.
+            let mut unanswered = expecting
+                .map(|call| call.primary_header().serial_num())
+                .to_vec();
+            while !unanswered.is_empty() {
+                let msg = client.try_next().await.unwrap().unwrap();
+                assert_eq!(msg.message_type(), Type::Error, "{msg:?}");
+                let serial = msg.header().reply_serial().unwrap();
+                let num_unanswered = unanswered.len();
+                unanswered.retain(|unanswered| *unanswered != serial);
+                assert_eq!(unanswered.len(), num_unanswered - 1, "{msg:?}");
+            }
+            service.graceful_shutdown().await;
+            let next = client.next().await;
+            assert!(!matches!(next, Some(Ok(_))), "{next:?}");
+        }
+    });
+}
+
 /// `spawn = false` only covers the calls of its own interface, and not those of the standard ones.
 #[test]
 #[timeout(15000)]
@@ -165,6 +246,18 @@ struct InTurn;
 #[crate::interface(name = "org.zbus.InTurn", spawn = false)]
 impl InTurn {
     fn wait(&self) {}
+}
+
+/// An interface whose calls fail.
+struct Failing;
+
+#[crate::interface(name = "org.zbus.Failing")]
+impl Failing {
+    fn fail(&self) -> fdo::Result<()> {
+        Err(fdo::Error::Failed("as it always does".into()))
+    }
+
+    fn take(&self, _argument: &str) {}
 }
 
 /// Two connected peers: that of the service, which `configure` configures, and that of its client.

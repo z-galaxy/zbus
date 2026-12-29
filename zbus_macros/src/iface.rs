@@ -1478,7 +1478,7 @@ fn get_args_from_inputs(
                             }
                             ::std::option::Option::None => {
                                 let err = #zbus::fdo::Error::UnknownObject("Path Required".into());
-                                return __zbus__connection.reply_dbus_error(&__zbus__hdr, err).await;
+                                return ::std::result::Result::Err(#zbus::Error::from(err));
                             }
                         };
                     }),
@@ -1534,7 +1534,7 @@ fn get_args_from_inputs(
                                     let err = #zbus::fdo::Error::InvalidArgs(
                                         ::std::string::ToString::to_string(&e),
                                     );
-                                    return __zbus__connection.reply_dbus_error(&__zbus__hdr, err).await;
+                                    return ::std::result::Result::Err(#zbus::Error::from(err));
                                 }
                             };
                         #borrows
