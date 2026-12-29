@@ -113,17 +113,15 @@ zbus/src/
 
 - **MSRV**: 1.87.0
 - **Commit style**: Emoji prefix + package abbreviation (e.g., "🐛 zb: Fix connection timeout")
-- **Changelog**: `CHANGELOG.md` files are managed by [release-plz] — do **not** hand-edit
-  them. Write a good commit message (conventional-commits-ish) and release-plz will
-  generate the entry at release time.
+- **Changelog**: the `CHANGELOG.md` files only change in the commit of a release: do **not** edit
+  them otherwise. The entries of a release are written from the commit messages, so write good
+  ones.
 - **Changelog-skip trailer**: end a commit message with a `Changelog: skip` git trailer to
   keep it out of the user-facing changelog (use for AI-workflow artifacts such as design docs
   and implementation plans).
 - **Testing**: Integration tests require D-Bus session bus
 - **Cross-platform**: Validate changes work on Linux, Windows, macOS
 - **Dependencies**: Check compatibility with async runtimes and optional features
-
-[release-plz]: https://release-plz.ieni.dev/
 
 ## Key Files for Understanding
 
