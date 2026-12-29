@@ -9,8 +9,8 @@ use core::{
 
 use serde::{
     de::{
-        Deserialize, DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Unexpected,
-        Visitor,
+        Deserialize, DeserializeSeed, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess,
+        Unexpected, Visitor,
     },
     ser::{
         Serialize, SerializeMap, SerializeSeq, SerializeStruct, SerializeTupleStruct, Serializer,
@@ -705,12 +705,12 @@ impl<'de> Visitor<'de> for ValueVisitor {
         V: MapAccess<'de>,
     {
         let (_, signature) = visitor
-            .next_entry_seed(PhantomData::<&str>, ValueSignatureSeed)?
+            .next_entry_seed(PhantomData::<IgnoredAny>, ValueSignatureSeed)?
             .ok_or_else(|| {
                 Error::invalid_value(Unexpected::Other("nothing"), &"a Variant signature")
             })?;
         visitor
-            .next_key::<&str>()?
+            .next_key::<IgnoredAny>()?
             .ok_or_else(|| Error::missing_field("value"))?;
 
         let signature = SharedSignature::new(signature);
@@ -1207,6 +1207,28 @@ mod tests {
         let json = r#"{"kind":"Variant","signature":"s"}"#;
         let error = serde_json::from_str::<Tagged>(json).unwrap_err();
         assert_eq!(error.to_string(), "missing field `value`");
+    }
+
+    #[test]
+    fn deserializes_from_json_that_lends_out_no_strings() {
+        let values = [
+            Variant::from("a"),
+            Variant::from(ObjectPath::try_from("/a/b").unwrap()),
+            Variant::from(Signature::try_from("ay").unwrap()),
+            Variant::from(vec!["a", "b"]),
+            Variant::from(("a", 1_u8)),
+            Variant::from(HashMap::from([("key", Variant::from(7_u32))])),
+            Variant::new(Variant::from("a")),
+        ];
+        for value in values {
+            let json = serde_json::to_value(&value).unwrap();
+            let decoded: OwnedVariant = serde_json::from_value(json).unwrap();
+            assert_eq!(*decoded, value);
+
+            let json = serde_json::to_string(&value).unwrap();
+            let decoded: OwnedVariant = serde_json::from_reader(json.as_bytes()).unwrap();
+            assert_eq!(*decoded, value);
+        }
     }
 
     #[test]
