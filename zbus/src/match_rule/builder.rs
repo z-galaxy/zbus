@@ -145,14 +145,19 @@ impl<'m> Builder<'m> {
 
     /// Append an argument.
     ///
-    /// Use this in instead of [`Builder::arg`] if you want to sequentially add args.
+    /// Use this instead of [`Builder::arg`] if you want to sequentially add args. The argument
+    /// comes after the one with the highest index so far. The first one has index 0.
     ///
-    /// An attempt to add the 65th argument is reported by [`Builder::build`].
+    /// Path arguments make no difference here. They have a sequence of their own. For example,
+    /// after a path argument at index 0, this adds an argument at index 0 too. To add it at index
+    /// 1, use `.arg(1, "Changed")`.
+    ///
+    /// An attempt to append an argument after index 63 is reported by [`Builder::build`].
     pub fn add_arg<S>(self, arg: S) -> Self
     where
         S: Into<Str<'m>>,
     {
-        let idx = self.rule.args.len() as u8;
+        let idx = next_index(&self.rule.args);
 
         self.arg(idx, arg)
     }
@@ -178,16 +183,19 @@ impl<'m> Builder<'m> {
 
     /// Append a path argument.
     ///
-    /// Use this in instead of [`Builder::arg_path`] if you want to sequentially add args.
+    /// Use this instead of [`Builder::arg_path`] if you want to sequentially add args. The argument
+    /// comes after the path argument with the highest index so far. The first one has index 0.
     ///
-    /// An invalid path, or an attempt to add the 65th path argument, is reported by
+    /// Other arguments make no difference here. They have a sequence of their own.
+    ///
+    /// An invalid path, or an attempt to append a path argument after index 63, is reported by
     /// [`Builder::build`].
     pub fn add_arg_path<P>(self, arg_path: P) -> Self
     where
         P: TryInto<ObjectPath<'m>>,
         P::Error: Into<Error>,
     {
-        let idx = self.rule.arg_paths.len() as u8;
+        let idx = next_index(&self.rule.arg_paths);
 
         self.arg_path(idx, arg_path)
     }
@@ -285,6 +293,11 @@ impl<'m> Builder<'m> {
             self.error = Some(error);
         }
     }
+}
+
+/// The index after the last one of `entries`, which are in the order of their indices.
+fn next_index<T>(entries: &[(u8, T)]) -> u8 {
+    entries.last().map_or(0, |(last, _)| last + 1)
 }
 
 /// Add `value` at `idx`, replacing the value already recorded at that index, if any.
@@ -395,6 +408,30 @@ mod tests {
             .unwrap();
 
         assert_eq!(rule.sender(), Some(&sender));
+    }
+
+    #[test]
+    fn an_appended_argument_comes_after_the_last_one() {
+        let rule = MatchRule::builder()
+            .arg(1, "a")
+            .add_arg("b")
+            .arg_path(4, "/a")
+            .add_arg_path("/b")
+            .build()
+            .unwrap();
+
+        assert_eq!(
+            rule.to_string(),
+            "arg1='a',arg2='b',arg4path='/a',arg5path='/b'",
+        );
+
+        // No index comes after 63.
+        for builder in [
+            MatchRule::builder().arg(63, "a").add_arg("b"),
+            MatchRule::builder().arg_path(63, "/a").add_arg_path("/b"),
+        ] {
+            assert_eq!(builder.build().unwrap_err(), Error::InvalidMatchRule);
+        }
     }
 
     #[test]
