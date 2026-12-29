@@ -5,6 +5,74 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 6.10.0 - 2026-12-29
+
+### ✨ Added
+- Add Message::has_unknown_header_fields. It tells whether a message has header fields whose codes
+  zbus doesn't know.
+
+### 📦 Dependencies
+- Update zbus_utils to 6.2.1.
+- Update zruntime to 0.3.
+
+### 📝 Documentation
+- Document that the server of a peer-to-peer connection waits for its client's handshake for as long
+  as the client takes.
+
+### 🐛 Fixed
+- Check the object path in a deserialized Variant. Previously, an invalid one was accepted.
+- Reject a message with an unknown header field whose variant holds more than one value. The D-Bus
+  specification only allows one.
+- End the connection on a message of another version of the D-Bus protocol that comes in over a
+  connection::socket::Channel, or that another crate's implementation of
+  connection::socket::ReadHalf makes. The D-Bus specification requires that. Previously, such a
+  message was read like one of version 1.
+- Set the position of each message that another crate's implementation of
+  connection::socket::ReadHalf makes. Previously, such a message was at position 0, so a join of a
+  method call with a stream of signals could yield their messages in the wrong order.
+- Close the socket if an invalid message ends the connection. Previously, the socket stayed open
+  until the program closed or dropped the connection, and the peer could wait indefinitely.
+  Connection::close now also succeeds on a socket that isn't connected any more.
+
+### 🔒️ Security
+- Have a Connection ignore well-formed messages of unknown types (GHSA-v9rf-3vmw-55xv). The D-Bus
+  specification requires that. Previously, such a message ended the connection. This mostly concerns
+  peer-to-peer connections. A bus only passes such messages on to monitors.
+  PrimaryHeader::parse_with_len and Message::from_parts still return an error for such a message.
+- Ignore most invalid messages from a bus. If such a message is a reply, the method call that its
+  reply serial refers to fails. Previously, an invalid message ended the connection to the bus,
+  although another peer had made it. The documentation of Connection::is_closed lists those that
+  still do.
+- Ignore header fields with unknown codes even if their types go beyond a limit of the D-Bus
+  specification. Previously, the whole message was invalid.
+- On platforms other than Unix, treat the type of a file descriptor (h) as that of a u32, in the
+  signature of a message body and in a Variant. The value is the index of the file descriptor, which
+  zbus can't receive there. Previously, a message with this type in its signature ended the
+  connection.
+- Ignore NameOwnerChanged signals with wrong arguments in the stream of
+  Proxy::receive_owner_changed, and when a stream of the signals of a well-known name is created.
+  Previously, such a signal from the peer of a peer-to-peer connection caused a panic.
+- Return Error::IncorrectType if a Structure has fewer fields than the type that it's converted to:
+  a tuple, or a type with the Variant or OwnedVariant derive macro. Previously, this caused a panic.
+- Return an error for a property value that is wrapped in more variants than its type allows.
+  Previously, this caused a panic with some types, such as an untagged enum.
+- Return an error for the length of a string that a 32-bit platform can't add to its position.
+  Previously, it caused a panic.
+- Fail a handshake on a line longer than 16 KiB, on file descriptors that come before its end, and
+  after the server rejects the client 6 times. Previously, there were no such limits.
+- Reject a client that authenticates with EXTERNAL and leaves out its user ID, if the socket has no
+  credentials and connection::Builder::user_id isn't set. Previously, the server let the client in.
+- Grow the buffer of a received message as its bytes come in. Previously, the buffer had the whole
+  length that the header gives as soon as the header was in.
+- Share the signature of a deserialized Variant among the containers in it. Previously, each
+  container held a copy of its own signature. In a value of many small containers, the copies took
+  more memory than the rest of the value.
+- Allocate exactly enough room for the fields of a deserialized Structure. Previously, it had room
+  for at least 4 fields.
+- Stop reading a message after the last argument that a match rule needs. Previously, each match
+  rule with arguments had zbus deserialize the whole body. MatchRule::matches now also returns true
+  for a message that is invalid after that argument.
+
 ## 6.9.0 - 2026-12-26
 
 ### ✨ Added

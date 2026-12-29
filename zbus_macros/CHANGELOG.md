@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 6.10.0 - 2026-12-29
+
+### 📦 Dependencies
+- Update zbus_utils to 6.2.1.
+
 ## 6.9.0 - 2026-12-26
 
 No changes since 6.8.0: released alongside zbus 6.9.0, as the two are kept at the same version.
