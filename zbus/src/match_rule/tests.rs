@@ -568,6 +568,42 @@ fn matches_path_arguments() {
 }
 
 #[test]
+fn matches_an_arg0_namespace() {
+    let signal = || Message::signal("/org/zbus", "org.zbus.Interface", "Event");
+    let string = |arg: &str| signal().build(&arg).unwrap();
+    let namespace = ["arg0namespace='org.zbus'"];
+
+    for arg in ["org.zbus", "org.zbus.a", "org.zbus.a.b"] {
+        assert_matches(&string(arg), namespace);
+    }
+    // The last one is in the namespace, but it's no name.
+    for arg in [
+        "",
+        "org",
+        "org.zbu",
+        "org.zbus2",
+        "org.zbus2.a",
+        "org.zbus.a b",
+    ] {
+        assert_no_match(&string(arg), namespace);
+    }
+    assert_matches(&string("org.zbus"), ["arg0namespace='org'"]);
+
+    assert_matches(&signal().build(&("org.zbus.a", 1u8)).unwrap(), namespace);
+    // Only a string can match, and only as the first argument.
+    for msg in [
+        signal().build(&()),
+        signal().build(&(1u8, "org.zbus.a")),
+        signal().build(&b"org.zbus.a".as_slice()),
+        signal().build(&["org.zbus.a"].as_slice()),
+        signal().build(&(("org.zbus.a", 1u8),)),
+        signal().build(&Variant::from("org.zbus.a")),
+    ] {
+        assert_no_match(&msg.unwrap(), namespace);
+    }
+}
+
+#[test]
 fn matches_reads_no_argument_after_those_of_the_rule() {
     let msg = Message::signal("/org/zbus", "org.zbus.Interface", "Event")
         .build(&("a", true, "b"))

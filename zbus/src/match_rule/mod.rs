@@ -321,7 +321,12 @@ impl<'m> MatchRule<'m> {
 
         // The arg0 namespace.
         if let Some(arg0_ns) = self.arg0ns() {
-            match msg.body().deserialize_ignore_signature::<BusName<'_>>() {
+            let body = msg.body();
+            // An argument of another type can hold the bytes of a string too.
+            let Some(Signature::Str) = body.arg_signature(0) else {
+                return Ok(false);
+            };
+            match body.deserialize_ignore_signature::<BusName<'_>>() {
                 Ok(arg0) if is_in_namespace(&arg0, arg0_ns, '.') => (),
                 _ => return Ok(false),
             }
@@ -348,12 +353,8 @@ impl<'m> MatchRule<'m> {
         let (mut index, mut start) = (0, 0);
 
         while args.peek().is_some() || paths.peek().is_some() {
-            let signature = match body.signature() {
-                Signature::Structure(signatures) => signatures.get(index.into()),
-                signature => (index == 0).then_some(signature),
-            };
             // `msg` has no such argument.
-            let Some(signature) = signature else {
+            let Some(signature) = body.arg_signature(index) else {
                 return false;
             };
             let arg = args.next_if(|(i, _)| *i == index).map(|(_, arg)| arg);
