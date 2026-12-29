@@ -90,12 +90,7 @@ impl super::WriteHalf for Arc<Async<UnixStream>> {
     }
 
     async fn close(&mut self) -> std::io::Result<()> {
-        let stream = self.clone();
-        crate::Task::spawn_blocking(
-            move || stream.get_ref().shutdown(std::net::Shutdown::Both),
-            "close socket",
-        )
-        .await?
+        self.get_ref().shutdown(std::net::Shutdown::Both)
     }
 
     #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
@@ -260,12 +255,7 @@ impl super::WriteHalf for Arc<Async<UnixStream>> {
     }
 
     async fn close(&mut self) -> std::io::Result<()> {
-        let stream = self.clone();
-        crate::Task::spawn_blocking(
-            move || stream.get_ref().shutdown(std::net::Shutdown::Both),
-            "close socket",
-        )
-        .await?
+        self.get_ref().shutdown(std::net::Shutdown::Both)
     }
 
     async fn peer_credentials(&mut self) -> std::io::Result<crate::fdo::ConnectionCredentials> {

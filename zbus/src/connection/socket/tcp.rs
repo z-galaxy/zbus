@@ -73,12 +73,7 @@ impl WriteHalf for Arc<Async<TcpStream>> {
     }
 
     async fn close(&mut self) -> io::Result<()> {
-        let stream = self.clone();
-        crate::Task::spawn_blocking(
-            move || stream.get_ref().shutdown(std::net::Shutdown::Both),
-            "close socket",
-        )
-        .await?
+        self.get_ref().shutdown(std::net::Shutdown::Both)
     }
 
     async fn peer_credentials(&mut self) -> io::Result<crate::fdo::ConnectionCredentials> {
