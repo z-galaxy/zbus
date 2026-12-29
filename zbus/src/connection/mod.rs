@@ -232,15 +232,7 @@ pub struct Connection {
 impl Connection {
     /// Send `msg` to the peer.
     pub async fn send(&self, msg: &Message) -> Result<()> {
-        #[cfg(unix)]
-        if !msg.data().fds().is_empty() && !self.inner.cap_unix_fd {
-            return Err(Error::Unsupported);
-        }
-
-        self.inner.socket_status.activity_event.notify(usize::MAX);
-        let mut write = self.inner.socket_write.lock().await;
-
-        write.send_message(msg).await
+        self.send_after(|| Ok(()), msg).await
     }
 
     /// Send a method call.
@@ -345,8 +337,10 @@ impl Connection {
 
             Ok(None)
         } else {
-            let pending_call = self.inner.pending_method_calls.register_call(serial);
-            self.send(&msg).await?;
+            // No reply can come in once the socket reader has ended. This then fails to register
+            // the call, and doesn't send it. The reader can end while the call waits for its turn.
+            let register = || self.inner.pending_method_calls.register_call(serial);
+            let pending_call = self.send_after(register, &msg).await?;
 
             Ok(Some(pending_call))
         }
@@ -1358,6 +1352,25 @@ impl Connection {
             .set(name)
             // programmer (probably our) error if this fails.
             .expect("unique name already set");
+    }
+
+    /// Wait until it's the turn of `msg` to be sent. Then run `prepare`, and send `msg` unless
+    /// `prepare` fails.
+    async fn send_after<F, T>(&self, prepare: F, msg: &Message) -> Result<T>
+    where
+        F: FnOnce() -> Result<T>,
+    {
+        #[cfg(unix)]
+        if !msg.data().fds().is_empty() && !self.inner.cap_unix_fd {
+            return Err(Error::Unsupported);
+        }
+
+        self.inner.socket_status.activity_event.notify(usize::MAX);
+        let mut write = self.inner.socket_write.lock().await;
+        let prepared = prepare()?;
+        write.send_message(msg).await?;
+
+        Ok(prepared)
     }
 }
 

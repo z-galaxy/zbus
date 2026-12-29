@@ -248,12 +248,13 @@ pub(super) struct SocketStatus {
 mod tests {
     #[cfg(unix)]
     use std::os::fd::{AsFd, OwnedFd};
+    use std::pin::pin;
 
     #[cfg(unix)]
     use enumflags2::BitFlags;
     #[cfg(unix)]
     use futures_util::future::join;
-    use futures_util::{StreamExt, future::join3, stream::FusedStream, try_join};
+    use futures_util::{StreamExt, future::join3, poll, stream::FusedStream, try_join};
     use ntest::timeout;
     use test_log::test;
     #[cfg(all(unix, feature = "tokio"))]
@@ -261,10 +262,8 @@ mod tests {
     #[cfg(unix)]
     use zvariant::{Fd, Signature};
 
-    #[cfg(unix)]
-    use crate::{Connection, Error, connection::socket::WriteHalf};
     use crate::{
-        Guid, Message, MessageStream,
+        Connection, Guid, Message, MessageStream,
         connection::{
             Builder,
             socket::{
@@ -272,7 +271,10 @@ mod tests {
                 channel::{Reader, Writer},
             },
         },
+        message::Type,
     };
+    #[cfg(unix)]
+    use crate::{Error, connection::socket::WriteHalf};
 
     /// A connection whose reader panics ends. Nobody waits for it for good, even if someone else
     /// has the senders of the streams locked as the reader ends.
@@ -280,19 +282,7 @@ mod tests {
     #[timeout(15000)]
     fn a_reader_that_panics_ends_the_connection() {
         crate::utils::block_on(async {
-            let guid = Guid::generate();
-            let (channel, peer_channel) = Channel::pair();
-            let (conn, peer) = try_join!(
-                Builder::authenticated_socket(PanickingChannel(channel), guid.clone())
-                    .unwrap()
-                    .p2p()
-                    .build(),
-                Builder::authenticated_socket(peer_channel, guid)
-                    .unwrap()
-                    .p2p()
-                    .build(),
-            )
-            .unwrap();
+            let (conn, peer) = with_a_panicking_reader().await;
             let mut stream = MessageStream::from(&conn);
             let mut slow_stream = MessageStream::from(&conn);
             let mut peer_stream = MessageStream::from(&peer);
@@ -319,6 +309,40 @@ mod tests {
             assert!(slow_stream.is_terminated());
             // A new stream has nothing to wait for either.
             assert!(MessageStream::from(&conn).next().await.is_none());
+        });
+    }
+
+    /// A method call isn't sent once the reader ended, as no reply can come in any more. That goes
+    /// for a call that waited for its turn as the reader ended too. The connection can still send
+    /// other messages.
+    #[test]
+    #[timeout(15000)]
+    fn a_method_call_is_not_sent_once_the_reader_ended() {
+        crate::utils::block_on(async {
+            let (conn, peer) = with_a_panicking_reader().await;
+            let mut peer_stream = MessageStream::from(&peer);
+            let call = || conn.call_method(None::<()>, "/", None::<()>, "Test", &());
+            let mut waiting = pin!(call());
+            let panic = Message::signal("/", "org.zbus.Test", "Panic").unwrap();
+            let panic = panic.build(&()).unwrap();
+
+            {
+                let _sending = conn.inner.socket_write.lock().await;
+                assert!(poll!(&mut waiting).is_pending());
+                // In a Flatpak, `Connection::emit_signal` would wait for the method call, which
+                // holds the only permit of `SERIAL_NUM_SEMAPHORE`.
+                peer.send(&panic).await.unwrap();
+                conn.closed().await;
+            }
+            waiting.await.unwrap_err();
+            call().await.unwrap_err();
+            conn.emit_signal(None::<()>, "/", "org.zbus.Test", "Test", &())
+                .await
+                .unwrap();
+
+            // The signal is the first message that the peer gets.
+            let msg = peer_stream.next().await.unwrap().unwrap();
+            assert_eq!(msg.message_type(), Type::Signal, "{msg:?}");
         });
     }
 
@@ -612,6 +636,25 @@ mod tests {
                 conn.closed().await;
             }
         });
+    }
+
+    /// A connection whose reader panics as it receives a message with the member `Panic`, and its
+    /// peer.
+    async fn with_a_panicking_reader() -> (Connection, Connection) {
+        let guid = Guid::generate();
+        let (channel, peer_channel) = Channel::pair();
+
+        try_join!(
+            Builder::authenticated_socket(PanickingChannel(channel), guid.clone())
+                .unwrap()
+                .p2p()
+                .build(),
+            Builder::authenticated_socket(peer_channel, guid)
+                .unwrap()
+                .p2p()
+                .build(),
+        )
+        .unwrap()
     }
 
     /// A channel whose reader panics as it receives a message with the member `Panic`.
