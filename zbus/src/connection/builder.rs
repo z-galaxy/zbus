@@ -1636,7 +1636,8 @@ impl fmt::Debug for TakenOver {
     }
 }
 
-#[cfg(all(test, unix, feature = "p2p"))]
+// Elsewhere than on Unix, only the tests of the object server use this.
+#[cfg(all(test, any(unix, feature = "service"), feature = "p2p"))]
 impl<'a> Builder<'a> {
     /// Have the connection run on `runtime`, the runtime that a test runs on, as it is.
     ///
