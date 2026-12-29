@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    io,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -168,10 +169,140 @@ impl SocketReader {
     }
 }
 
+/// Ends the connection whenever the reader ends, however it ends.
+///
+/// The reader does the same itself if it fails to read a message. But if it panics, or if the
+/// runtime drops its task, only this ends the connection.
+///
+/// The senders of the streams are behind an async lock. This can't wait for that lock, so it leaves
+/// the senders alone. The streams check for themselves whether the reader has ended.
+impl Drop for SocketReader {
+    fn drop(&mut self) {
+        self.fail_pending_method_calls(io::Error::other("Socket reader task has ended").into());
+        self.socket_status.closed.store(true, Ordering::Release);
+        // The streams end from here on. By then, the connection is closed.
+        self.socket_status
+            .reader_ended
+            .store(true, Ordering::Release);
+        self.socket_status.closed_event.notify(usize::MAX);
+    }
+}
+
 /// Socket-related state shared between [`super::ConnectionInner`] and the socket reader task.
 #[derive(Debug)]
 pub(super) struct SocketStatus {
     pub activity_event: Event,
     pub closed: AtomicBool,
     pub closed_event: Event,
+    /// Whether the reader has ended. No message comes after that.
+    ///
+    /// A connection that [`super::Connection::close`] closed has a reader until the reader fails
+    /// to read from the socket.
+    pub reader_ended: AtomicBool,
+}
+
+#[cfg(all(test, feature = "p2p"))]
+mod tests {
+    use futures_util::{StreamExt, future::join3, stream::FusedStream, try_join};
+    use ntest::timeout;
+    use test_log::test;
+
+    use crate::{
+        Guid, Message, MessageStream,
+        connection::{
+            Builder,
+            socket::{
+                Channel, ReadHalf, Socket, Split,
+                channel::{Reader, Writer},
+            },
+        },
+    };
+
+    /// A connection whose reader panics ends. Nobody waits for it for good, even if someone else
+    /// has the senders of the streams locked as the reader ends.
+    #[test]
+    #[timeout(15000)]
+    fn a_reader_that_panics_ends_the_connection() {
+        crate::utils::block_on(async {
+            let guid = Guid::generate();
+            let (channel, peer_channel) = Channel::pair();
+            let (conn, peer) = try_join!(
+                Builder::authenticated_socket(PanickingChannel(channel), guid.clone())
+                    .unwrap()
+                    .p2p()
+                    .build(),
+                Builder::authenticated_socket(peer_channel, guid)
+                    .unwrap()
+                    .p2p()
+                    .build(),
+            )
+            .unwrap();
+            let mut stream = MessageStream::from(&conn);
+            let mut slow_stream = MessageStream::from(&conn);
+            let mut peer_stream = MessageStream::from(&peer);
+            let emit = |member| peer.emit_signal(None::<()>, "/", "org.zbus.Test", member, &());
+
+            emit("Test").await.unwrap();
+            stream.next().await.unwrap().unwrap();
+
+            let call = conn.call_method(None::<()>, "/", None::<()>, "NoReply", &());
+            let end_reader = async {
+                // The reader ends once the peer has the call.
+                peer_stream.next().await.unwrap().unwrap();
+                let _senders = conn.inner.msg_senders.lock().await;
+                emit("Panic").await.unwrap();
+                conn.closed().await;
+            };
+            let (reply, item, ()) = join3(call, stream.next(), end_reader).await;
+
+            reply.unwrap_err();
+            assert!(item.is_none());
+            // The stream that hasn't taken the first message yet gets it before it ends.
+            slow_stream.next().await.unwrap().unwrap();
+            assert!(slow_stream.next().await.is_none());
+            assert!(slow_stream.is_terminated());
+            // A new stream has nothing to wait for either.
+            assert!(MessageStream::from(&conn).next().await.is_none());
+        });
+    }
+
+    /// A channel whose reader panics as it receives a message with the member `Panic`.
+    struct PanickingChannel(Channel);
+
+    impl Socket for PanickingChannel {
+        type ReadHalf = PanickingReader;
+        type WriteHalf = Writer;
+
+        fn split(self) -> Split<Self::ReadHalf, Self::WriteHalf> {
+            let (read, write) = self.0.split().take();
+
+            Split::new(PanickingReader(read), write)
+        }
+    }
+
+    #[derive(Debug)]
+    struct PanickingReader(Reader);
+
+    #[async_trait::async_trait]
+    impl ReadHalf for PanickingReader {
+        async fn receive_message(
+            &mut self,
+            seq: u64,
+            already_received_bytes: &mut Vec<u8>,
+            #[cfg(unix)] already_received_fds: &mut Vec<std::os::fd::OwnedFd>,
+        ) -> crate::Result<Message> {
+            let msg = self
+                .0
+                .receive_message(
+                    seq,
+                    already_received_bytes,
+                    #[cfg(unix)]
+                    already_received_fds,
+                )
+                .await?;
+            assert_ne!(msg.header().member().unwrap(), "Panic");
+
+            Ok(msg)
+        }
+    }
 }

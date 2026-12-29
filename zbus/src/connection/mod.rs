@@ -83,6 +83,20 @@ pub(crate) struct ConnectionInner {
     credentials: OnceLock<Arc<ConnectionCredentials>>,
 }
 
+impl ConnectionInner {
+    /// Whether the socket reader has ended. No message comes after that.
+    pub(crate) fn reader_ended(&self) -> bool {
+        self.socket_status.reader_ended.load(Ordering::Acquire)
+    }
+
+    /// A listener for the end of the socket reader, among others.
+    ///
+    /// It can also fire while the reader still runs. So check [`Self::reader_ended`] afterwards.
+    pub(crate) fn reader_end_listener(&self) -> EventListener {
+        self.socket_status.closed_event.listen()
+    }
+}
+
 impl Drop for ConnectionInner {
     fn drop(&mut self) {
         // Notify anyone waiting that the connection is going away. Since we're being dropped, it's
@@ -1107,6 +1121,7 @@ impl Connection {
                     activity_event: Event::new(),
                     closed: AtomicBool::new(false),
                     closed_event: Event::new(),
+                    reader_ended: AtomicBool::new(false),
                 }),
                 socket_write: Mutex::new(auth.socket_write),
                 server_guid: auth.server_guid,
@@ -1157,15 +1172,15 @@ impl Connection {
     /// Returns `true` if the connection has been closed.
     ///
     /// A connection is considered closed either when the remote peer disconnects, an I/O error
-    /// occurs on the socket, or [`Connection::close`] is called.
+    /// occurs on the socket, or [`Connection::close`] is called. It's also closed if the task that
+    /// reads from the socket panics, or if the runtime drops that task.
     pub fn is_closed(&self) -> bool {
         self.inner.socket_status.closed.load(Ordering::Relaxed)
     }
 
     /// Waits until the connection is closed.
     ///
-    /// A connection is considered closed either when the remote peer disconnects, an I/O error
-    /// occurs on the socket, or [`Connection::close`] is called.
+    /// See [`Connection::is_closed`] for what closes a connection.
     ///
     /// Returns immediately if the connection is already closed.
     pub async fn closed(&self) {

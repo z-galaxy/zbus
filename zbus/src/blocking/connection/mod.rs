@@ -252,16 +252,14 @@ impl Connection {
 
     /// Returns `true` if the connection has been closed.
     ///
-    /// A connection is considered closed either when the remote peer disconnects, an I/O error
-    /// occurs on the socket, or [`Connection::close`] is called.
+    /// See [`crate::Connection::is_closed`] for what closes a connection.
     pub fn is_closed(&self) -> bool {
         self.inner.is_closed()
     }
 
     /// Block until the connection is closed.
     ///
-    /// A connection is considered closed either when the remote peer disconnects, an I/O error
-    /// occurs on the socket, or [`Connection::close`] is called.
+    /// See [`crate::Connection::is_closed`] for what closes a connection.
     ///
     /// Returns immediately if the connection is already closed.
     pub fn closed(&self) {

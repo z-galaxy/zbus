@@ -1,11 +1,16 @@
 use std::{
+    future::Future,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
 };
 
 use async_broadcast::Receiver as ActiveReceiver;
-use futures_core::stream::{self, FusedStream};
+use event_listener::EventListener;
+use futures_core::{
+    ready,
+    stream::{self, FusedStream},
+};
 use ordered_stream::{OrderedStream, PollResult};
 use tracing::warn;
 
@@ -25,10 +30,22 @@ use crate::{
 /// conversion is not an expensive operation so you don't need to worry about performance, unless
 /// you do it very frequently. If you need to convert back and forth frequently, you may want to
 /// consider keeping both a connection and stream around.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 #[must_use = "streams do nothing unless polled"]
 pub struct MessageStream {
     inner: Inner,
+    /// Wakes a stream that waits for a message if the socket reader ends.
+    reader_end: Option<EventListener>,
+}
+
+impl Clone for MessageStream {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            // Each stream has a listener of its own.
+            reader_end: None,
+        }
+    }
 }
 
 impl MessageStream {
@@ -173,6 +190,7 @@ impl MessageStream {
                 msg_receiver,
                 match_rule: rule,
             },
+            reader_end: None,
         }
     }
 }
@@ -183,7 +201,26 @@ impl stream::Stream for MessageStream {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
 
-        Pin::new(&mut this.inner.msg_receiver).poll_next(cx)
+        loop {
+            // The reader closes the channel as it ends, but it doesn't get to that if it panics or
+            // if its task is dropped. What is in the queue still comes before the end of the
+            // stream.
+            if this.inner.conn_inner.reader_ended() {
+                this.inner.msg_receiver.close();
+            }
+            if let Poll::Ready(item) = Pin::new(&mut this.inner.msg_receiver).poll_next(cx) {
+                return Poll::Ready(item);
+            }
+
+            match &mut this.reader_end {
+                Some(reader_end) => {
+                    ready!(Pin::new(reader_end).poll(cx));
+                    this.reader_end = None;
+                }
+                // The reader can end before the listener is there. So check once more after this.
+                None => this.reader_end = Some(this.inner.conn_inner.reader_end_listener()),
+            }
+        }
     }
 }
 
@@ -243,6 +280,7 @@ impl From<Connection> for MessageStream {
                 msg_receiver,
                 match_rule: None,
             },
+            reader_end: None,
         }
     }
 }
