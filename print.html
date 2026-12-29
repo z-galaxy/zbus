@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "rust";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-b09a84d9.js";
+            window.path_to_searchindex_js = "searchindex-d1fe0091.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-0eac0ed4.js"></script>
@@ -1182,11 +1182,11 @@ org.zbus.MyGreeter1                 interface -         -             -
 <h3 id="a-more-complete-example"><a class="header" href="#a-more-complete-example">A more complete example</a></h3>
 <p><code>ObjectServer</code> supports various method attributes to declare properties or signals.</p>
 <p>This is a more complete example, demonstrating some of its usages. It also shows one of the many
-ways to synchronize with the interface handlers from outside: an <code>Event</code> from the <code>zruntime</code>
-crate, where zbus’s default runtime comes from. An <code>Event</code> needs no runtime of its own, so it
-works under Tokio as it does here; add <code>zruntime</code> to your own <code>Cargo.toml</code> to use it.</p>
+ways to synchronize with the interface handlers from outside: an <code>Event</code> from the <code>sync</code> module of
+the <code>zruntime</code> crate, where zbus’s default runtime comes from. An <code>Event</code> needs no runtime of its
+own, so it works under Tokio as it does here; add <code>zruntime</code> to your own <code>Cargo.toml</code> to use it.</p>
 <pre class="playground"><code class="language-rust no_run edition2024">use zbus::{object_server::SignalEmitter, connection::Builder, interface, fdo, Result};
-use zruntime::Event;
+use zruntime::sync::Event;
 
 struct Greeter {
     name: String,
