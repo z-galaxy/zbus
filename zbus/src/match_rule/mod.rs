@@ -302,13 +302,11 @@ impl<'m> MatchRule<'m> {
         // The destination.
         if let Some(destination) = self.destination() {
             match hdr.destination() {
-                Some(BusName::Unique(name)) if destination != name => {
-                    return Ok(false);
-                }
-                Some(BusName::Unique(_)) | None => (),
+                Some(BusName::Unique(name)) if destination == name => (),
                 // We can't match against a well-known name.
                 Some(BusName::WellKnown(_)) => (),
-            };
+                _ => return Ok(false),
+            }
         }
 
         // The path.

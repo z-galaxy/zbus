@@ -440,6 +440,19 @@ fn matches_ignores_eavesdrop() {
 }
 
 #[test]
+fn matches_a_destination() {
+    let signal = || Message::signal("/org/zbus", "org.zbus.Interface", "Event");
+    let rule = ["destination=':1.42'"];
+
+    assert_matches(&signal().destination(":1.42").build(&()).unwrap(), rule);
+    // The rule can't tell who has this name.
+    assert_matches(&signal().destination("org.zbus").build(&()).unwrap(), rule);
+    // The last one is a broadcast.
+    assert_no_match(&signal().destination(":1.4").build(&()).unwrap(), rule);
+    assert_no_match(&signal().build(&()).unwrap(), rule);
+}
+
+#[test]
 fn matches_a_path_or_a_path_namespace() {
     let signal = |path| {
         Message::signal(path, "org.zbus.Interface", "Event")
