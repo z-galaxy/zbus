@@ -517,7 +517,8 @@ fn write_comma(f: &mut std::fmt::Formatter<'_>, first_component: &mut bool) -> s
 ///
 /// Whitespace before a key and between a key and its `=` is skipped, while the whitespace of a
 /// value is part of it. The last pair can be followed by a comma, and the empty string is the rule
-/// with no conditions. Anything else, like an unterminated quote or an unknown key, is an error.
+/// with no conditions. Anything else, like an unterminated quote or an unknown key, is an error. So
+/// is a rule with both a `path` and a `path_namespace`.
 ///
 /// # Examples
 ///
@@ -542,6 +543,7 @@ impl<'m> TryFrom<&'m str> for MatchRule<'m> {
 
     fn try_from(s: &'m str) -> Result<Self> {
         let mut builder = MatchRule::builder();
+        let (mut has_path, mut has_path_namespace) = (false, false);
         for pair in Pairs(s) {
             let (key, value) = pair?;
             builder = match key {
@@ -568,8 +570,14 @@ impl<'m> TryFrom<&'m str> for MatchRule<'m> {
                 "sender" => builder.sender(BusName::try_from(value)?),
                 "interface" => builder.interface(InterfaceName::try_from(value)?),
                 "member" => builder.member(MemberName::try_from(value)?),
-                "path" => builder.path(ObjectPath::try_from(value)?),
-                "path_namespace" => builder.path_namespace(ObjectPath::try_from(value)?),
+                "path" => {
+                    has_path = true;
+                    builder.path(ObjectPath::try_from(value)?)
+                }
+                "path_namespace" => {
+                    has_path_namespace = true;
+                    builder.path_namespace(ObjectPath::try_from(value)?)
+                }
                 "destination" => builder.destination(UniqueName::try_from(value)?),
                 "arg0namespace" => builder.arg0ns(builder::validate_arg0ns(value.into())?),
                 key if key.starts_with("arg") => {
@@ -587,6 +595,11 @@ impl<'m> TryFrom<&'m str> for MatchRule<'m> {
                 }
                 _ => return Err(Error::InvalidMatchRule),
             };
+        }
+        // The specification doesn't allow both in one rule. The builder has the later one replace
+        // the earlier one, so it doesn't report this.
+        if has_path && has_path_namespace {
+            return Err(Error::InvalidMatchRule);
         }
 
         builder.build()

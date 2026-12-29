@@ -196,6 +196,17 @@ fn rule_string_rejects_a_pair_without_a_key_or_a_value() {
 }
 
 #[test]
+fn rule_string_rejects_a_path_along_with_a_path_namespace() {
+    for rule in [
+        "path='/org/zbus',path_namespace='/org/zbus'",
+        "path_namespace='/org/zbus',path='/org/zbus/a'",
+        "path='/a',path_namespace='/a',path='/a'",
+    ] {
+        assert_invalid(rule);
+    }
+}
+
+#[test]
 fn rule_string_reports_the_component_at_fault() {
     // The error is the same, whether the value is borrowed from the rule string or a copy.
     let expected = MemberName::try_from("not a member")
