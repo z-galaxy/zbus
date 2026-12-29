@@ -185,6 +185,9 @@ impl<'a> Builder<'a> {
     /// The to-be-created connection will be a peer-to-peer connection.
     ///
     /// This method is only available when the `p2p` feature is enabled.
+    ///
+    /// If you don't trust the peer, use [`Builder::serve_calls_sequentially`]. See
+    /// [`crate::connection::Builder::p2p`] for the reason.
     #[cfg(feature = "p2p")]
     pub fn p2p(self) -> Self {
         Self(self.0.p2p())
@@ -249,6 +252,14 @@ impl<'a> Builder<'a> {
         P::Error: Into<Error>,
     {
         self.0.serve_at(path, iface).map(Self)
+    }
+
+    /// Set whether method calls are served one at a time, in the order in which they arrive.
+    ///
+    /// This is similar to [`zbus::blocking::ObjectServer::serve_calls_sequentially`], except that
+    /// it applies from the first call on. See there for how to avoid deadlocks.
+    pub fn serve_calls_sequentially(self, sequentially: bool) -> Self {
+        Self(self.0.serve_calls_sequentially(sequentially))
     }
 
     /// Register a well-known name for this connection on the bus.

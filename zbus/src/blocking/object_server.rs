@@ -223,6 +223,14 @@ impl ObjectServer {
         })
     }
 
+    /// Set whether method calls are served one at a time, in the order in which they arrive.
+    ///
+    /// See [`crate::ObjectServer::serve_calls_sequentially`] for the details, and for how to avoid
+    /// deadlocks.
+    pub fn serve_calls_sequentially(&self, sequentially: bool) {
+        self.azync.serve_calls_sequentially(sequentially);
+    }
+
     /// Get a reference to the underlying async ObjectServer.
     pub fn inner(&self) -> &crate::ObjectServer {
         &self.azync

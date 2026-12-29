@@ -9,7 +9,9 @@ use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
 use std::{
     collections::{HashMap, HashSet},
-    mem, vec,
+    mem,
+    sync::atomic::Ordering,
+    vec,
 };
 #[cfg(feature = "tokio")]
 use tokio::net::TcpStream;
@@ -93,6 +95,7 @@ pub struct Builder<'a> {
     p2p: bool,
     internal_executor: bool,
     interfaces: Interfaces<'a>,
+    serve_calls_sequentially: bool,
     names: HashSet<WellKnownName<'a>>,
     auth_mechanism: Option<AuthMechanism>,
     #[cfg(feature = "bus-impl")]
@@ -325,6 +328,15 @@ impl<'a> Builder<'a> {
     /// The to-be-created connection will be a peer-to-peer connection.
     ///
     /// This method is only available when the `p2p` feature is enabled.
+    ///
+    /// # The method calls of the peer
+    ///
+    /// By default, zbus spawns a task for each method call, which keeps the call in memory until
+    /// its reply is sent. zbus doesn't limit the number of these tasks, so the peer decides how
+    /// much memory they need.
+    ///
+    /// If you don't trust the peer, use [`Builder::serve_calls_sequentially`]. zbus then serves one
+    /// call at a time. The calls that come in meanwhile wait in a queue of limited size.
     #[cfg(feature = "p2p")]
     pub fn p2p(mut self) -> Self {
         self.p2p = true;
@@ -417,6 +429,16 @@ impl<'a> Builder<'a> {
         let entry = self.interfaces.entry(path).or_default();
         entry.insert(I::name(), ArcInterface::new(iface));
         Ok(self)
+    }
+
+    /// Set whether method calls are served one at a time, in the order in which they arrive.
+    ///
+    /// This is similar to [`zbus::ObjectServer::serve_calls_sequentially`], except that it applies
+    /// from the first call on. See there for how to avoid deadlocks.
+    pub fn serve_calls_sequentially(mut self, sequentially: bool) -> Self {
+        self.serve_calls_sequentially = sequentially;
+
+        self
     }
 
     /// Register a well-known name for this connection on the bus.
@@ -605,6 +627,9 @@ impl<'a> Builder<'a> {
 
         let mut conn = Connection::new(auth, is_bus_conn, executor, self.method_timeout).await?;
         conn.set_max_queued(self.max_queued.unwrap_or(DEFAULT_MAX_QUEUED));
+        conn.inner
+            .serves_calls_sequentially
+            .store(self.serve_calls_sequentially, Ordering::Relaxed);
 
         if !self.interfaces.is_empty() {
             let object_server = conn.ensure_object_server(false);
@@ -655,6 +680,7 @@ impl<'a> Builder<'a> {
             guid: None,
             internal_executor: true,
             interfaces: HashMap::new(),
+            serve_calls_sequentially: false,
             names: HashSet::new(),
             auth_mechanism: None,
             #[cfg(feature = "bus-impl")]

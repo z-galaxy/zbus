@@ -76,6 +76,10 @@ pub(crate) struct ConnectionInner {
 
     object_server: OnceLock<ObjectServer>,
     object_server_dispatch_task: OnceLock<Task<()>>,
+    /// Whether the object server serves method calls one at a time
+    /// ([`ObjectServer::serve_calls_sequentially`]). This isn't in the `ObjectServer`, as the
+    /// builder can set it for a connection that only gets its object server later.
+    pub(crate) serves_calls_sequentially: AtomicBool,
 
     drop_event: Event,
 
@@ -1128,6 +1132,7 @@ impl Connection {
                 subscriptions,
                 object_server: OnceLock::new(),
                 object_server_dispatch_task: OnceLock::new(),
+                serves_calls_sequentially: AtomicBool::new(false),
                 executor,
                 socket_reader_task: OnceLock::new(),
                 msg_senders,

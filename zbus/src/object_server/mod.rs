@@ -1,6 +1,10 @@
 //! The object server API.
 
-use std::{collections::HashMap, marker::PhantomData, sync::Arc};
+use std::{
+    collections::HashMap,
+    marker::PhantomData,
+    sync::{Arc, atomic::Ordering},
+};
 use tracing::{Instrument, debug, instrument, trace, trace_span};
 
 use zbus_names::InterfaceName;
@@ -320,6 +324,41 @@ impl ObjectServer {
         })
     }
 
+    /// Set whether method calls are served one at a time, in the order in which they arrive.
+    ///
+    /// By default, zbus spawns a task for each call, unless the interface sets `spawn = false` (see
+    /// [`interface`]). So it can serve several calls at the same time.
+    ///
+    /// If `sequentially` is `true`, zbus finishes serving each call before it starts with the next
+    /// one. That includes sending the reply.
+    ///
+    /// This applies to all interfaces, whatever their `spawn` setting. It includes the standard
+    /// ones, such as `org.freedesktop.DBus.Properties`.
+    ///
+    /// This helps with clients that make calls that depend on each other, but don't wait for the
+    /// replies. For example, such a client sets a property, and then calls a method that needs the
+    /// new value.
+    ///
+    /// The calls that zbus is already serving aren't affected.
+    ///
+    /// # Deadlocks
+    ///
+    /// If `sequentially` is `true`, avoid making D-Bus method calls over the same connection from
+    /// your interface methods, property getters and property setters. Such a call may never get its
+    /// reply, for example if its recipient calls one of your methods first.
+    ///
+    /// [`interface`]: crate::interface
+    pub fn serve_calls_sequentially(&self, sequentially: bool) {
+        // The object server can outlive its connection. There are no calls to serve then.
+        let Some(conn) = self.conn.upgrade() else {
+            return;
+        };
+
+        conn.inner
+            .serves_calls_sequentially
+            .store(sequentially, Ordering::Relaxed);
+    }
+
     async fn dispatch_call_to_iface(
         &self,
         iface: Arc<RwLock<dyn Interface>>,
@@ -411,7 +450,10 @@ impl ObjectServer {
             let iface = node.interface_lock(iface_name.as_ref()).ok_or_else(|| {
                 fdo::Error::UnknownInterface(format!("Unknown interface '{iface_name}'"))
             })?;
-            (iface.instance, iface.spawn_tasks_for_methods)
+            let sequentially = &connection.inner.serves_calls_sequentially;
+            let with_spawn = iface.spawn_tasks_for_methods && !sequentially.load(Ordering::Relaxed);
+
+            (iface.instance, with_spawn)
         };
 
         if with_spawn {
@@ -487,3 +529,6 @@ impl From<crate::blocking::ObjectServer> for ObjectServer {
         server.into_inner()
     }
 }
+
+#[cfg(all(test, feature = "p2p"))]
+mod tests;
