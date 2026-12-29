@@ -1,76 +1,96 @@
-# Releases with release-plz, built from the fork at https://github.com/zeenix/release-plz.
+# Publishes the newest version in the changelog of each crate, tags it and creates its GitHub
+# release.
 #
-# - Merging a release PR publishes the packages whose version isn't on crates.io yet, and tags them
-#   and creates their GitHub releases. The merge is told apart from the other pushes to `main` by
-#   the changelogs it changes, which only release PRs do, and by the 🔖 of its commits. Running this
-#   workflow manually on `main` releases too, without either check.
-# - Release PRs are prepared by hand. The name of their branch has to start with `release-plz-`, and
-#   they have to be merged with a merge commit. Only then does release-plz release the last commit
-#   of the PR. Otherwise, it releases the commit that started this workflow. That commit can have
-#   changes in it that were merged after the PR was prepared.
-#
-# release-plz works on GitHub with the token in the `RELEASE_PLZ_TOKEN` secret, which needs write
-# access to the contents of the repository and read access to its pull requests. `GITHUB_TOKEN`
-# won't do, as nothing it does triggers the workflows that run on tags and releases.
-#
-# Packages are published with the crates.io token in the `CARGO_REGISTRY_TOKEN` secret or, if
-# there's none, through crates.io's trusted publishing.
+# - A release PR bumps the versions of the crates that it releases, and adds the sections of these
+#   versions to their changelogs. The merge of the PR starts this workflow.
+# - This workflow releases the last commit of the release PR. So what was merged after the PR was
+#   prepared waits for the next release: the changelogs don't list it. For this, the PR has to be
+#   merged with a merge commit.
+# - GitHub only lets this workflow tag a commit that has the workflow files of `main`. So if these
+#   change, rebase the release PR. If it's merged already, make another one that changes a
+#   changelog. If a crate is published already, create its GitHub release by hand, on the commit in
+#   the crate's `.cargo_vcs_info.json`.
+# - zbus_macros always has the same version as zbus.
+# - If a run fails or is cancelled, re-run it before the next release PR is merged. A run that you
+#   start by hand on `main` releases too. Each run skips what is released already.
+# - crates.io's trusted publishing is set up for a workflow file of this name. So don't rename it.
+#   It can't publish a new crate. So publish the first version of a crate by hand, from the last
+#   commit of the release PR.
 name: Release
 
 on:
   push:
     branches: [main]
-    paths: ["**/CHANGELOG.md"]
+    paths: ["*/CHANGELOG.md"]
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   release:
-    if: >-
-      github.repository == 'z-galaxy/zbus' && github.ref == 'refs/heads/main' &&
-      (github.event_name == 'workflow_dispatch' ||
-      contains(join(github.event.commits.*.message), '🔖'))
+    if: github.repository == 'z-galaxy/zbus' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      # To start the deployment of the book.
+      actions: write
+      # To create tags and GitHub releases.
+      contents: write
       # For crates.io's trusted publishing.
       id-token: write
-    concurrency: release-plz-release
+    concurrency: release
     steps:
-      - name: Check the token
-        env:
-          GIT_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
-        run: |
-          if [ -z "$GIT_TOKEN" ]; then
-            echo "::error::The RELEASE_PLZ_TOKEN secret isn't set."
-            exit 1
-          fi
       - uses: actions/checkout@v7
         with:
+          # Without this, `origin/main` would be the pushed commit, even in a later re-run.
+          ref: main
           fetch-depth: 0
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      # The latest revision of the fork, which the build of release-plz is cached for.
-      - name: Look up the revision of release-plz
-        id: release-plz
+      - name: Check out the release commit
         run: |
-          rev=$(git ls-remote --exit-code https://github.com/zeenix/release-plz refs/heads/main)
-          echo "rev=${rev%%[[:space:]]*}" >> "$GITHUB_OUTPUT"
-      - name: Install release-plz
-        uses: taiki-e/cache-cargo-install-action@v3
-        with:
-          tool: release-plz
-          git: https://github.com/zeenix/release-plz
-          rev: ${{ steps.release-plz.outputs.rev }}
-      - name: Release
+          merge=$(git log -1 --first-parent --format=%H "$GITHUB_SHA" -- */CHANGELOG.md)
+          # The last commit of the release PR. After a squash, there's only the commit on `main`.
+          git checkout "$merge^2" || git checkout "$merge"
+      - name: Log in to crates.io
+        id: crates-io
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish the crates
         env:
-          GIT_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
-          CRATES_IO_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io.outputs.token }}
         run: |
-          # Even set to an empty string, `CARGO_REGISTRY_TOKEN` rules out trusted publishing.
-          if [ -n "$CRATES_IO_TOKEN" ]; then
-            export CARGO_REGISTRY_TOKEN="$CRATES_IO_TOKEN"
+          new=()
+          for changelog in */CHANGELOG.md; do
+            crate=$(dirname "$changelog")
+            version=$(awk '/^## / && !/Unreleased/ { print $2; exit }' "$changelog")
+            # cargo also takes an incomplete version, such as `0.3`. The next step doesn't.
+            [[ $version == *.*.* ]]
+            # The index of crates.io also has the yanked versions. `cargo info` doesn't find these.
+            index=$(curl -fsSL "https://index.crates.io/${crate:0:2}/${crate:2:2}/$crate")
+            grep -oF "\"vers\":\"$version\"" <<< "$index" || new+=(--package "$crate@$version")
+          done
+          if [ ${#new[@]} -gt 0 ]; then
+            # The commit can only be tagged if it has the workflow files of `main`: see above.
+            git diff --exit-code --stat origin/main -- .github/workflows
+            cargo publish --locked "${new[@]}"
           fi
-          release-plz release
+      - name: Create the tags and the GitHub releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for changelog in */CHANGELOG.md; do
+            crate=$(dirname "$changelog")
+            version=$(awk '/^## / && !/Unreleased/ { print $2; exit }' "$changelog")
+            tag=$crate-$version
+            if gh release view "$tag"; then
+              continue
+            fi
+            # The commit of the published crate. After a failed run, `HEAD` can be a later one.
+            commit=$(curl -fsSL "https://static.crates.io/crates/$crate/$version/download" |
+              tar -xzOf - "$crate-$version/.cargo_vcs_info.json" | jq -er .git.sha1)
+            # Keep the release of zbus as GitHub's latest one, whichever is created last.
+            if [ "$crate" = zbus ]; then latest=true; else latest=false; fi
+            gh release create "$tag" --target "$commit" --latest="$latest" --title "$tag" \
+              --notes "$(awk '/^## / && !/Unreleased/ { n++; next } n == 1' "$changelog")"
+            # GitHub starts no workflow for a tag that a workflow creates. If this fails, start it
+            # by hand: a re-run skips it.
+            if $latest; then gh workflow run deploy.yml --ref "$tag"; fi
+          done

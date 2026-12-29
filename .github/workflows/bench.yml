@@ -115,7 +115,6 @@ jobs:
             ^[^/]+/tests/
             ^zbus/(examples|fuzz)/
             ^zbus_xml(gen)?/
-            ^release-plz\.toml$
             ^\.(codespellrc|commitlintrc\.mjs|editorconfig|gitignore|mailmap)$
         run: |
           case "$GITHUB_EVENT_NAME" in
