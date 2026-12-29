@@ -241,6 +241,11 @@ impl<'m> Builder<'m> {
     ///
     /// An invalid path, or an attempt to append a path argument after index 63, is reported by
     /// [`Builder::build`].
+    #[deprecated(
+        since = "6.11.0",
+        note = "Use `Builder::add_path_arg`, which takes any string. This will be removed in \
+                zbus 7."
+    )]
     pub fn add_arg_path<P>(self, arg_path: P) -> Self
     where
         P: TryInto<ObjectPath<'m>>,
@@ -248,6 +253,7 @@ impl<'m> Builder<'m> {
     {
         let idx = next_index(&self.rule.path_args);
 
+        #[allow(deprecated)]
         self.arg_path(idx, arg_path)
     }
 
@@ -256,6 +262,10 @@ impl<'m> Builder<'m> {
     /// This replaces any path argument previously added at `idx`.
     ///
     /// An invalid path, or an `idx` of 64 or greater, is reported by [`Builder::build`].
+    #[deprecated(
+        since = "6.11.0",
+        note = "Use `Builder::path_arg`, which takes any string. This will be removed in zbus 7."
+    )]
     pub fn arg_path<P>(mut self, idx: u8, arg_path: P) -> Self
     where
         P: TryInto<ObjectPath<'m>>,
@@ -411,7 +421,7 @@ mod tests {
             .path("/org/zbus")
             .destination(":1.11")
             .add_arg("org.zbus")
-            .add_arg_path("/org/zbus/Arg")
+            .add_path_arg("/org/zbus/Arg")
             .arg0ns("org.zbus")
             .build()
             .unwrap();
@@ -485,6 +495,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn arg_path_only_deals_with_valid_object_paths() {
         let rule = MatchRule::builder()
             .add_arg_path("/a")

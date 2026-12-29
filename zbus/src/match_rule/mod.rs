@@ -65,7 +65,7 @@ pub use builder::Builder;
 ///     .sender("org.zbus")
 ///     .interface("org.freedesktop.DBus.ObjectManager")
 ///     .member("InterfacesAdded")
-///     .arg_path(0, "/org/zbus/NewPath")
+///     .path_arg(0, "/org/zbus/NewPath")
 ///     .build()?;
 /// let rule_str = rule.to_string();
 /// assert_eq!(
@@ -101,7 +101,7 @@ pub struct MatchRule<'m> {
     pub(crate) destination: Option<UniqueName<'m>>,
     pub(crate) args: Vec<(u8, Str<'m>)>,
     pub(crate) path_args: Vec<(u8, Str<'m>)>,
-    /// Those of `path_args` that are valid object paths.
+    /// Those of `path_args` that are valid object paths, for the deprecated `arg_paths`.
     pub(crate) arg_paths: Vec<(u8, ObjectPath<'m>)>,
     pub(crate) arg0ns: Option<Str<'m>>,
     pub(crate) eavesdrop: bool,
@@ -159,6 +159,11 @@ impl<'m> MatchRule<'m> {
     /// The path arguments that are valid object paths.
     ///
     /// This leaves out the others. [`MatchRule::path_args`] has them all.
+    #[deprecated(
+        since = "6.11.0",
+        note = "Use `MatchRule::path_args`, which also has the path arguments that are not valid \
+                object paths. This will be removed in zbus 7."
+    )]
     pub fn arg_paths(&self) -> &[(u8, ObjectPath<'_>)] {
         self.arg_paths.as_ref()
     }
