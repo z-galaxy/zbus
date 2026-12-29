@@ -1,4 +1,5 @@
 use std::{
+    io::ErrorKind,
     iter,
     num::NonZeroUsize,
     os::unix::net::UnixStream,
@@ -21,14 +22,14 @@ use crate::{
     connection::{
         Builder,
         socket::{Channel, ReadHalf},
-        test_utils::{BIG_CAP, CAP, ping, to_a_bus_over_a_half_of_your_own},
+        test_utils::{BIG_CAP, CAP, big_signal, ping, to_a_bus_over_a_half_of_your_own},
     },
     fdo::{ReleaseNameReply, RequestNameFlags, RequestNameReply},
     message::Sequence,
     names::WellKnownName,
     runtime::{
         Runtime,
-        io::{Reader, UnixOps, registered},
+        io::{Reader, UnixOps, registered, tests::stuck},
         test_runtime::under_every_runtime,
     },
 };
@@ -81,6 +82,27 @@ fn a_release_that_fails_midway_lets_go_of_the_name() {
         conn.flush().await.unwrap();
 
         assert_released(&runtime, &conn, bus, &name).await;
+    });
+}
+
+/// A close of a connection doesn't wait for a release of a name that waits for a bus that doesn't
+/// read. It ends the release.
+#[test]
+#[timeout(15000)]
+fn a_close_ends_a_release_that_waits_for_the_bus() {
+    under_every_runtime(|runtime| async move {
+        let (conn, bus, _) = to_a_bus_over_a_half_of_your_own(&runtime, Some(BIG_CAP), None).await;
+        let name = owned(&conn).await;
+        // The release has to write the rest of this message first.
+        stuck(&runtime, pin!(conn.send(&big_signal())), &bus).await;
+
+        let (released, closed) = join(conn.release_name(&name), conn.clone().close()).await;
+
+        closed.unwrap();
+        let Err(Error::InputOutput(e)) = &released else {
+            panic!("the close didn't end the release: {released:?}");
+        };
+        assert_eq!(e.kind(), ErrorKind::NotConnected, "{e}");
     });
 }
 

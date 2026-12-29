@@ -215,13 +215,16 @@ impl Connection {
             // back in the queue of, on a request that asks not to queue, or gives it the name,
             // which the next replacement then takes from it for good: either way, the name goes as
             // the call goes out, as for a release (`Connection::release_name`).
-            let mut write = self.lock_for_send().await;
-            self.inner
-                .registered_names
-                .lock()
-                .await
-                .remove(well_known_name.as_str());
-            write.send_message(&request).await?;
+            self.write_until_closing(async |half| {
+                self.inner
+                    .registered_names
+                    .lock()
+                    .await
+                    .remove(well_known_name.as_str());
+
+                half.send_message(&request).await
+            })
+            .await?;
         } else {
             // Any other request of a name that the bus put the connection back in the queue of
             // leaves the name as it is until the answer comes in, as the bus keeps the connection
@@ -296,9 +299,12 @@ impl Connection {
             // for a flush, leaves the rest of the call for the next send or flush to write. Where
             // it wrote nothing of the call, the bus still has the name that the connection let go
             // of, and a request of the name gets it back.
-            let mut write = self.lock_for_send().await;
-            names.lock().await.remove(&well_known_name);
-            write.send_message(&release).await?;
+            self.write_until_closing(async |half| {
+                names.lock().await.remove(&well_known_name);
+
+                half.send_message(&release).await
+            })
+            .await?;
         }
 
         self.wait_for_reply(releasing)

@@ -192,8 +192,8 @@
 //!   the object server that the connection that goes on is built with, which answers them through
 //!   the interfaces that `Builder::serve_at` adds. It takes the method calls one after the other,
 //!   waits for the method of a call before it takes the next one where the interface says so
-//!   (`spawn = false`), and takes none from when the hand-over starts, so there can be calls that
-//!   it didn't take.
+//!   (`spawn = false`) or it serves calls sequentially (`Builder::serve_calls_sequentially`), and
+//!   takes none from when the hand-over starts, so there can be calls that it didn't take.
 //! * Everything else gets each message that the connection read until it stopped, and none of those
 //!   is handed over for it. The streams of the connection, those of its proxies included, yield
 //!   what was queued for them, and then end. The signals for their match rules that come in after
@@ -446,10 +446,11 @@ impl Connection {
     /// The object server takes the method calls that the connection reads one after the other, in
     /// the order that they came in. A call is under way from then until it is answered: until its
     /// reply is sent, or, if it expects none, until its method returned. The object server runs
-    /// the methods of an interface that says `spawn = false` (see `#[interface]`) itself, so it
-    /// only takes the call after such a call once it is done with that one. It hands every other
-    /// call to a task of its own, and goes on to the next one, so any number of those can be under
-    /// way at once.
+    /// the methods of an interface that says `spawn = false` (see `#[interface]`) itself, and all
+    /// methods if it serves calls sequentially (`Builder::serve_calls_sequentially`). It only
+    /// takes the call after such a call once it is done with that one. It hands every other call to
+    /// a task of its own, and goes on to the next one, so any number of those can be under way at
+    /// once.
     ///
     /// The hand-over waits for those calls, so that each is answered as at any other time: the
     /// connection reads on meanwhile, for the replies to the calls that their methods make to come
@@ -920,16 +921,17 @@ impl Connection {
     /// hand-over of this connection is prepared, which leaves the rest for the hand-over.
     ///
     /// The task holds the write half of the connection, and the connection holds the task, so
-    /// that the drop of the connection ends the write, as a close does
-    /// ([`Connection::stop_writing_left`]).
+    /// that the drop of the connection ends the write. A close of the connection ends it too.
     pub(super) fn write_left(&self) {
         if self.unwritten_len() == 0 {
             return;
         }
+        let status = self.inner.socket_status.clone();
         let socket_write = self.inner.socket_write.clone();
         let writing = async move {
             let mut write = socket_write.lock().await;
-            if let Err(e) = write.write_left().await {
+            let writing = pin!(write.write_left());
+            if let Some(Err(e)) = status.closing.run_until_raised(writing).await {
                 debug!("Failed to write what the connection that was handed over left: {e}");
             }
         };
@@ -938,26 +940,8 @@ impl Connection {
             .inner
             .runtime
             .spawn(task_name, writing.instrument(trace_span!("write_left")));
-        *self
-            .inner
-            .writing_left
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(task);
-    }
-
-    /// Cancel the task that finishes the writes left by the previous connection
-    /// ([`Connection::write_left`]), if there is one. The task then releases the write half.
-    ///
-    /// This doesn't discard what is still left to write. The close of the socket does, or the drop
-    /// of the connection.
-    pub(super) fn stop_writing_left(&self) {
-        // This drops the task as it returns, once the lock of its slot is released.
-        let _task = self
-            .inner
-            .writing_left
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        // This is called once, as the connection is built.
+        let _ = self.inner.writing_left.set(task);
     }
 
     /// Request each of `names` with `flags`, for a connection that a build connects afresh in place
@@ -2522,7 +2506,7 @@ mod tests {
             names::{NameSignals, NameStatus, RegisteredName},
             socket::{BoxedSplit, Channel, ReadHalf, RecvmsgResult, Split, WriteHalf},
             socket_write::Unwritten,
-            test_utils::ping,
+            test_utils::{big_signal, ping},
         },
         fdo::{ReleaseNameReply, RequestNameFlags, RequestNameReply},
         message::{Flags, Sequence, Type, header::next_serial},
@@ -8134,13 +8118,6 @@ mod tests {
         msgs.iter()
             .map(|msg| msg.header().member().unwrap().to_string())
             .collect()
-    }
-
-    /// A signal longer than the buffer of a socket holds.
-    fn big_signal() -> Message {
-        Message::signal(PATH, INTERFACE, "Big")
-            .build(&vec![0u8; 1024 * 1024])
-            .unwrap()
     }
 
     /// Poll `first`, a hand-over of `conn`, until the connection stopped reading and the task of

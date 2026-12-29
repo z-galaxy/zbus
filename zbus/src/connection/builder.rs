@@ -1,7 +1,7 @@
-#[cfg(feature = "service")]
-use std::collections::HashMap;
 #[cfg(all(target_os = "linux", feature = "handover"))]
 use std::os::fd::OwnedFd;
+#[cfg(feature = "service")]
+use std::{collections::HashMap, sync::atomic::Ordering};
 use std::{collections::HashSet, mem, num::NonZeroUsize, vec};
 #[cfg(all(target_os = "linux", feature = "handover"))]
 use std::{fmt, num::NonZeroU32};
@@ -101,6 +101,8 @@ pub struct Builder<'a> {
     p2p: bool,
     #[cfg(feature = "service")]
     interfaces: Interfaces<'a>,
+    #[cfg(feature = "service")]
+    serve_calls_sequentially: bool,
     names: HashSet<WellKnownName<'a>>,
     auth_mechanism: Option<AuthMechanism>,
     #[cfg(feature = "bus-impl")]
@@ -506,6 +508,16 @@ impl<'a> Builder<'a> {
     /// The to-be-created connection will be a peer-to-peer connection.
     ///
     /// This method is only available when the `p2p` feature is enabled.
+    ///
+    /// # The method calls of the peer
+    ///
+    /// By default, zbus spawns a task for each method call, which keeps the call in memory until
+    /// its reply is sent. zbus doesn't limit the number of these tasks, so the peer decides how
+    /// much memory they need.
+    ///
+    /// If you don't trust the peer, use `Builder::serve_calls_sequentially` (requires the `service`
+    /// feature). zbus then serves one call at a time. The calls that come in meanwhile wait in a
+    /// queue of limited size.
     #[cfg(feature = "p2p")]
     pub fn p2p(mut self) -> Self {
         self.p2p = true;
@@ -624,6 +636,17 @@ impl<'a> Builder<'a> {
         P::Error: Into<Error>,
     {
         self.serve(path, I::name(), ArcInterface::new_fallback(iface))
+    }
+
+    /// Set whether method calls are served one at a time, in the order in which they arrive.
+    ///
+    /// This is similar to [`zbus::ObjectServer::serve_calls_sequentially`], except that it applies
+    /// from the first call on. See there for how to avoid deadlocks.
+    #[cfg(feature = "service")]
+    pub fn serve_calls_sequentially(mut self, sequentially: bool) -> Self {
+        self.serve_calls_sequentially = sequentially;
+
+        self
     }
 
     /// Register a well-known name for this connection on the bus.
@@ -1006,6 +1029,10 @@ impl<'a> Builder<'a> {
             conn.take_over_names(held_names).await?;
         }
         conn.set_max_queued(self.max_queued.unwrap_or(DEFAULT_MAX_QUEUED));
+        #[cfg(feature = "service")]
+        conn.inner
+            .serves_calls_sequentially
+            .store(self.serve_calls_sequentially, Ordering::Relaxed);
 
         #[cfg(feature = "service")]
         if !self.interfaces.is_empty() {
@@ -1041,7 +1068,6 @@ impl<'a> Builder<'a> {
         // caller cannot miss early messages due to a race with the reader task.
         let msg_receiver = activate_msg_stream.then(|| conn.inner.msg_receiver.activate_cloned());
 
-        // Before the reader starts, as the reader cancels this task before it closes the socket.
         #[cfg(all(target_os = "linux", feature = "handover"))]
         if settled == Some(Settled::TakesOver) {
             conn.write_left();
@@ -1106,6 +1132,8 @@ impl<'a> Builder<'a> {
             guid: None,
             #[cfg(feature = "service")]
             interfaces: HashMap::new(),
+            #[cfg(feature = "service")]
+            serve_calls_sequentially: false,
             names: HashSet::new(),
             auth_mechanism: None,
             #[cfg(feature = "bus-impl")]

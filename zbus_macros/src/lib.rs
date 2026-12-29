@@ -227,6 +227,10 @@ pub fn proxy(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///     However, care must be taken to avoid making D-Bus method calls from within your interface
 ///     methods when this setting is false, as it may lead to deadlocks under certain conditions.
 ///
+///     This setting doesn't cover the standard interfaces, such as
+///     `org.freedesktop.DBus.Properties`. To have the calls of all interfaces handled in order, use
+///     [`ObjectServer::serve_calls_sequentially`].
+///
 /// * `proxy` - If specified, a proxy type will also be generated for the interface. This attribute
 ///   supports all the `proxy` macro-specific sub-attributes (e.g `async_name`). The common
 ///   sub-attributes (e.g `name`) are automatically forwarded to the `proxy` macro. If the `proxy`
@@ -391,6 +395,7 @@ pub fn proxy(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// See also [`ObjectServer`] documentation to learn how to export an interface over a `Connection`.
 ///
 /// [`ObjectServer`]: https://docs.rs/zbus/latest/zbus/object_server/struct.ObjectServer.html
+/// [`ObjectServer::serve_calls_sequentially`]: https://docs.rs/zbus/latest/zbus/object_server/struct.ObjectServer.html#method.serve_calls_sequentially
 /// [`ObjectServer::with`]: https://docs.rs/zbus/latest/zbus/object_server/struct.ObjectServer.html#method.with
 /// [`Connection`]: https://docs.rs/zbus/latest/zbus/connection/struct.Connection.html
 /// [`Connection::emit_signal()`]: https://docs.rs/zbus/latest/zbus/connection/struct.Connection.html#method.emit_signal

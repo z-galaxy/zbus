@@ -2,22 +2,22 @@
 
 #[cfg(all(target_os = "linux", feature = "handover"))]
 use std::collections::VecDeque;
-#[cfg(all(target_os = "linux", feature = "handover"))]
-use std::mem;
 #[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd};
 use std::{
     fmt,
-    future::poll_fn,
+    future::{Future, poll_fn},
     io::{self, IoSlice},
+    mem,
+    pin::Pin,
     slice,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
 };
-#[cfg(all(target_os = "linux", feature = "handover"))]
-use std::{future::Future, pin::Pin, sync::atomic::AtomicBool};
 
-#[cfg(all(target_os = "linux", feature = "handover"))]
 use zruntime::sync::{Event, EventListener};
 
 #[cfg(all(target_os = "linux", feature = "handover"))]
@@ -34,7 +34,10 @@ use crate::{
     connection::socket::{WriteHalf, Writes},
     fdo::ConnectionCredentials,
     log::trace,
-    runtime::io::{PollSend, Progress, poll_write, write_message, write_messages},
+    runtime::{
+        io::{PollSend, Progress, poll_write, write_message, write_messages},
+        locks::Mutex,
+    },
     wire::serialized::Data,
 };
 
@@ -349,36 +352,75 @@ impl SocketWrite {
     }
 }
 
-/// Whether a hand-over of a connection is prepared ([`Connection::prepare_hand_over`]), which has
-/// its sends stop, rather than wait for the socket, from then on for good.
+/// Close the socket of the connection that `write` and `status` belong to, as
+/// [`SocketWrite::close`] does.
 ///
-/// [`Connection::prepare_hand_over`]: super::Connection::prepare_hand_over
-#[cfg(all(target_os = "linux", feature = "handover"))]
+/// A write that waits for the socket holds the lock for as long as the peer doesn't read. So it has
+/// to give up first. If the result is dropped before it has the lock, the socket stays open.
+pub(super) async fn close(write: &Mutex<SocketWrite>, status: &SocketStatus) -> io::Result<()> {
+    let mut write = {
+        let _closing = status.closing.raise();
+
+        write.lock().await
+    };
+
+    write.close().await
+}
+
+/// Wakes a pending write when the connection starts closing or prepares for a hand-over.
 #[derive(Debug, Default)]
-pub(super) struct Prepared {
-    is_set: AtomicBool,
-    /// Notified as the hand-over is prepared, for a send that waits for the socket to stop.
+pub(super) struct Flag {
+    /// How many keep the flag raised.
+    raised: AtomicUsize,
     event: Event,
 }
 
-#[cfg(all(target_os = "linux", feature = "handover"))]
-impl Prepared {
-    /// Note that the hand-over is prepared, for good, and wake the send that waits for the socket,
-    /// if any.
-    pub(super) fn set(&self) {
-        if !self.is_set.swap(true, Ordering::AcqRel) {
-            self.event.notify(usize::MAX);
-        }
+impl Flag {
+    /// Raise the flag permanently, and wake all that look out for it.
+    pub(super) fn raise_permanently(&self) {
+        mem::forget(self.raise());
     }
 
-    /// Whether the hand-over is prepared.
-    fn is_set(&self) -> bool {
-        self.is_set.load(Ordering::Acquire)
+    /// Run `future`, but give it up if the flag is raised while it's pending. The result is `None`
+    /// then.
+    pub(super) async fn run_until_raised<F>(&self, mut future: Pin<&mut F>) -> Option<F::Output>
+    where
+        F: Future,
+    {
+        let mut listener = None;
+
+        poll_fn(|cx| match future.as_mut().poll(cx) {
+            Poll::Pending if self.is_raised(&mut listener, cx) => Poll::Ready(None),
+            polled => polled.map(Some),
+        })
+        .await
     }
 
-    /// A listener notified once the hand-over is prepared, unless it is already.
-    fn listen(&self) -> EventListener {
-        self.event.listen()
+    /// Raise the flag until the result is dropped, and wake all that look out for it.
+    fn raise(&self) -> Raised<'_> {
+        self.raised.fetch_add(1, Ordering::AcqRel);
+        self.event.notify(usize::MAX);
+
+        Raised(self)
+    }
+
+    /// Whether the flag is raised, or was since the first call with this `listener`, which is
+    /// `None` then. If neither, the task of `cx` is woken once the flag is raised.
+    fn is_raised(&self, listener: &mut Option<EventListener>, cx: &mut Context<'_>) -> bool {
+        // The listener comes before the look at the flag, so that no raise goes unnoticed: either
+        // the look finds it, or it notifies the listener.
+        let listener = listener.get_or_insert_with(|| self.event.listen());
+
+        self.raised.load(Ordering::Acquire) > 0 || Pin::new(listener).poll(cx).is_ready()
+    }
+}
+
+/// Keeps a [`Flag`] raised.
+struct Raised<'f>(&'f Flag);
+
+impl Drop for Raised<'_> {
+    fn drop(&mut self) {
+        self.0.raised.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -941,12 +983,7 @@ impl Rest {
     /// for the socket. Until it is, the task of `cx` is woken once it is.
     #[cfg(all(target_os = "linux", feature = "handover"))]
     fn prepared(&mut self, cx: &mut Context<'_>) -> bool {
-        // Armed before the flag is first looked at, so that a hand-over prepared from then on is
-        // seen, by the flag or through the listener.
-        let prepared = &self.status.prepared;
-        let listener = self.listener.get_or_insert_with(|| prepared.listen());
-
-        prepared.is_set() || Pin::new(listener).poll(cx).is_ready()
+        self.status.prepared.is_raised(&mut self.listener, cx)
     }
 
     /// Note how many bytes are left, for `Connection::unwritten_len` to read.
@@ -1006,7 +1043,7 @@ fn handed_over() -> io::Error {
 }
 
 /// The error of what a connection that was closed can no longer do.
-fn closed() -> io::Error {
+pub(super) fn closed() -> io::Error {
     io::Error::new(io::ErrorKind::NotConnected, "the connection was closed")
 }
 
@@ -1060,7 +1097,7 @@ mod tests {
         connection::{
             Builder,
             socket::{Channel, ReadHalf, Socket, Split, WriteHalf},
-            test_utils::{BIG_CAP, CAP, over_a_half_of_your_own},
+            test_utils::{BIG_CAP, CAP, big_signal, over_a_half_of_your_own},
         },
         runtime::{
             IoSource, Runtime,
@@ -1214,6 +1251,101 @@ mod tests {
                 received.len() < big.data().len(),
                 "the peer got the whole message"
             );
+        });
+    }
+
+    /// A close of a connection doesn't wait for a send that waits for a peer that doesn't read. It
+    /// ends that send, and all that waits for that send. The peer gets the part of the message that
+    /// the socket took, then the end of the connection.
+    #[test]
+    #[timeout(15000)]
+    fn a_close_ends_the_sends_that_wait_for_the_peer() {
+        under_every_runtime(|runtime| async move {
+            let (conn, peer, _) = over_a_half_of_your_own(&runtime, Some(BIG_CAP), None).await;
+
+            for (conn, peer) in [served(&runtime).await, (conn, peer)] {
+                let (big, next) = (big_signal(), [signal(1), signal(2)]);
+                let mut sending = pin!(conn.send(&big));
+                stuck(&runtime, sending.as_mut(), &peer).await;
+
+                let (sent, sent_next, flushed, closed) = futures_util::join!(
+                    sending,
+                    conn.send_all(&next),
+                    conn.flush(),
+                    conn.clone().close(),
+                );
+
+                closed.unwrap();
+                for ended in [sent, sent_next, flushed] {
+                    let Err(Error::InputOutput(e)) = &ended else {
+                        panic!("the close didn't end what waits for the peer: {ended:?}");
+                    };
+                    assert_eq!(e.kind(), ErrorKind::NotConnected, "{e}");
+                }
+                let mut received = vec![];
+                (&peer).read_to_end(&mut received).unwrap();
+                assert!(
+                    received.len() < big.data().len(),
+                    "the peer got the whole message"
+                );
+            }
+        });
+    }
+
+    /// A send that waits for the peer as the connection is closed tries the socket once more. So it
+    /// succeeds if the peer has made room meanwhile.
+    #[test]
+    #[timeout(15000)]
+    fn a_close_spares_a_send_that_no_longer_has_to_wait() {
+        under_every_runtime(|runtime| async move {
+            let (ours, theirs) = Channel::pair();
+            let conn = Builder::authenticated_socket(ours, Guid::generate())
+                .on_runtime(&runtime)
+                .p2p()
+                .build()
+                .await
+                .unwrap();
+            let (mut peer, _sends_nothing) = Socket::split(theirs).take();
+            let msg = signal(1);
+            // Signals until the channel takes no more, the last of which waits for room.
+            let sending = loop {
+                let mut sending = Box::pin(conn.send(&msg));
+                match poll_once(sending.as_mut()).await {
+                    Some(sent) => sent.unwrap(),
+                    None => break sending,
+                }
+            };
+            let mut closing = pin!(conn.clone().close());
+            assert!(poll_once(closing.as_mut()).await.is_none());
+
+            let received = peer.receive_message(1, &mut vec![], &mut vec![]).await;
+
+            received.unwrap();
+            sending.await.unwrap();
+            closing.await.unwrap();
+        });
+    }
+
+    /// A close whose future is dropped as it waits for its turn leaves the connection open. A send
+    /// after it still waits for the peer.
+    #[test]
+    #[timeout(15000)]
+    fn a_dropped_close_leaves_the_connection_open() {
+        under_every_runtime(|runtime| async move {
+            let (conn, peer) = served(&runtime).await;
+            let big = big_signal();
+            {
+                let _write = conn.inner.socket_write.lock().await;
+                let closed = poll_once(pin!(conn.clone().close())).await;
+                assert!(closed.is_none(), "the close didn't wait: {closed:?}");
+            }
+
+            let mut sending = pin!(conn.send(&big));
+            stuck(&runtime, sending.as_mut(), &peer).await;
+            let reading = read_in_the_background(&peer, big.data().len());
+
+            sending.await.unwrap();
+            assert_eq!(reading.join().unwrap(), big.data()[..]);
         });
     }
 
@@ -2145,10 +2277,11 @@ mod tests {
             closed: AtomicBool::new(false),
             closed_event: Event::new(),
             unwritten: AtomicUsize::new(0),
+            closing: Default::default(),
             stop: StopStatus::new(),
             prepared: Default::default(),
         });
-        status.prepared.set();
+        status.prepared.raise_permanently();
 
         status
     }
@@ -2330,13 +2463,6 @@ mod tests {
     /// A signal that carries `n`.
     fn signal(n: u32) -> Message {
         Message::signal(PATH, INTERFACE, "Test").build(&n).unwrap()
-    }
-
-    /// A signal longer than the buffer of a socket holds.
-    fn big_signal() -> Message {
-        Message::signal(PATH, INTERFACE, "Big")
-            .build(&vec![0u8; 1024 * 1024])
-            .unwrap()
     }
 
     /// How many bytes the first send of a `FailingMidway` takes.
