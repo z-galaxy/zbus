@@ -580,20 +580,15 @@ impl<'m> TryFrom<&'m str> for MatchRule<'m> {
                 }
                 "destination" => builder.destination(UniqueName::try_from(value)?),
                 "arg0namespace" => builder.arg0ns(builder::validate_arg0ns(value.into())?),
-                key if key.starts_with("arg") => {
-                    if let Some(trailing_idx) = key.find("path") {
-                        let idx = key[3..trailing_idx]
-                            .parse::<u8>()
-                            .map_err(|_| Error::InvalidMatchRule)?;
-                        builder.path_arg(idx, value)
-                    } else {
-                        let idx = key[3..]
-                            .parse::<u8>()
-                            .map_err(|_| Error::InvalidMatchRule)?;
-                        builder.arg(idx, value)
+                _ => {
+                    let Some(arg) = key.strip_prefix("arg") else {
+                        return Err(Error::InvalidMatchRule);
+                    };
+                    match arg.strip_suffix("path") {
+                        Some(idx) => builder.path_arg(parse_arg_idx(idx)?, value),
+                        None => builder.arg(parse_arg_idx(arg)?, value),
                     }
                 }
-                _ => return Err(Error::InvalidMatchRule),
             };
         }
         // The specification doesn't allow both in one rule. The builder has the later one replace
@@ -736,6 +731,16 @@ fn push<'a>(value: &mut Cow<'a, str>, piece: &'a str, capacity: usize) {
 /// takes the form feed.
 fn is_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r')
+}
+
+/// Parse the index in an `argN` or `argNpath` key.
+fn parse_arg_idx(idx: &str) -> Result<u8> {
+    // `parse` accepts a sign before the digits.
+    if idx.starts_with('+') {
+        return Err(Error::InvalidMatchRule);
+    }
+
+    idx.parse().map_err(|_| Error::InvalidMatchRule)
 }
 
 impl<'de: 'm, 'm> Deserialize<'de> for MatchRule<'m> {

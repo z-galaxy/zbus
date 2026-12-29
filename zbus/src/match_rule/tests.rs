@@ -196,6 +196,32 @@ fn rule_string_rejects_a_pair_without_a_key_or_a_value() {
 }
 
 #[test]
+fn rule_string_rejects_an_invalid_argument_key() {
+    for key in [
+        "arg",
+        "argpath",
+        "argument",
+        "arg0foo",
+        "arg0pathfoo",
+        "arg0path0",
+        "arg0pathpath",
+        "arg1namespace",
+        "arg+1",
+        "arg+1path",
+        "arg-1",
+        "arg64",
+        "arg64path",
+        "arg256",
+    ] {
+        assert_invalid(&format!("{key}='/a'"));
+    }
+
+    let rule = MatchRule::try_from("arg0=a,arg63=b,arg0path=c,arg63path=d").unwrap();
+    assert_eq!(args(&rule), [(0, "a"), (63, "b")]);
+    assert_eq!(rule.path_args(), [(0, "c".into()), (63, "d".into())]);
+}
+
+#[test]
 fn rule_string_rejects_a_path_along_with_a_path_namespace() {
     for rule in [
         "path='/org/zbus',path_namespace='/org/zbus'",
