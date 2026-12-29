@@ -83,6 +83,7 @@ pub struct Message {
     pub(super) inner: Arc<Inner>,
 }
 
+#[derive(Clone)]
 pub(super) struct Inner {
     pub(crate) primary_header: PrimaryHeader,
     /// The fields of the header, as found in `bytes`, once they've been looked for.
@@ -347,25 +348,11 @@ impl Message {
     #[cfg(feature = "comms")]
     pub(crate) fn at_position(mut self, recv_seq: u64) -> Self {
         let recv_seq = Sequence { recv_seq };
-        if self.inner.recv_seq == recv_seq {
-            return self;
+        if self.inner.recv_seq != recv_seq {
+            Arc::make_mut(&mut self.inner).recv_seq = recv_seq;
         }
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            inner.recv_seq = recv_seq;
 
-            return self;
-        }
-        let inner = &self.inner;
-
-        Self {
-            inner: Arc::new(Inner {
-                primary_header: inner.primary_header.clone(),
-                quick_fields: inner.quick_fields.clone(),
-                bytes: inner.bytes.clone(),
-                body_offset: inner.body_offset,
-                recv_seq,
-            }),
-        }
+        self
     }
 
     /// The primary header of the message.
