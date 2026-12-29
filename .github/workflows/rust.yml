@@ -524,9 +524,9 @@ jobs:
           # The action keys its cache of the released API by job, and not by target.
           prefix-key: ${{ matrix.target }}
           # Only a breaking change fails the check. The version in the manifests is that of the
-          # latest release until release-plz bumps it, and the action would take that for a patch
-          # release, failing changes that need a minor one, such as a deprecation. The work towards
-          # a major release sets `major` here instead.
+          # latest release until the next release bumps it, and the action would take that for a
+          # patch release, failing changes that need a minor one, such as a deprecation. The work
+          # towards a major release sets `major` here instead.
           release-type: minor
           # cargo-semver-checks 0.52.0, the first release that checks proc-macro crates, fails to
           # find the rustdoc of one that it builds for a target
