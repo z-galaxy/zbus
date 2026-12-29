@@ -65,7 +65,7 @@ pub use builder::Builder;
 ///     .sender("org.zbus")
 ///     .interface("org.freedesktop.DBus.ObjectManager")
 ///     .member("InterfacesAdded")
-///     .arg_path(0, "/org/zbus/NewPath")
+///     .path_arg(0, "/org/zbus/NewPath")
 ///     .build()?;
 /// let rule_str = rule.to_string();
 /// assert_eq!(
@@ -100,6 +100,8 @@ pub struct MatchRule<'m> {
     pub(crate) path_spec: Option<PathSpec<'m>>,
     pub(crate) destination: Option<UniqueName<'m>>,
     pub(crate) args: Vec<(u8, Str<'m>)>,
+    pub(crate) path_args: Vec<(u8, Str<'m>)>,
+    /// Those of `path_args` that are valid object paths, for the deprecated `arg_paths`.
     pub(crate) arg_paths: Vec<(u8, ObjectPath<'m>)>,
     pub(crate) arg0ns: Option<Str<'m>>,
     pub(crate) eavesdrop: bool,
@@ -146,7 +148,22 @@ impl<'m> MatchRule<'m> {
         self.args.as_ref()
     }
 
-    /// The argument paths.
+    /// The path arguments.
+    ///
+    /// These can be any strings, so not all of them are valid [`ObjectPath`]s.
+    /// [`Builder::path_arg`] tells what they match.
+    pub fn path_args(&self) -> &[(u8, Str<'_>)] {
+        self.path_args.as_ref()
+    }
+
+    /// The path arguments that are valid object paths.
+    ///
+    /// This leaves out the others. [`MatchRule::path_args`] has them all.
+    #[deprecated(
+        since = "6.11.0",
+        note = "Use `MatchRule::path_args`, which also has the path arguments that are not valid \
+                object paths. This will be removed in zbus 7."
+    )]
     pub fn arg_paths(&self) -> &[(u8, ObjectPath<'_>)] {
         self.arg_paths.as_ref()
     }
@@ -184,6 +201,11 @@ impl<'m> MatchRule<'m> {
             path_spec: self.path_spec.as_ref().map(|p| p.to_owned()),
             destination: self.destination.as_ref().map(|d| d.to_owned()),
             args: self.args.iter().map(|(i, s)| (*i, s.to_owned())).collect(),
+            path_args: self
+                .path_args
+                .iter()
+                .map(|(i, s)| (*i, s.to_owned()))
+                .collect(),
             arg_paths: self
                 .arg_paths
                 .iter()
@@ -205,6 +227,11 @@ impl<'m> MatchRule<'m> {
             destination: self.destination.map(|d| d.into_owned()),
             args: self
                 .args
+                .into_iter()
+                .map(|(i, s)| (i, s.into_owned()))
+                .collect(),
+            path_args: self
+                .path_args
                 .into_iter()
                 .map(|(i, s)| (i, s.into_owned()))
                 .collect(),
@@ -275,45 +302,36 @@ impl<'m> MatchRule<'m> {
         // The destination.
         if let Some(destination) = self.destination() {
             match hdr.destination() {
-                Some(BusName::Unique(name)) if destination != name => {
-                    return Ok(false);
-                }
-                Some(BusName::Unique(_)) | None => (),
+                Some(BusName::Unique(name)) if destination == name => (),
                 // We can't match against a well-known name.
                 Some(BusName::WellKnown(_)) => (),
-            };
+                _ => return Ok(false),
+            }
         }
 
         // The path.
         if let Some(path_spec) = self.path_spec() {
-            let msg_path = match hdr.path() {
-                Some(p) => p,
-                None => return Ok(false),
-            };
-            match path_spec {
-                PathSpec::Path(path) if path != msg_path => return Ok(false),
-                PathSpec::PathNamespace(path_ns) if !msg_path.starts_with(path_ns.as_str()) => {
-                    return Ok(false);
-                }
-                PathSpec::Path(_) | PathSpec::PathNamespace(_) => (),
+            match hdr.path() {
+                Some(path) if path_spec.matches(path) => (),
+                _ => return Ok(false),
             }
         }
 
         // The arg0 namespace.
         if let Some(arg0_ns) = self.arg0ns() {
-            if let Ok(arg0) = msg.body().deserialize_ignore_signature::<BusName<'_>>() {
-                match arg0.strip_prefix(arg0_ns.as_str()) {
-                    None => return Ok(false),
-                    Some(s) if !s.is_empty() && !s.starts_with('.') => return Ok(false),
-                    _ => (),
-                }
-            } else {
+            let body = msg.body();
+            // An argument of another type can hold the bytes of a string too.
+            let Some(Signature::Str) = body.arg_signature(0) else {
                 return Ok(false);
+            };
+            match body.deserialize_ignore_signature::<BusName<'_>>() {
+                Ok(arg0) if is_in_namespace(&arg0, arg0_ns, '.') => (),
+                _ => return Ok(false),
             }
         }
 
         // Args
-        if self.args().is_empty() && self.arg_paths().is_empty() {
+        if self.args().is_empty() && self.path_args().is_empty() {
             return Ok(true);
         }
 
@@ -327,34 +345,37 @@ impl<'m> MatchRule<'m> {
     fn matches_args(&self, msg: &Message) -> bool {
         // Both are in the order of the indices.
         let args = self.args().iter().map(|(i, arg)| (*i, arg.as_str()));
-        let paths = self.arg_paths().iter().map(|(i, path)| (*i, path.as_str()));
+        let paths = self.path_args().iter().map(|(i, path)| (*i, path.as_str()));
         let (mut args, mut paths) = (args.peekable(), paths.peekable());
         let body = msg.body();
         let (mut index, mut start) = (0, 0);
 
         while args.peek().is_some() || paths.peek().is_some() {
-            let signature = match body.signature() {
-                Signature::Structure(signatures) => signatures.get(index.into()),
-                signature => (index == 0).then_some(signature),
-            };
             // `msg` has no such argument.
-            let Some(signature) = signature else {
+            let Some(signature) = body.arg_signature(index) else {
                 return false;
             };
-            let arg = args.next_if(|(i, _)| *i == index);
-            let path = paths.next_if(|(i, _)| *i == index);
+            let arg = args.next_if(|(i, _)| *i == index).map(|(_, arg)| arg);
+            let path = paths.next_if(|(i, _)| *i == index).map(|(_, path)| path);
             let data = body.data().slice(start..);
             let len = match (signature, arg, path) {
                 (_, None, None) => match data.deserialize_for_signature(signature) {
                     Ok((IgnoredAny, len)) => len,
                     Err(_) => return false,
                 },
-                (Signature::Str, Some((_, expected)), None)
-                | (Signature::ObjectPath, None, Some((_, expected))) => {
-                    match data.deserialize_for_signature::<_, &str>(signature) {
-                        Ok((arg, len)) if arg == expected => len,
-                        _ => return false,
+                // Unlike `argN`, `argNpath` can match an object path.
+                (Signature::Str, arg, path) | (Signature::ObjectPath, arg @ None, path) => {
+                    let Ok((value, len)) = data.deserialize_for_signature::<_, &str>(signature)
+                    else {
+                        return false;
+                    };
+                    if arg.is_some_and(|arg| value != arg)
+                        || path.is_some_and(|path| !matches_arg_path(value, path))
+                    {
+                        return false;
                     }
+
+                    len
                 }
                 // The argument is of another type.
                 _ => return false,
@@ -380,6 +401,15 @@ impl<'m> MatchRule<'m> {
             .interface("org.freedesktop.DBus")
             .member(signal_name)
     }
+}
+
+/// Whether `value`, an argument of a message, matches `path`, the value of an `argNpath` key.
+///
+/// It does if the two are equal, or if one of them ends with a `/` and is a prefix of the other.
+fn matches_arg_path(value: &str, path: &str) -> bool {
+    value == path
+        || (path.ends_with('/') && value.starts_with(path))
+        || (value.ends_with('/') && path.starts_with(value))
 }
 
 /// The match rule string, which [`MatchRule::try_from`] parses back to an equal rule.
@@ -421,9 +451,9 @@ impl Display for MatchRule<'_> {
             let key = format_args!("arg{i}");
             write_match_rule_string_component(f, key, arg, &mut first_component)?;
         }
-        for (i, arg_path) in self.arg_paths() {
+        for (i, path) in self.path_args() {
             let key = format_args!("arg{i}path");
-            write_match_rule_string_component(f, key, arg_path, &mut first_component)?;
+            write_match_rule_string_component(f, key, path, &mut first_component)?;
         }
         if let Some(arg0namespace) = self.arg0ns() {
             write_match_rule_string_component(
@@ -486,7 +516,8 @@ fn write_comma(f: &mut std::fmt::Formatter<'_>, first_component: &mut bool) -> s
 ///
 /// Whitespace before a key and between a key and its `=` is skipped, while the whitespace of a
 /// value is part of it. The last pair can be followed by a comma, and the empty string is the rule
-/// with no conditions. Anything else, like an unterminated quote or an unknown key, is an error.
+/// with no conditions. Anything else, like an unterminated quote or an unknown key, is an error. So
+/// is a rule with both a `path` and a `path_namespace`.
 ///
 /// # Examples
 ///
@@ -511,6 +542,7 @@ impl<'m> TryFrom<&'m str> for MatchRule<'m> {
 
     fn try_from(s: &'m str) -> Result<Self> {
         let mut builder = MatchRule::builder();
+        let (mut has_path, mut has_path_namespace) = (false, false);
         for pair in Pairs(s) {
             let (key, value) = pair?;
             builder = match key {
@@ -537,25 +569,31 @@ impl<'m> TryFrom<&'m str> for MatchRule<'m> {
                 "sender" => builder.sender(BusName::try_from(value)?),
                 "interface" => builder.interface(InterfaceName::try_from(value)?),
                 "member" => builder.member(MemberName::try_from(value)?),
-                "path" => builder.path(ObjectPath::try_from(value)?),
-                "path_namespace" => builder.path_namespace(ObjectPath::try_from(value)?),
+                "path" => {
+                    has_path = true;
+                    builder.path(ObjectPath::try_from(value)?)
+                }
+                "path_namespace" => {
+                    has_path_namespace = true;
+                    builder.path_namespace(ObjectPath::try_from(value)?)
+                }
                 "destination" => builder.destination(UniqueName::try_from(value)?),
                 "arg0namespace" => builder.arg0ns(builder::validate_arg0ns(value.into())?),
-                key if key.starts_with("arg") => {
-                    if let Some(trailing_idx) = key.find("path") {
-                        let idx = key[3..trailing_idx]
-                            .parse::<u8>()
-                            .map_err(|_| Error::InvalidMatchRule)?;
-                        builder.arg_path(idx, ObjectPath::try_from(value)?)
-                    } else {
-                        let idx = key[3..]
-                            .parse::<u8>()
-                            .map_err(|_| Error::InvalidMatchRule)?;
-                        builder.arg(idx, value)
+                _ => {
+                    let Some(arg) = key.strip_prefix("arg") else {
+                        return Err(Error::InvalidMatchRule);
+                    };
+                    match arg.strip_suffix("path") {
+                        Some(idx) => builder.path_arg(parse_arg_idx(idx)?, value),
+                        None => builder.arg(parse_arg_idx(arg)?, value),
                     }
                 }
-                _ => return Err(Error::InvalidMatchRule),
             };
+        }
+        // The specification doesn't allow both in one rule. The builder has the later one replace
+        // the earlier one, so it doesn't report this.
+        if has_path && has_path_namespace {
+            return Err(Error::InvalidMatchRule);
         }
 
         builder.build()
@@ -694,6 +732,16 @@ fn is_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r')
 }
 
+/// Parse the index in an `argN` or `argNpath` key.
+fn parse_arg_idx(idx: &str) -> Result<u8> {
+    // `parse` accepts a sign before the digits.
+    if idx.starts_with('+') {
+        return Err(Error::InvalidMatchRule);
+    }
+
+    idx.parse().map_err(|_| Error::InvalidMatchRule)
+}
+
 impl<'de: 'm, 'm> Deserialize<'de> for MatchRule<'m> {
     fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
     where
@@ -745,6 +793,22 @@ impl PathSpec<'_> {
             PathSpec::PathNamespace(ns) => PathSpec::PathNamespace(ns.into_owned()),
         }
     }
+
+    /// Whether `path` is the path of `self`, or in its namespace.
+    fn matches(&self, path: &ObjectPath<'_>) -> bool {
+        match self {
+            PathSpec::Path(expected) => path == expected,
+            // Every path is in the namespace of the root. No other path ends with a `/`, so the
+            // root needs a check of its own.
+            PathSpec::PathNamespace(ns) => ns == "/" || is_in_namespace(path, ns, '/'),
+        }
+    }
+}
+
+/// Whether `name` is `namespace`, or `namespace` followed by a `separator` and more elements.
+fn is_in_namespace(name: &str, namespace: &str, separator: char) -> bool {
+    name.strip_prefix(namespace)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(separator))
 }
 
 /// Owned sibling of [`MatchRule`].
@@ -848,3 +912,6 @@ impl PartialEq<MatchRule<'_>> for OwnedMatchRule {
         self.0 == *other
     }
 }
+
+#[cfg(test)]
+mod tests;

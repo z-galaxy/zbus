@@ -991,7 +991,11 @@ impl Connection {
                     let stream = match weak_conn.upgrade() {
                         Some(conn) => {
                             let mut builder = MatchRule::builder().msg_type(Type::MethodCall);
-                            if let Some(unique_name) = conn.unique_name() {
+                            // Without a bus, a call can come without a destination. The loop below
+                            // then checks the destination of each call.
+                            if conn.is_bus()
+                                && let Some(unique_name) = conn.unique_name()
+                            {
                                 builder = builder.destination(&**unique_name);
                             }
                             let rule = builder
@@ -1043,27 +1047,13 @@ impl Connection {
                         };
                         if let Some(conn) = weak_conn.upgrade() {
                             let hdr = msg.header();
-                            // If we're connected to a bus, skip the destination check as the
-                            // server will only send us method calls destined to us.
-                            if !conn.is_bus() {
-                                match hdr.destination() {
-                                    // Unique name is already checked by the match rule.
-                                    Some(BusName::Unique(_)) | None => (),
-                                    Some(BusName::WellKnown(dest)) => {
-                                        let names = conn.inner.registered_names.lock().await;
-                                        // destination doesn't matter if no name has been registered
-                                        // (probably means the name is registered through external
-                                        // means).
-                                        if !names.is_empty() && !names.contains_key(dest) {
-                                            trace!(
-                                                "Got a method call for a different destination: {}",
-                                                dest
-                                            );
+                            if !conn.serves_calls_to(hdr.destination()).await {
+                                trace!(
+                                    "Got a method call for a different destination: {:?}",
+                                    hdr.destination()
+                                );
 
-                                            continue;
-                                        }
-                                    }
-                                }
+                                continue;
                             }
                             let server = conn.object_server();
                             let dispatched = server.dispatch_call(
@@ -1090,6 +1080,27 @@ impl Connection {
                 .instrument(info_span!("obj_server_task")),
             )
         });
+    }
+
+    /// Whether the object server serves the method calls to `destination` that come in.
+    #[cfg(feature = "service")]
+    async fn serves_calls_to(&self, destination: Option<&BusName<'_>>) -> bool {
+        // A bus only sends us method calls destined to us.
+        if self.is_bus() {
+            return true;
+        }
+
+        match destination {
+            None => true,
+            Some(BusName::Unique(name)) => self.unique_name().is_none_or(|ours| ours == name),
+            Some(BusName::WellKnown(name)) => {
+                let names = self.inner.registered_names.lock().await;
+
+                // The destination doesn't matter if no name has been registered. The name is then
+                // probably registered through external means.
+                names.is_empty() || names.contains_key(name)
+            }
+        }
     }
 
     pub(crate) async fn add_match(

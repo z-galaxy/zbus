@@ -122,4 +122,14 @@ impl Body {
     pub fn message(&self) -> &Message {
         &self.msg
     }
+
+    /// The signature of the argument at `index`, if there is one.
+    pub(crate) fn arg_signature(&self, index: u8) -> Option<&Signature> {
+        match self.signature() {
+            Signature::Unit => None,
+            Signature::Structure(signatures) => signatures.get(index.into()),
+            // The only argument.
+            signature => (index == 0).then_some(signature),
+        }
+    }
 }
