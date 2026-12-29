@@ -1722,7 +1722,9 @@ mod p2p_tests {
                     .unwrap()
                     .p2p()
                     .auth_mechanism(AuthMechanism::Anonymous),
-                Builder::async_io_tcp_stream(p1).p2p(),
+                Builder::async_io_tcp_stream(p1)
+                    .p2p()
+                    .auth_mechanism(AuthMechanism::Anonymous),
             )
         };
 
@@ -1739,7 +1741,9 @@ mod p2p_tests {
                     .unwrap()
                     .p2p()
                     .auth_mechanism(AuthMechanism::Anonymous),
-                Builder::tcp_stream(p1).p2p(),
+                Builder::tcp_stream(p1)
+                    .p2p()
+                    .auth_mechanism(AuthMechanism::Anonymous),
             )
         };
 
