@@ -28,11 +28,10 @@ use crate::{
 
 #[cfg(all(target_os = "linux", feature = "handover"))]
 use super::handover::{ReadParts, ReaderEnd, StopStatus, ends_input, stopped_error};
-#[cfg(all(target_os = "linux", feature = "handover"))]
-use super::socket_write::Prepared;
 use super::{
     WeakConnection,
     socket::{ReadHalf, drop_ignored_message},
+    socket_write::{self, Flag},
 };
 
 #[derive(Debug)]
@@ -86,33 +85,23 @@ impl SocketReader {
     }
 
     /// Receive messages until the connection ends, or stops reading for a hand-over. Then close the
-    /// socket, if the connection ended on what the peer sent. The close waits for a write that is
-    /// under way.
+    /// socket, if the connection ended on what the peer sent. A write that waits for the socket
+    /// gives up as soon as the invalid message comes in.
     ///
     /// The D-Bus specification requires a disconnect on a message of another major version of the
     /// protocol. It recommends one on any other invalid message.
     async fn run(self) {
-        let conn = self.conn.clone();
+        let (conn, status) = (self.conn.clone(), self.socket_status.clone());
         let error = self.receive_msg().await;
         if !error.is_some_and(|error| is_about_input(&error)) {
             return;
         }
-        // Only this scope holds the connection. So the program can still drop the connection while
-        // the close waits for the lock of the write half.
-        let socket_write = {
-            // The socket is closed already if the program dropped the connection.
-            let Some(conn) = conn.upgrade() else {
-                return;
-            };
-            // The task that finishes the writes left by the previous connection can hold that lock
-            // for as long as the peer doesn't read. So it's cancelled first. The close then
-            // discards what is still left to write.
-            #[cfg(all(target_os = "linux", feature = "handover"))]
-            conn.stop_writing_left();
-
-            conn.inner.socket_write.clone()
+        // The close doesn't hold the connection while it waits for the lock of the write half. So
+        // the program can still drop the connection, which closes the socket too.
+        let Some(socket_write) = conn.upgrade().map(|conn| conn.inner.socket_write.clone()) else {
+            return;
         };
-        if let Err(e) = socket_write.lock().await.close().await {
+        if let Err(e) = socket_write::close(&socket_write, &status).await {
             debug!("Failed to close the socket: {e}");
         }
     }
@@ -148,6 +137,12 @@ impl SocketReader {
                 Err(e) => {
                     trace!("Error reading from the socket: {:?}", e);
                     self.fail_pending_method_calls(e.clone());
+                    // The socket is closed once every stream has the error. A stream that is full
+                    // has no room for it until its user takes a message. The user can be waiting
+                    // for the socket, as the object server does while it sends a reply.
+                    if is_about_input(e) {
+                        self.socket_status.closing.raise_permanently();
+                    }
                 }
             };
 
@@ -431,13 +426,17 @@ pub(super) struct SocketStatus {
     /// up to date under the lock that they take, for [`super::Connection::unwritten_len`] to read
     /// without it. Nothing else is read along with it, so it is stored and loaded `Relaxed`.
     pub unwritten: AtomicUsize,
+    /// Raised while a close of the socket waits for the lock of the write half. A write that waits
+    /// for the socket then gives up, as it holds that lock. If an invalid message ends the
+    /// connection, the reader raises this permanently.
+    pub closing: Flag,
     /// Whether the reader is to stop, or did, for the connection to be handed over.
     #[cfg(all(target_os = "linux", feature = "handover"))]
     pub stop: StopStatus,
-    /// Whether a hand-over of the connection is prepared, which has its sends stop, rather than
-    /// wait for the socket.
+    /// Raised permanently once a hand-over of the connection is prepared, which has its sends
+    /// stop, rather than wait for the socket.
     #[cfg(all(target_os = "linux", feature = "handover"))]
-    pub prepared: Prepared,
+    pub prepared: Flag,
 }
 
 #[cfg(all(test, feature = "p2p"))]
@@ -446,10 +445,12 @@ mod tests {
     use std::{
         io::{ErrorKind, Write},
         net::Shutdown,
+        num::NonZeroUsize,
         os::{
             fd::{AsFd, OwnedFd},
             unix::net::UnixStream,
         },
+        pin::pin,
         sync::Arc,
         time::Duration,
     };
@@ -464,12 +465,12 @@ mod tests {
         Connection, Error, Fd, Message, Signature,
         connection::{
             socket::{ReadHalf, RecvmsgResult, Split, WriteHalf, inode},
-            test_utils::{over_a_half_of_your_own, to_a_bus_over_a_half_of_your_own},
+            test_utils::{big_signal, over_a_half_of_your_own, to_a_bus_over_a_half_of_your_own},
         },
         message::Flags,
         runtime::{
             Runtime,
-            io::{Reader, UnixOps, registered},
+            io::{Reader, UnixOps, registered, tests::stuck},
             test_runtime::under_every_runtime,
         },
         wire::Endian,
@@ -969,6 +970,49 @@ mod tests {
                     assert!(conn.is_closed(), "the connection is open still");
                 }
             }
+        });
+    }
+
+    /// An invalid message ends a connection even while a send waits for its peer, which doesn't
+    /// read. The send fails, and the peer sees the end of the connection. That is so even if a
+    /// stream is full, and nothing takes its messages until the send is over.
+    #[cfg(unix)]
+    #[test]
+    #[timeout(15000)]
+    fn an_invalid_message_ends_a_send_that_waits_for_the_peer() {
+        let big = &big_signal();
+        let small = &Message::signal("/", "org.zbus.Test", "Small")
+            .build(&())
+            .unwrap();
+
+        under_every_runtime(|runtime| async move {
+            let (mut conn, mut peer, _) = over_a_half_of_your_own(&runtime, None, None).await;
+            conn.set_max_queued(NonZeroUsize::MIN);
+            let mut stream = MessageStream::from(&conn);
+            let mut sending = pin!(conn.send(big));
+            stuck(&runtime, sending.as_mut(), &peer).await;
+
+            peer.write_all(small.data()).unwrap();
+            peer.write_all(&[0; 16]).unwrap();
+
+            let Err(Error::InputOutput(e)) = sending.await else {
+                panic!("the send doesn't fail with an I/O error");
+            };
+            assert_eq!(e.kind(), ErrorKind::NotConnected);
+            stream.next().await.unwrap().unwrap();
+            stream.next().await.unwrap().unwrap_err();
+            let peer = Arc::new(registered(&runtime, peer, UnixOps).unwrap());
+            let mut peer = Reader::new(peer);
+            let mut buffer = vec![0; big.data().len()];
+            let mut received = 0;
+            loop {
+                let (len, _) = peer.recvmsg(&mut buffer).await.unwrap();
+                if len == 0 {
+                    break;
+                }
+                received += len;
+            }
+            assert!(received < buffer.len(), "the peer got the whole message");
         });
     }
 

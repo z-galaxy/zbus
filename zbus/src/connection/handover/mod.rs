@@ -920,16 +920,17 @@ impl Connection {
     /// hand-over of this connection is prepared, which leaves the rest for the hand-over.
     ///
     /// The task holds the write half of the connection, and the connection holds the task, so
-    /// that the drop of the connection ends the write, as a close does
-    /// ([`Connection::stop_writing_left`]).
+    /// that the drop of the connection ends the write. A close of the connection ends it too.
     pub(super) fn write_left(&self) {
         if self.unwritten_len() == 0 {
             return;
         }
+        let status = self.inner.socket_status.clone();
         let socket_write = self.inner.socket_write.clone();
         let writing = async move {
             let mut write = socket_write.lock().await;
-            if let Err(e) = write.write_left().await {
+            let writing = pin!(write.write_left());
+            if let Some(Err(e)) = status.closing.run_until_raised(writing).await {
                 debug!("Failed to write what the connection that was handed over left: {e}");
             }
         };
@@ -938,26 +939,8 @@ impl Connection {
             .inner
             .runtime
             .spawn(task_name, writing.instrument(trace_span!("write_left")));
-        *self
-            .inner
-            .writing_left
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(task);
-    }
-
-    /// Cancel the task that finishes the writes left by the previous connection
-    /// ([`Connection::write_left`]), if there is one. The task then releases the write half.
-    ///
-    /// This doesn't discard what is still left to write. The close of the socket does, or the drop
-    /// of the connection.
-    pub(super) fn stop_writing_left(&self) {
-        // This drops the task as it returns, once the lock of its slot is released.
-        let _task = self
-            .inner
-            .writing_left
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        // This is called once, as the connection is built.
+        let _ = self.inner.writing_left.set(task);
     }
 
     /// Request each of `names` with `flags`, for a connection that a build connects afresh in place

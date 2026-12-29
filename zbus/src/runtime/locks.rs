@@ -6,10 +6,10 @@
 //! with the `service` feature.
 
 #[cfg(feature = "tokio")]
-pub(crate) use tokio::sync::{Mutex, MutexGuard};
+pub(crate) use tokio::sync::Mutex;
 #[cfg(all(feature = "tokio", feature = "service"))]
 pub(crate) use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 #[cfg(not(feature = "tokio"))]
-pub(crate) use zruntime::sync::lock::{Mutex, MutexGuard};
+pub(crate) use zruntime::sync::lock::Mutex;
 #[cfg(all(not(feature = "tokio"), feature = "service"))]
 pub(crate) use zruntime::sync::lock::{RwLock, RwLockReadGuard, RwLockWriteGuard};

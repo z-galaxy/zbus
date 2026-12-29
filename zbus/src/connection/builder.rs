@@ -1041,7 +1041,6 @@ impl<'a> Builder<'a> {
         // caller cannot miss early messages due to a race with the reader task.
         let msg_receiver = activate_msg_stream.then(|| conn.inner.msg_receiver.activate_cloned());
 
-        // Before the reader starts, as the reader cancels this task before it closes the socket.
         #[cfg(all(target_os = "linux", feature = "handover"))]
         if settled == Some(Settled::TakesOver) {
             conn.write_left();
