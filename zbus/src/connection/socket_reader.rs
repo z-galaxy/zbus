@@ -19,7 +19,7 @@ use zruntime::sync::Event;
 use zruntime::sync::EventListener;
 
 use crate::{
-    Connection, Message, OwnedMatchRule,
+    Connection, Error, Message, OwnedMatchRule,
     connection::{MsgBroadcaster, PendingMethodCalls},
     log::{debug, trace},
     message::{Sequence, Type, header::PROTOCOL_VERSION},
@@ -28,14 +28,19 @@ use crate::{
 
 #[cfg(all(target_os = "linux", feature = "handover"))]
 use super::handover::{ReadParts, ReaderEnd, StopStatus, ends_input, stopped_error};
-use super::socket::{ReadHalf, drop_ignored_message};
 #[cfg(all(target_os = "linux", feature = "handover"))]
 use super::socket_write::Prepared;
+use super::{
+    WeakConnection,
+    socket::{ReadHalf, drop_ignored_message},
+};
 
 #[derive(Debug)]
 pub(crate) struct SocketReader {
     /// The read half of the socket, until the reader stops and leaves it to the connection.
     socket: Option<Box<dyn ReadHalf>>,
+    /// The connection, if the program still has it.
+    conn: WeakConnection,
     senders: Arc<Mutex<HashMap<Option<OwnedMatchRule>, MsgBroadcaster>>>,
     pending_method_calls: PendingMethodCalls,
     already_received_bytes: Vec<u8>,
@@ -62,6 +67,7 @@ impl SocketReader {
     ) -> Self {
         Self {
             socket: Some(socket),
+            conn: WeakConnection::from(conn),
             senders: conn.inner.msg_senders.clone(),
             pending_method_calls: conn.inner.pending_method_calls.clone(),
             already_received_bytes,
@@ -76,16 +82,48 @@ impl SocketReader {
     }
 
     pub fn spawn(self, runtime: &Runtime) -> Task<()> {
-        runtime.spawn("socket reader", self.receive_msg())
+        runtime.spawn("socket reader", self.run())
     }
 
-    // Keep receiving messages and put them on the queue, until reading fails or the connection
-    // stops reading for a hand-over.
+    /// Receive messages until the connection ends, or stops reading for a hand-over. Then close the
+    /// socket, if the connection ended on what the peer sent. The close waits for a write that is
+    /// under way.
+    ///
+    /// The D-Bus specification requires a disconnect on a message of another major version of the
+    /// protocol. It recommends one on any other invalid message.
+    async fn run(self) {
+        let conn = self.conn.clone();
+        let error = self.receive_msg().await;
+        if !error.is_some_and(|error| is_about_input(&error)) {
+            return;
+        }
+        // Only this scope holds the connection. So the program can still drop the connection while
+        // the close waits for the lock of the write half.
+        let socket_write = {
+            // The socket is closed already if the program dropped the connection.
+            let Some(conn) = conn.upgrade() else {
+                return;
+            };
+            // The task that finishes the writes left by the previous connection can hold that lock
+            // for as long as the peer doesn't read. So it's cancelled first. The close then
+            // discards what is still left to write.
+            #[cfg(all(target_os = "linux", feature = "handover"))]
+            conn.stop_writing_left();
+
+            conn.inner.socket_write.clone()
+        };
+        if let Err(e) = socket_write.lock().await.close().await {
+            debug!("Failed to close the socket: {e}");
+        }
+    }
+
+    /// Keep receiving messages and put them on the queue, until reading fails or the connection
+    /// stops reading for a hand-over. The result is the error that reading failed with, if it did.
     #[cfg_attr(
         feature = "tracing",
         tracing::instrument(name = "socket reader", skip(self), level = "trace")
     )]
-    async fn receive_msg(mut self) {
+    async fn receive_msg(mut self) -> Option<Error> {
         // Armed once, before the flag is first looked at: a stop asked for from now on is seen, by
         // the flag before a read or by the listener during one.
         #[cfg(all(target_os = "linux", feature = "handover"))]
@@ -94,7 +132,9 @@ impl SocketReader {
             trace!("Waiting for message on the socket..");
             #[cfg(all(target_os = "linux", feature = "handover"))]
             let Some(msg) = self.read_unless_stopped(&mut stop).await else {
-                return self.stop().await;
+                self.stop().await;
+
+                return None;
             };
             #[cfg(not(all(target_os = "linux", feature = "handover")))]
             let msg = self.read_socket().await;
@@ -145,7 +185,7 @@ impl SocketReader {
             }
             trace!("Broadcasted to all streams: {:?}", msg);
 
-            if msg.is_err() {
+            if let Err(e) = msg {
                 // At the end of the input, the read half and what was read are left for a
                 // hand-over, as they are when the connection stops reading. The peer closed its
                 // end, which takes nothing away from what the connection read, and the connection
@@ -153,15 +193,14 @@ impl SocketReader {
                 // can't be let go of with them.
                 #[cfg(all(target_os = "linux", feature = "handover"))]
                 {
-                    let end = match &msg {
-                        Err(e) if stop.is_some() && ends_input(e) => {
-                            ReaderEnd::Ended(ReadParts::new(
-                                self.socket.take().expect("the reader ends only once"),
-                                mem::take(&mut self.already_received_bytes),
-                                mem::take(&mut self.already_received_fds),
-                            ))
-                        }
-                        _ => ReaderEnd::Failed,
+                    let end = if stop.is_some() && ends_input(&e) {
+                        ReaderEnd::Ended(ReadParts::new(
+                            self.socket.take().expect("the reader ends only once"),
+                            mem::take(&mut self.already_received_bytes),
+                            mem::take(&mut self.already_received_fds),
+                        ))
+                    } else {
+                        ReaderEnd::Failed
                     };
                     // Before the connection is closed, which a hand-over may wait for.
                     self.socket_status.stop.end_reading(end);
@@ -173,7 +212,7 @@ impl SocketReader {
                 senders.clear();
                 trace!("Socket reading task stopped");
 
-                return;
+                return Some(e);
             }
         }
     }
@@ -370,6 +409,17 @@ impl Drop for SocketReader {
     }
 }
 
+/// Whether `error`, which the reader ended with, is about what the peer sent.
+///
+/// An I/O error is about the socket instead, unless its kind is `InvalidData`. That is the kind of
+/// the error for too many file descriptors that belong to no message, for example.
+///
+/// The end of the input is an I/O error of another kind. The socket stays open after it, as a peer
+/// that only shut down its writing end still reads the replies to its calls.
+fn is_about_input(error: &Error) -> bool {
+    !matches!(error, Error::InputOutput(e) if e.kind() != io::ErrorKind::InvalidData)
+}
+
 /// Socket-related state shared between [`super::ConnectionInner`], the socket reader task and the
 /// writes of the connection.
 #[derive(Debug)]
@@ -394,17 +444,19 @@ pub(super) struct SocketStatus {
 mod tests {
     #[cfg(unix)]
     use std::{
-        io::{IoSlice, Write},
+        io::{ErrorKind, IoSlice, Write},
+        net::Shutdown,
         os::{
             fd::{AsFd, OwnedFd},
             unix::net::UnixStream,
         },
         sync::Arc,
+        time::Duration,
     };
 
-    #[cfg(unix)]
-    use futures_util::future::join3;
     use futures_util::{StreamExt, stream::FusedStream};
+    #[cfg(unix)]
+    use futures_util::{TryStreamExt, future::join3};
     use ntest::timeout;
 
     #[cfg(unix)]
@@ -874,7 +926,8 @@ mod tests {
 
     /// A message of another version of the protocol ends a connection to a bus. The D-Bus
     /// specification requires that. Any invalid message ends a peer-to-peer connection. The stream
-    /// of the connection ends with what is wrong with the message.
+    /// of the connection ends with what is wrong with the message. The peer sees the end of the
+    /// connection too, although the program still has the connection.
     #[cfg(unix)]
     #[test]
     #[timeout(15000)]
@@ -908,8 +961,84 @@ mod tests {
 
                     assert_eq!(stream.next().await.unwrap().unwrap_err(), error);
                     assert!(stream.next().await.is_none(), "the stream lives on");
+                    let peer = Arc::new(registered(&runtime, peer, UnixOps).unwrap());
+                    let (len, _) = Reader::new(peer).recvmsg(&mut [0]).await.unwrap();
+                    assert_eq!(len, 0, "the peer got something");
                     assert!(conn.is_closed(), "the connection is open still");
                 }
+            }
+        });
+    }
+
+    /// Too many file descriptors that belong to no message end a connection with an I/O error. The
+    /// peer sees the end of the connection then too.
+    #[cfg(unix)]
+    #[test]
+    #[timeout(15000)]
+    fn too_many_file_descriptors_end_a_connection() {
+        let msg = Message::signal("/", "org.zbus.Test", "Test")
+            .build(&())
+            .unwrap();
+
+        under_every_runtime(|runtime| {
+            let msg = &msg;
+
+            async move {
+                let (conn, peer, _) = over_a_half_of_your_own(&runtime, None, None).await;
+                let stream = MessageStream::from(&conn);
+                let (fd, _) = std::io::pipe().unwrap();
+
+                // The header of the message doesn't count any.
+                for _ in 0..4 {
+                    zocket::sendmsg(&peer, &[IoSlice::new(msg.data())], &[fd.as_fd()]).unwrap();
+                }
+
+                let error = stream.try_for_each(async |_| Ok(())).await.unwrap_err();
+                assert!(
+                    matches!(&error, Error::InputOutput(e) if e.kind() == ErrorKind::InvalidData),
+                    "{error:?}"
+                );
+                let peer = Arc::new(registered(&runtime, peer, UnixOps).unwrap());
+                let (len, _) = Reader::new(peer).recvmsg(&mut [0]).await.unwrap();
+                assert_eq!(len, 0, "the peer got something");
+                conn.closed().await;
+            }
+        });
+    }
+
+    /// The end of the input ends a connection too, but it leaves the socket open. So a peer that
+    /// only shut down its writing end still gets the reply to its method call.
+    #[cfg(unix)]
+    #[test]
+    #[timeout(15000)]
+    fn a_peer_that_shut_down_its_writing_end_gets_its_reply() {
+        let call = Message::method_call("/", "Test").build(&()).unwrap();
+
+        under_every_runtime(|runtime| {
+            let call = &call;
+
+            async move {
+                let (conn, mut peer, _) = over_a_half_of_your_own(&runtime, None, None).await;
+                let mut stream = MessageStream::from(&conn);
+                peer.write_all(call.data()).unwrap();
+                peer.shutdown(Shutdown::Write).unwrap();
+
+                let call = stream.next().await.unwrap().unwrap();
+                conn.closed().await;
+                let peer = Arc::new(registered(&runtime, peer, UnixOps).unwrap());
+                let mut peer = Reader::new(peer);
+                let mut receive = async || peer.receive_message(0, &mut vec![], &mut vec![]).await;
+                // The reader has the time to close the socket here.
+                let early = runtime.timeout(receive(), Duration::from_millis(100)).await;
+                assert!(
+                    matches!(&early, Err(Error::InputOutput(e)) if e.kind() == ErrorKind::TimedOut),
+                    "{early:?}"
+                );
+
+                conn.reply(&call.header(), &()).await.unwrap();
+
+                let reply = receive().await.unwrap();
+                assert_eq!(reply.message_type(), Type::MethodReturn);
             }
         });
     }

@@ -1,3 +1,8 @@
+use std::{
+    io::{Read, Write},
+    net::{Shutdown, TcpListener, TcpStream},
+};
+
 use crate::wire::{Endian, NATIVE_ENDIAN};
 #[cfg(feature = "proxy")]
 use futures_util::StreamExt;
@@ -133,6 +138,34 @@ async fn tcp_p2p_pipe() -> Result<(Connection, Connection)> {
             .build(),
         Builder::tcp_stream(p1).p2p().build(),
     )
+}
+
+// An invalid message ends a connection, and closes its socket. A program that then closes the
+// connection too gets no error, even if the peer is gone by then.
+#[test]
+#[timeout(15000)]
+fn close_after_an_invalid_message() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    peer.write_all(b"\0AUTH ANONYMOUS 7a627573\r\nBEGIN\r\n")
+        .unwrap();
+    peer.write_all(&[0; 16]).unwrap();
+
+    crate::utils::block_on(async {
+        let conn = Builder::tcp_stream(stream)
+            .server(Guid::generate())
+            .p2p()
+            .auth_mechanism(AuthMechanism::Anonymous)
+            .build()
+            .await
+            .unwrap();
+        conn.closed().await;
+        peer.read_to_end(&mut vec![]).unwrap();
+        peer.shutdown(Shutdown::Both).unwrap();
+
+        conn.close().await.unwrap();
+    });
 }
 
 // The server side of a connection keeps the credentials of the client that its handshake

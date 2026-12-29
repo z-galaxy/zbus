@@ -945,13 +945,14 @@ impl Connection {
             .unwrap_or_else(PoisonError::into_inner) = Some(task);
     }
 
-    /// End the write of what the connection that this one took over left unwritten
-    /// ([`Connection::write_left`]), if it is under way, which lets go of the rest, as a close of
-    /// the connection lets go of anything else that it is yet to write.
+    /// Cancel the task that finishes the writes left by the previous connection
+    /// ([`Connection::write_left`]), if there is one. The task then releases the write half.
+    ///
+    /// This doesn't discard what is still left to write. The close of the socket does, or the drop
+    /// of the connection.
     pub(super) fn stop_writing_left(&self) {
-        // Dropped as this returns, clear of the lock of its slot, which cancels the task, and so
-        // lets go of the write half that it locked.
-        let _writing = self
+        // This drops the task as it returns, once the lock of its slot is released.
+        let _task = self
             .inner
             .writing_left
             .lock()
@@ -6000,17 +6001,24 @@ mod tests {
     /// on from it (`Builder::take_over`), as what any connection is yet to write goes with
     /// it: neither a close of the connection nor its drop waits for a peer that doesn't read to
     /// take it, and the peer, once it reads, gets what the socket held, then the end of the input.
+    /// The same goes for an invalid message, even if the program still has the connection.
     #[test]
     #[timeout(15000)]
     fn what_was_left_unwritten_goes_with_the_connection_that_took_it_over() {
+        enum End {
+            Close,
+            Drop,
+            InvalidMessage,
+        }
+
         under_every_runtime(|runtime| async move {
-            for closes in [true, false] {
+            for end in [End::Close, End::Drop, End::InvalidMessage] {
                 let (ours, peer) = UnixStream::pair().unwrap();
                 let left = big_signal();
                 let mut handover = handover(HandoverSocket::UnixStream(ours), true);
                 handover.unwritten.kept = VecDeque::from([left.clone()]);
                 let restored = through_the_store([(0, handover)]);
-                {
+                let _kept = {
                     let conn = next_instance(restored)
                         .on_runtime(&runtime)
                         .build()
@@ -6019,10 +6027,20 @@ mod tests {
                     while unread_len(&peer) == 0 {
                         runtime.sleep(Duration::from_millis(1)).await;
                     }
-                    if closes {
-                        conn.close().await.unwrap();
+                    match end {
+                        End::Close => {
+                            conn.close().await.unwrap();
+
+                            None
+                        }
+                        End::Drop => None,
+                        End::InvalidMessage => {
+                            (&peer).write_all(&[0; 16]).unwrap();
+
+                            Some(conn)
+                        }
                     }
-                }
+                };
                 // Dropping the connection cancels the task that writes what was left, but another
                 // thread may be polling the task's future, which writes on for as long as the
                 // socket has room. A peer that read now would make room for all of it, so the

@@ -381,10 +381,11 @@ impl<'a> Builder<'a> {
     /// that on a task of its own, which a hand-over of the connection cuts short as it prepares
     /// ([`Connection::prepare_hand_over`]), so that the write holds up no hand-over. A close of the
     /// connection ([`Connection::close`]), or its drop, ends the write too, and lets go of the
-    /// rest, as of anything else that the connection is yet to write. A send of the build, such as
-    /// of the signals of an `ObjectManager` about the interfaces of the builder, writes what was
-    /// left first, as any send does, so on a peer-to-peer connection, a peer that doesn't read
-    /// holds such a build up.
+    /// rest, as of anything else that the connection is yet to write. So does an invalid message
+    /// that ends the connection ([`Connection::is_closed`]). A send of the build, such as of the
+    /// signals of an `ObjectManager` about the interfaces of the builder, writes what was left
+    /// first, as any send does, so on a peer-to-peer connection, a peer that doesn't read holds
+    /// such a build up.
     ///
     /// Once the connection is built, the messages that this process builds get serial numbers
     /// from the one that the other connection was to give its next message on, unless they
@@ -424,6 +425,7 @@ impl<'a> Builder<'a> {
     ///
     /// [`Connection::close`]: crate::Connection::close
     /// [`Connection::hand_over`]: crate::Connection::hand_over
+    /// [`Connection::is_closed`]: crate::Connection::is_closed
     /// [`Connection::prepare_hand_over`]: crate::Connection::prepare_hand_over
     /// [`Connection::unwritten_len`]: crate::Connection::unwritten_len
     /// [`Store::from_env`]: crate::connection::handover::Store::from_env
@@ -1039,6 +1041,12 @@ impl<'a> Builder<'a> {
         // caller cannot miss early messages due to a race with the reader task.
         let msg_receiver = activate_msg_stream.then(|| conn.inner.msg_receiver.activate_cloned());
 
+        // Before the reader starts, as the reader cancels this task before it closes the socket.
+        #[cfg(all(target_os = "linux", feature = "handover"))]
+        if settled == Some(Settled::TakesOver) {
+            conn.write_left();
+        }
+
         // Start the socket reader task.
         conn.init_socket_reader(
             socket_read,
@@ -1049,10 +1057,6 @@ impl<'a> Builder<'a> {
             self.validate_bodies,
         );
 
-        #[cfg(all(target_os = "linux", feature = "handover"))]
-        if settled == Some(Settled::TakesOver) {
-            conn.write_left();
-        }
         let (names, flags) = (self.names, self.request_name_flags);
         let requesting = async {
             #[cfg(all(target_os = "linux", feature = "handover"))]
