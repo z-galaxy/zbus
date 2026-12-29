@@ -4,7 +4,11 @@
 use serde::ser::{Serialize, Serializer};
 use std::fmt::Display;
 
-use crate::{Error, Signature, Type, Value, value_display_fmt};
+use crate::{
+    Error, Signature, Type, Value,
+    shared_signature::{SharedSignature, SignatureRef},
+    value_display_fmt,
+};
 
 /// A helper type to wrap `Option<T>` (GVariant's Maybe type) in [`Value`].
 ///
@@ -19,7 +23,7 @@ use crate::{Error, Signature, Type, Value, value_display_fmt};
 )]
 pub struct Maybe<'a> {
     value: Box<Option<Value<'a>>>,
-    signature: Signature,
+    signature: SharedSignature,
 }
 
 impl<'a> Maybe<'a> {
@@ -33,14 +37,14 @@ impl<'a> Maybe<'a> {
         let value_signature = value.value_signature().clone();
         let signature = Signature::maybe(value_signature);
         Self {
-            signature,
+            signature: SharedSignature::new(signature),
             value: Box::new(Some(value)),
         }
     }
 
-    pub(crate) fn just_full_signature(value: Value<'a>, signature: &Signature) -> Self {
+    pub(crate) fn just_full_signature(value: Value<'a>, signature: SignatureRef<'_>) -> Self {
         Self {
-            signature: signature.clone(),
+            signature: signature.into(),
             value: Box::new(Some(value)),
         }
     }
@@ -49,14 +53,14 @@ impl<'a> Maybe<'a> {
     pub fn nothing(value_signature: &Signature) -> Self {
         let signature = Signature::maybe(value_signature.clone());
         Self {
-            signature,
+            signature: SharedSignature::new(signature),
             value: Box::new(None),
         }
     }
 
-    pub(crate) fn nothing_full_signature(signature: &Signature) -> Self {
+    pub(crate) fn nothing_full_signature(signature: SignatureRef<'_>) -> Self {
         Self {
-            signature: signature.clone(),
+            signature: signature.into(),
             value: Box::new(None),
         }
     }

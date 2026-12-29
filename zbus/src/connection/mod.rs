@@ -58,7 +58,8 @@ pub(crate) struct ConnectionInner {
     registered_names: Mutex<HashMap<WellKnownName<'static>, NameStatus>>,
 
     socket_status: Arc<SocketStatus>,
-    socket_write: Mutex<Box<dyn socket::WriteHalf>>,
+    /// In an `Arc`, so that the socket reader can close the socket without holding the connection.
+    socket_write: Arc<Mutex<Box<dyn socket::WriteHalf>>>,
 
     // Our executor
     executor: Executor<'static>,
@@ -81,6 +82,20 @@ pub(crate) struct ConnectionInner {
     method_timeout: Option<Duration>,
     // Cache the credentials.
     credentials: OnceLock<Arc<ConnectionCredentials>>,
+}
+
+impl ConnectionInner {
+    /// Whether the socket reader has ended. No message comes after that.
+    pub(crate) fn reader_ended(&self) -> bool {
+        self.socket_status.reader_ended.load(Ordering::Acquire)
+    }
+
+    /// A listener for the end of the socket reader, among others.
+    ///
+    /// It can also fire while the reader still runs. So check [`Self::reader_ended`] afterwards.
+    pub(crate) fn reader_end_listener(&self) -> EventListener {
+        self.socket_status.closed_event.listen()
+    }
 }
 
 impl Drop for ConnectionInner {
@@ -218,15 +233,7 @@ pub struct Connection {
 impl Connection {
     /// Send `msg` to the peer.
     pub async fn send(&self, msg: &Message) -> Result<()> {
-        #[cfg(unix)]
-        if !msg.data().fds().is_empty() && !self.inner.cap_unix_fd {
-            return Err(Error::Unsupported);
-        }
-
-        self.inner.socket_status.activity_event.notify(usize::MAX);
-        let mut write = self.inner.socket_write.lock().await;
-
-        write.send_message(msg).await
+        self.send_after(|| Ok(()), msg).await
     }
 
     /// Send a method call.
@@ -331,8 +338,10 @@ impl Connection {
 
             Ok(None)
         } else {
-            let pending_call = self.inner.pending_method_calls.register_call(serial);
-            self.send(&msg).await?;
+            // No reply can come in once the socket reader has ended. This then fails to register
+            // the call, and doesn't send it. The reader can end while the call waits for its turn.
+            let register = || self.inner.pending_method_calls.register_call(serial);
+            let pending_call = self.send_after(register, &msg).await?;
 
             Ok(Some(pending_call))
         }
@@ -1107,8 +1116,9 @@ impl Connection {
                     activity_event: Event::new(),
                     closed: AtomicBool::new(false),
                     closed_event: Event::new(),
+                    reader_ended: AtomicBool::new(false),
                 }),
-                socket_write: Mutex::new(auth.socket_write),
+                socket_write: Arc::new(Mutex::new(auth.socket_write)),
                 server_guid: auth.server_guid,
                 #[cfg(unix)]
                 cap_unix_fd,
@@ -1156,16 +1166,42 @@ impl Connection {
 
     /// Returns `true` if the connection has been closed.
     ///
-    /// A connection is considered closed either when the remote peer disconnects, an I/O error
-    /// occurs on the socket, or [`Connection::close`] is called.
+    /// A connection is considered closed either when the remote peer disconnects or sends an
+    /// invalid message, an I/O error occurs on the socket, or [`Connection::close`] is called. It's
+    /// also closed if the task that reads from the socket panics, or if the runtime drops that
+    /// task.
+    ///
+    /// A connection to a bus ignores an invalid message instead, unless it's one of these:
+    ///
+    /// * A message of another version of the D-Bus protocol, or of an unknown byte order.
+    /// * A message whose type or serial number is 0.
+    /// * A message that is longer than D-Bus allows, or whose header fields are.
+    /// * A message whose header fields aren't laid out as the D-Bus specification requires.
+    /// * A message with an invalid `REPLY_SERIAL` or `UNIX_FDS` header field.
+    /// * A message whose file descriptors don't all come in at once.
+    /// * A message that a [`ReadHalf::receive_message`] of your own fails on, unless it puts the
+    ///   whole message at the start of `already_received_bytes`.
+    ///
+    /// If an ignored message is a reply, the method call that its reply serial refers to fails.
+    ///
+    /// If an invalid message ends the connection, zbus then closes the socket, as
+    /// [`Connection::close`] does. The peer sees the end of the connection, even if your program
+    /// keeps the `Connection`. The close waits for any send that is under way, while the connection
+    /// already counts as closed.
+    ///
+    /// zbus also closes the socket on an I/O error of the kind [`io::ErrorKind::InvalidData`], such
+    /// as the one for file descriptors of a message that come in parts. If the peer disconnects, or
+    /// if any other I/O error occurs, the socket stays open until your program closes the
+    /// connection, or drops it.
+    ///
+    /// [`ReadHalf::receive_message`]: socket::ReadHalf::receive_message
     pub fn is_closed(&self) -> bool {
         self.inner.socket_status.closed.load(Ordering::Relaxed)
     }
 
     /// Waits until the connection is closed.
     ///
-    /// A connection is considered closed either when the remote peer disconnects, an I/O error
-    /// occurs on the socket, or [`Connection::close`] is called.
+    /// See [`Connection::is_closed`] for what closes a connection.
     ///
     /// Returns immediately if the connection is already closed.
     pub async fn closed(&self) {
@@ -1231,20 +1267,19 @@ impl Connection {
     /// After this call, all reading and writing operations will fail.
     pub async fn close(self) -> Result<()> {
         self.inner.socket_status.activity_event.notify(usize::MAX);
-        let result = self
-            .inner
-            .socket_write
-            .lock()
-            .await
-            .close()
-            .await
-            .map_err(Into::into);
+        let result = self.inner.socket_write.lock().await.close().await;
         self.inner
             .socket_status
             .closed
             .store(true, Ordering::Release);
         self.inner.socket_status.closed_event.notify(usize::MAX);
-        result
+
+        match result {
+            // The socket isn't connected any more, so nothing is left to close. That's the case if
+            // the socket reader closed it after an invalid message, and the peer is gone too.
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(()),
+            result => result.map_err(Into::into),
+        }
     }
 
     /// Gracefully close the connection, waiting for all other references to be dropped.
@@ -1307,13 +1342,11 @@ impl Connection {
             .socket_reader_task
             .set(
                 SocketReader::new(
+                    self,
                     socket_read,
-                    inner.msg_senders.clone(),
-                    inner.pending_method_calls.clone(),
                     already_read,
                     #[cfg(unix)]
                     already_received_fds,
-                    inner.socket_status.clone(),
                 )
                 .spawn(&inner.executor),
             )
@@ -1326,6 +1359,25 @@ impl Connection {
             .set(name)
             // programmer (probably our) error if this fails.
             .expect("unique name already set");
+    }
+
+    /// Wait until it's the turn of `msg` to be sent. Then run `prepare`, and send `msg` unless
+    /// `prepare` fails.
+    async fn send_after<F, T>(&self, prepare: F, msg: &Message) -> Result<T>
+    where
+        F: FnOnce() -> Result<T>,
+    {
+        #[cfg(unix)]
+        if !msg.data().fds().is_empty() && !self.inner.cap_unix_fd {
+            return Err(Error::Unsupported);
+        }
+
+        self.inner.socket_status.activity_event.notify(usize::MAX);
+        let mut write = self.inner.socket_write.lock().await;
+        let prepared = prepare()?;
+        write.send_message(msg).await?;
+
+        Ok(prepared)
     }
 }
 
@@ -1558,7 +1610,7 @@ mod p2p_tests {
     use zvariant::{Endian, NATIVE_ENDIAN};
 
     use super::{Builder, Connection, socket};
-    use crate::{Guid, Message, MessageStream, Result, conn::AuthMechanism};
+    use crate::{Guid, Message, MessageStream, Proxy, Result, conn::AuthMechanism};
 
     // Same numbered client and server are already paired up.
     async fn test_p2p(
@@ -1661,6 +1713,33 @@ mod p2p_tests {
         test_p2p(server1, client1, server2, client2).await
     }
 
+    /// An invalid message ends a connection, and closes its socket. A program that then closes the
+    /// connection too gets no error, even if the peer is gone by then.
+    #[test]
+    #[timeout(15000)]
+    fn close_after_an_invalid_message() {
+        crate::utils::block_on(async {
+            let (conn, peer) = tcp_p2p_pipe().await.unwrap();
+            {
+                let mut write = peer.inner.socket_write.lock().await;
+                let invalid = [0; 16];
+                write
+                    .sendmsg(
+                        &invalid,
+                        #[cfg(unix)]
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+            }
+            conn.closed().await;
+            peer.closed().await;
+            peer.close().await.unwrap();
+
+            conn.close().await.unwrap();
+        });
+    }
+
     async fn tcp_p2p_pipe() -> Result<(Connection, Connection)> {
         let guid = Guid::generate();
 
@@ -1677,7 +1756,9 @@ mod p2p_tests {
                     .unwrap()
                     .p2p()
                     .auth_mechanism(AuthMechanism::Anonymous),
-                Builder::async_io_tcp_stream(p1).p2p(),
+                Builder::async_io_tcp_stream(p1)
+                    .p2p()
+                    .auth_mechanism(AuthMechanism::Anonymous),
             )
         };
 
@@ -1694,7 +1775,9 @@ mod p2p_tests {
                     .unwrap()
                     .p2p()
                     .auth_mechanism(AuthMechanism::Anonymous),
-                Builder::tcp_stream(p1).p2p(),
+                Builder::tcp_stream(p1)
+                    .p2p()
+                    .auth_mechanism(AuthMechanism::Anonymous),
             )
         };
 
@@ -1738,6 +1821,60 @@ mod p2p_tests {
         let (b1, b0) = (Builder::unix_stream(p1), Builder::unix_stream(p0));
 
         futures_util::try_join!(b1.p2p().build(), b0.server(guid).unwrap().p2p().build(),)
+    }
+
+    // A peer can send a `NameOwnerChanged` signal with any arguments. We ignore one with the wrong
+    // arguments. A proxy then still waits for the reply with the owner of its destination, and
+    // `receive_owner_changed` for the next signal.
+    #[test]
+    #[timeout(15000)]
+    fn name_owner_changed_with_wrong_arguments_is_ignored() {
+        crate::utils::block_on(test_name_owner_changed_with_wrong_arguments()).unwrap();
+    }
+
+    async fn test_name_owner_changed_with_wrong_arguments() -> Result<()> {
+        use futures_lite::FutureExt;
+        use futures_util::StreamExt;
+
+        const BUS: &str = "org.freedesktop.DBus";
+        const NAME: &str = "org.zbus.p2p";
+        const OWNER: &str = ":1.1";
+
+        let name_owner_changed =
+            || Message::signal("/org/freedesktop/DBus", BUS, "NameOwnerChanged")?.sender(BUS);
+
+        let (client, peer) = create_channel_pair().await;
+        let proxy = Proxy::new(&client, NAME, "/", NAME).await?;
+        let mut calls = MessageStream::from(&peer);
+
+        let watch = async {
+            let mut signals = proxy.receive_signal("Test").await?;
+            for sender in [":1.2", OWNER] {
+                let signal = Message::signal("/", NAME, "Test")?.sender(sender)?;
+                peer.send(&signal.build(&())?).await?;
+            }
+            let signal = signals.next().await.unwrap();
+            assert_eq!(signal.header().sender().unwrap(), OWNER);
+
+            let mut owners = proxy.receive_owner_changed().await?;
+            peer.send(&name_owner_changed()?.build(&NAME)?).await?;
+            let changed = name_owner_changed()?.build(&(NAME, "", ":1.3"))?;
+            peer.send(&changed).await?;
+            assert_eq!(owners.next().await.unwrap().unwrap(), ":1.3");
+
+            Ok(())
+        };
+        let answer_calls = async {
+            // The proxy only calls `GetNameOwner`.
+            while let Some(call) = calls.try_next().await? {
+                peer.send(&name_owner_changed()?.build(&NAME)?).await?;
+                peer.reply(&call.header(), &OWNER).await?;
+            }
+
+            Ok(())
+        };
+
+        watch.or(answer_calls).await
     }
 
     // With both backends compiled in, exercise the async-io one end to end. `utils::block_on`
@@ -1888,6 +2025,50 @@ mod p2p_tests {
         let (server2, client2) = create_channel_pair().await;
 
         test_p2p(server1, client1, server2, client2).await
+    }
+
+    // A `Channel` passes a message on as it is. One of another version of the protocol still ends
+    // the connection.
+    #[test]
+    #[timeout(15000)]
+    fn another_protocol_version_over_a_channel() {
+        crate::utils::block_on(async {
+            let (client, server) = create_channel_pair().await;
+            let mut stream = MessageStream::from(&server);
+            let msg = Message::signal("/", "org.zbus.Test", "Test").unwrap();
+            let msg = msg.build(&()).unwrap();
+            let mut header = msg.header();
+            header.primary_mut().set_protocol_version(2);
+            let msg = crate::message::Builder::from(header).build(&()).unwrap();
+
+            client.send(&msg).await.unwrap();
+
+            let error = stream.try_next().await.unwrap_err();
+            assert!(matches!(error, crate::Error::InvalidField), "{error:?}");
+            assert!(stream.try_next().await.unwrap().is_none());
+        });
+    }
+
+    // A `Channel` passes a message on as it is. The connection sets the position of the message
+    // among those that came in.
+    #[test]
+    #[timeout(15000)]
+    fn positions_over_a_channel() {
+        crate::utils::block_on(async {
+            let (client, server) = create_channel_pair().await;
+            let mut stream = MessageStream::from(&server);
+            let msg = Message::signal("/", "org.zbus.Test", "Test").unwrap();
+            let msg = msg.build(&()).unwrap();
+            let mut positions = vec![];
+
+            for _ in 0..3 {
+                client.send(&msg).await.unwrap();
+                let received = stream.try_next().await.unwrap().unwrap();
+                positions.push(received.recv_position());
+            }
+
+            assert!(positions.is_sorted_by(|a, b| a < b), "{positions:?}");
+        });
     }
 
     async fn create_channel_pair() -> (Connection, Connection) {

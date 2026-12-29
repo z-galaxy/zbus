@@ -116,8 +116,13 @@ impl Common {
         let mut n_received_commands = 0;
         'outer: loop {
             while let Some(lf_index) = self.recv_buffer.iter().position(|b| *b == b'\n') {
-                if self.recv_buffer[lf_index - 1] != b'\r' {
+                if lf_index == 0 || self.recv_buffer[lf_index - 1] != b'\r' {
                     return Err(Error::Handshake("Invalid line ending in handshake".into()));
+                }
+
+                // The end of a line can come in along with what makes the line too long.
+                if lf_index + 1 > MAX_LINE_LEN {
+                    return Err(Error::Handshake("Line too long in handshake".into()));
                 }
 
                 #[allow(unused_mut)]
@@ -147,6 +152,19 @@ impl Common {
                 }
             }
 
+            // The buffer now holds no more than the start of the next line.
+            if self.recv_buffer.len() > MAX_LINE_LEN {
+                return Err(Error::Handshake("Line too long in handshake".into()));
+            }
+            // File descriptors come along with a message. The first message comes after the last
+            // line of the handshake. So no line is left to read once there are file descriptors.
+            #[cfg(unix)]
+            if !self.received_fds.is_empty() {
+                return Err(Error::Handshake(
+                    "Unexpected file descriptors in handshake".into(),
+                ));
+            }
+
             let mut buf = vec![0; 1024];
             let res = self.socket.read_mut().recvmsg(&mut buf).await?;
             let read = {
@@ -173,6 +191,13 @@ impl Common {
         Ok(commands)
     }
 }
+
+/// The length of the longest line that a handshake takes, its end included.
+///
+/// The D-Bus specification sets no limit. The reference implementation fails a handshake once more
+/// bytes than this wait in its buffer, and these can be several lines. In practice, the lines of a
+/// handshake are far shorter.
+const MAX_LINE_LEN: usize = 16 * 1024;
 
 #[cfg(unix)]
 type IntoComponentsReturn = (

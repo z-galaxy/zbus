@@ -195,6 +195,10 @@ impl<'a> Builder<'a> {
     /// The to-be-created connection will wait for incoming client authentication handshake and
     /// negotiation messages, for peer-to-peer communications after successful creation.
     ///
+    /// It waits for as long as the client takes. So if a server can have clients that it doesn't
+    /// trust, use [`crate::connection::Builder`] instead. Put a timeout around its `build`, and
+    /// accept other connections meanwhile.
+    ///
     /// This method is only available when the `p2p` feature is enabled.
     ///
     /// **NOTE:** This method is redundant when using [`Builder::authenticated_socket`] since the

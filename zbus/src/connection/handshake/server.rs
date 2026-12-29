@@ -26,6 +26,7 @@ enum ServerHandshakeStep {
 pub struct Server {
     common: Common,
     step: ServerHandshakeStep,
+    num_rejections: usize,
     guid: OwnedGuid,
     #[cfg(unix)]
     client_uid: Option<u32>,
@@ -48,6 +49,7 @@ impl Server {
         Ok(Server {
             common: Common::new(socket, mechanism),
             step: ServerHandshakeStep::WaitingForAuth,
+            num_rejections: 0,
             #[cfg(unix)]
             client_uid,
             #[cfg(windows)]
@@ -105,6 +107,10 @@ impl Server {
         let cmd = Command::Rejected(self.common.mechanism().as_str().into());
         trace!("Sending authentication error");
         self.common.write_command(cmd).await?;
+        self.num_rejections += 1;
+        if self.num_rejections == MAX_REJECTIONS {
+            return Err(Error::Handshake("Client rejected too many times".into()));
+        }
         self.step = ServerHandshakeStep::WaitingForAuth;
 
         Ok(())
@@ -169,7 +175,19 @@ impl Server {
         trace!("Waiting for authentication data");
         let reply = self.common.read_command().await?;
         match (mech, reply) {
-            (AuthMechanism::External, Command::Data(None)) => self.auth_ok().await?,
+            // The client leaves it to its credentials to say who it is.
+            (AuthMechanism::External, Command::Data(None)) => {
+                #[cfg(unix)]
+                let known = self.client_uid.is_some();
+                #[cfg(windows)]
+                let known = self.client_sid.is_some();
+
+                if known {
+                    self.auth_ok().await?;
+                } else {
+                    self.rejected_error().await?;
+                }
+            }
             (AuthMechanism::External, Command::Data(Some(data))) => {
                 self.check_external_auth(&data).await?;
             }
@@ -241,3 +259,9 @@ impl Handshake for Server {
         })
     }
 }
+
+/// How many times the server rejects a client before it gives up on the client.
+///
+/// The D-Bus specification has the server disconnect a client that it rejected too many times. It
+/// doesn't say how many times that is. This is the limit of the reference implementation.
+const MAX_REJECTIONS: usize = 6;

@@ -445,7 +445,7 @@ impl<'d, 'de, 'sig, 'f, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F>
     {
         let v = seed.deserialize(&mut *self.de);
 
-        if self.de.0.pos > self.start + self.len {
+        if self.de.0.pos > self.end_pos() {
             return Err(serde::de::Error::invalid_length(
                 self.len,
                 &format!(">= {}", self.de.0.pos - self.start).as_str(),
@@ -471,7 +471,14 @@ impl<'d, 'de, 'sig, 'f, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F>
     }
 
     fn done(&self) -> bool {
-        self.de.0.pos == self.start + self.len
+        self.de.0.pos == self.end_pos()
+    }
+
+    /// Where the elements end.
+    ///
+    /// On a 32-bit platform, the length can be too large to add to the position of the first one.
+    fn end_pos(&self) -> usize {
+        self.start.saturating_add(self.len)
     }
 
     fn end(&mut self) {

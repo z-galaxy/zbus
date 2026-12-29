@@ -13,14 +13,11 @@ use winnow::{
     token::{any, take},
 };
 use zbus_names::{BusName, ErrorName, InterfaceName, MemberName, UniqueName};
-use zvariant::{
-    Endian, ObjectPath, Signature, Type, Value,
-    serialized::{self, Format},
-};
+use zvariant::{Endian, ObjectPath, Signature, Type, Value, as_value, serialized};
 
 use crate::{
     message::{FieldCode, Message, header::MIN_MESSAGE_SIZE},
-    utils::{padding_for_8_bytes, padding_for_n_bytes},
+    utils::padding_for_n_bytes,
 };
 
 /// A collection of [`Field`] instances.
@@ -268,46 +265,77 @@ impl QuickFields {
         let mut fields = Self::default();
         let mut pos = MIN_MESSAGE_SIZE;
         while pos < end {
-            let code = msg.get(pos + padding_for_8_bytes(pos));
-            if code.is_some_and(|code| *code > FieldCode::UnixFDs as u8) {
-                pos = skip_field(&msg.slice(..end), pos)?;
-                continue;
-            }
-
             let field = msg.slice(pos..end);
-            let ((code, value), len) = field.deserialize::<(FieldCode, Value<'_>)>()?;
-            pos += len;
+            let ((code,), _) = field.deserialize()?;
             match code {
-                FieldCode::Path => fields.path = FieldPos::new(msg, &ObjectPath::try_from(value)?),
+                FieldCode::Path => {
+                    let path: ObjectPath<'_> = read_value(&field, &mut pos)?;
+                    fields.path = FieldPos::new(msg, &path);
+                }
                 FieldCode::Interface => {
-                    fields.interface = FieldPos::new(msg, &InterfaceName::try_from(value)?)
+                    let name: &str = read_value(&field, &mut pos)?;
+                    fields.interface = FieldPos::new(msg, &InterfaceName::try_from(name)?);
                 }
                 FieldCode::Member => {
-                    fields.member = FieldPos::new(msg, &MemberName::try_from(value)?)
+                    let name: &str = read_value(&field, &mut pos)?;
+                    fields.member = FieldPos::new(msg, &MemberName::try_from(name)?);
                 }
                 FieldCode::ErrorName => {
-                    fields.error_name = FieldPos::new(msg, &ErrorName::try_from(value)?)
+                    let name: &str = read_value(&field, &mut pos)?;
+                    fields.error_name = FieldPos::new(msg, &ErrorName::try_from(name)?);
                 }
                 FieldCode::ReplySerial => {
-                    let serial = NonZeroU32::new(value.try_into()?);
-                    fields.reply_serial = Some(serial.ok_or(crate::Error::InvalidSerial)?)
+                    let serial = NonZeroU32::new(read_value(&field, &mut pos)?);
+                    fields.reply_serial = Some(serial.ok_or(crate::Error::InvalidSerial)?);
                 }
                 FieldCode::Destination => {
-                    fields.destination = FieldPos::new(msg, &BusName::try_from(value)?)
+                    let name: &str = read_value(&field, &mut pos)?;
+                    fields.destination = FieldPos::new(msg, &BusName::try_from(name)?);
                 }
                 FieldCode::Sender => {
-                    fields.sender = FieldPos::new(msg, &UniqueName::try_from(value)?)
+                    let name: &str = read_value(&field, &mut pos)?;
+                    fields.sender = FieldPos::new(msg, &UniqueName::try_from(name)?);
                 }
-                FieldCode::Signature => fields.signature = value.try_into()?,
-                FieldCode::UnixFDs => fields.unix_fds = Some(value.try_into()?),
-                // Code 0 is invalid, and those with unknown codes are skipped above.
-                FieldCode::Invalid | FieldCode::Unknown => return Err(crate::Error::InvalidField),
+                FieldCode::Signature => {
+                    let SignatureStr(signature) = read_value(&field, &mut pos)?;
+                    fields.signature = parse_signature(signature)?;
+                }
+                FieldCode::UnixFDs => fields.unix_fds = Some(read_value(&field, &mut pos)?),
+                FieldCode::Invalid => return Err(crate::Error::InvalidField),
+                FieldCode::Unknown => pos = skip_field(&msg.slice(..end), pos)?,
             }
         }
         // zvariant takes a string whose last byte, the 0 that ends it, is past the end of its
         // input.
         if pos > end {
             return Err(crate::Error::InvalidField);
+        }
+
+        Ok(fields)
+    }
+
+    /// Read only the header fields of the message in `msg` that are numbers: how many file
+    /// descriptors the message has, and which message it replies to. The fields take `fields_len`
+    /// bytes.
+    ///
+    /// The other fields are skipped. So this also reads the fields of an invalid message, whatever
+    /// is wrong with the others. It only fails if the fields can't be told apart, or if one of the
+    /// two is invalid.
+    pub fn read_numbers(msg: &serialized::Data<'_, '_>, fields_len: u32) -> crate::Result<Self> {
+        let end = MIN_MESSAGE_SIZE + fields_len as usize;
+        let mut fields = Self::default();
+        let mut pos = MIN_MESSAGE_SIZE;
+        while pos < end {
+            let field = msg.slice(pos..end);
+            let ((code,), _) = field.deserialize()?;
+            match code {
+                FieldCode::ReplySerial => {
+                    let serial = NonZeroU32::new(read_value(&field, &mut pos)?);
+                    fields.reply_serial = Some(serial.ok_or(crate::Error::InvalidSerial)?);
+                }
+                FieldCode::UnixFDs => fields.unix_fds = Some(read_value(&field, &mut pos)?),
+                _ => pos = skip_field(&msg.slice(..end), pos)?,
+            }
         }
 
         Ok(fields)
@@ -350,6 +378,35 @@ impl QuickFields {
     }
 }
 
+/// Read the value of the field that `field` starts with. The value must be a `T`. This advances
+/// `pos` past the field.
+fn read_value<'f, T>(field: &'f serialized::Data<'_, '_>, pos: &mut usize) -> crate::Result<T>
+where
+    T: Deserialize<'f> + Type + 'f,
+{
+    let ((_, value), len) = field.deserialize::<(FieldCode, as_value::Deserialize<'_, T>)>()?;
+    *pos += len;
+
+    Ok(value.0)
+}
+
+/// A signature that is yet to be parsed.
+#[derive(Deserialize, Type)]
+#[zvariant(signature = "g")]
+struct SignatureStr<'s>(&'s str);
+
+/// Parse a signature in the header of a message.
+///
+/// Off Unix, zvariant has no type for a file descriptor. There, this puts the type `u32` in the
+/// place of that type. The body of a message holds a file descriptor as a `u32`: its index among
+/// those that came along with the message.
+fn parse_signature(signature: &str) -> Result<Signature, zvariant::signature::Error> {
+    #[cfg(not(unix))]
+    let signature = signature.replace('h', "u");
+
+    signature.parse()
+}
+
 /// Skip the field at `pos` in `header`, whatever the type of its value, and return where it ends.
 ///
 /// The value isn't decoded, as zvariant fails to decode some of the values that a bus passes on,
@@ -368,53 +425,91 @@ fn skip_field(header: &serialized::Data<'_, '_>, pos: usize) -> crate::Result<us
 
 /// Skip a variant in `depth` containers: the signature of its value, then the value.
 fn skip_variant(input: &mut Input<'_>, endian: Endian, depth: u8) -> Result<(), EmptyError> {
-    let signature = terminated(length_take(any), 0)
-        .try_map(std::str::from_utf8)
-        // zvariant only has a type for handles on Unix. They have the size and alignment of a `u`.
-        .try_map(|signature| signature.replace('h', "u").parse::<Signature>())
-        // An empty signature is of no type, and D-Bus doesn't have the maybe type.
-        .verify(|signature| *signature != Signature::Unit && !signature.contains_maybe())
-        .parse_next(input)?;
+    let signature = terminated(length_take(any), 0).parse_next(input)?;
 
-    skip_value(input, &signature, endian, depth + 1)
+    match skip_value(input, signature, endian, depth + 1)? {
+        [] => Ok(()),
+        // The signature of a variant is that of a single type.
+        _ => Err(EmptyError),
+    }
 }
 
-/// Skip a value of the type of `signature`, in `depth` containers. An array is skipped as a whole,
-/// without a look at its elements.
-fn skip_value(
+/// Skip a value of the first complete type of `signature`, in `depth` containers. The result is the
+/// rest of `signature`.
+///
+/// Nothing reads the value. So this only checks its padding and what tells where it ends. An array
+/// is skipped as a whole, whatever the type of its elements. That type can have more nested arrays
+/// than the specification allows.
+fn skip_value<'s>(
     input: &mut Input<'_>,
-    signature: &Signature,
+    signature: &'s [u8],
     endian: Endian,
     depth: u8,
-) -> Result<(), EmptyError> {
+) -> Result<&'s [u8], EmptyError> {
     // A value can be in no more containers, which also keeps the recursion bounded.
     if depth > MAX_DEPTH {
         return Err(EmptyError);
     }
-    let alignment = signature.alignment(Format::DBus);
-    padding(alignment).parse_next(input)?;
+    let (&code, mut rest) = signature.split_first().ok_or(EmptyError)?;
+    padding(alignment(code)).parse_next(input)?;
     let len = take(4usize).map(|len: &[u8]| endian.read_u32(len));
 
-    match signature {
+    match code {
         // The length of a string, or of a signature, doesn't count the 0 that ends it.
-        Signature::Str | Signature::ObjectPath => (length_take(len), any).void().parse_next(input),
-        Signature::Signature => (length_take(any), any).void().parse_next(input),
-        Signature::Variant => skip_variant(input, endian, depth),
+        b's' | b'o' => (length_take(len), any).void().parse_next(input)?,
+        b'g' => (length_take(any), any).void().parse_next(input)?,
+        b'v' => skip_variant(input, endian, depth)?,
         // The length of an array doesn't count the padding before its first element.
-        Signature::Array(element) => {
-            let element = element.signature().alignment(Format::DBus);
-            length_take(terminated(len, padding(element)))
+        b'a' => {
+            let element_len = complete_type_len(rest)?;
+            length_take(terminated(len, padding(alignment(rest[0]))))
                 .void()
-                .parse_next(input)
+                .parse_next(input)?;
+            rest = &rest[element_len..];
         }
-        Signature::Dict { .. } => length_take(terminated(len, padding(8)))
-            .void()
-            .parse_next(input),
-        Signature::Structure(fields) => fields
-            .iter()
-            .try_for_each(|field| skip_value(input, field, endian, depth + 1)),
-        // The values of any other type are of a fixed size, which is their alignment.
-        _ => take(alignment).void().parse_next(input),
+        b'(' => {
+            while !rest.starts_with(b")") {
+                rest = skip_value(input, rest, endian, depth + 1)?;
+            }
+            rest = &rest[1..];
+        }
+        // The values of the other basic types are of a fixed size. That size is their alignment.
+        code if is_basic(code) => take(alignment(code)).void().parse_next(input)?,
+        _ => return Err(EmptyError),
+    }
+
+    Ok(rest)
+}
+
+/// The length of the first complete type of `signature`.
+fn complete_type_len(signature: &[u8]) -> Result<usize, EmptyError> {
+    match signature.first() {
+        Some(b'a') => Ok(1 + complete_type_len(&signature[1..])?),
+        Some(b'(' | b'{') => {
+            let mut len = 1;
+            while !matches!(signature.get(len), Some(b')' | b'}')) {
+                len += complete_type_len(&signature[len..])?;
+            }
+
+            Ok(len + 1)
+        }
+        Some(&code) if is_basic(code) => Ok(1),
+        _ => Err(EmptyError),
+    }
+}
+
+/// Whether `code` is that of a basic type, or of a variant: a complete type of a single code.
+fn is_basic(code: u8) -> bool {
+    b"ybnqiuhxtdsogv".contains(&code)
+}
+
+/// The alignment of a value of the type whose code is `code`.
+fn alignment(code: u8) -> usize {
+    match code {
+        b'y' | b'g' | b'v' => 1,
+        b'n' | b'q' => 2,
+        b'x' | b't' | b'd' | b'(' | b'{' => 8,
+        _ => 4,
     }
 }
 

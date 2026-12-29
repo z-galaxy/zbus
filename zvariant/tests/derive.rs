@@ -154,3 +154,17 @@ fn derive() {
     let decoded: AStruct<'_> = encoded.deserialize().unwrap().0;
     assert_eq!(decoded, s);
 }
+
+#[test]
+fn struct_from_structure_with_fewer_fields() {
+    #[derive(Value, OwnedValue, Debug, PartialEq)]
+    struct Struct {
+        field1: String,
+        field2: u32,
+    }
+
+    let value = Value::from(("a",));
+    let owned = OwnedValue::try_from(&value).unwrap();
+    assert_eq!(Struct::try_from(value), Err(Error::IncorrectType));
+    assert_eq!(Struct::try_from(owned), Err(Error::IncorrectType));
+}

@@ -34,6 +34,11 @@ pub struct Sequence {
 impl Sequence {
     /// A sequence number that is higher than any other; used by errors that terminate a stream.
     pub(crate) const LAST: Self = Self { recv_seq: u64::MAX };
+
+    /// The position of the message number `recv_seq` of those that a connection received.
+    pub(crate) fn at(recv_seq: u64) -> Self {
+        Self { recv_seq }
+    }
 }
 
 /// A D-Bus Message.
@@ -55,6 +60,7 @@ pub struct Message {
     pub(super) inner: Arc<Inner>,
 }
 
+#[derive(Clone)]
 pub(super) struct Inner {
     pub(crate) primary_header: PrimaryHeader,
     pub(crate) quick_fields: std::sync::OnceLock<QuickFields>,
@@ -131,6 +137,9 @@ impl Message {
         bytes: serialized::Data<'static, 'static>,
         recv_seq: u64,
     ) -> Result<Self> {
+        if bytes.len() < MIN_MESSAGE_SIZE {
+            return Err(Error::InvalidField);
+        }
         let endian = Endian::from(EndianSig::try_from(bytes[0])?);
         if endian != bytes.context().endian() {
             return Err(Error::IncorrectEndian);
@@ -140,6 +149,9 @@ impl Message {
         let quick_fields = QuickFields::read(&bytes, fields_len)?.into();
         let header_len = MIN_MESSAGE_SIZE + fields_len as usize;
         let body_offset = header_len + padding_for_8_bytes(header_len);
+        if body_offset > bytes.len() {
+            return Err(Error::InvalidField);
+        }
 
         Ok(Self {
             inner: Arc::new(Inner {
@@ -150,6 +162,21 @@ impl Message {
                 recv_seq: Sequence { recv_seq },
             }),
         })
+    }
+
+    /// The message, at position `recv_seq` of those that a connection received.
+    ///
+    /// The position is set on the message itself, unless a clone of it is held elsewhere, such as
+    /// by the sender of one that came over a channel. That clone keeps its own position. The
+    /// message is then a new one. It shares the bytes and the file descriptors of this one. A
+    /// message that is at the position already stays as it is.
+    pub(crate) fn at_position(mut self, recv_seq: u64) -> Self {
+        let recv_seq = Sequence { recv_seq };
+        if self.inner.recv_seq != recv_seq {
+            Arc::make_mut(&mut self.inner).recv_seq = recv_seq;
+        }
+
+        self
     }
 
     pub fn primary_header(&self) -> &PrimaryHeader {
@@ -326,9 +353,9 @@ impl fmt::Display for Message {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     #[cfg(unix)]
     use std::os::fd::{AsFd, AsRawFd};
+    use std::{collections::HashMap, sync::Arc};
     use test_log::test;
     #[cfg(unix)]
     use zvariant::Fd;
@@ -338,8 +365,36 @@ mod tests {
         to_bytes,
     };
 
-    use super::{EndianSig, Header, Message, Type};
+    use super::{EndianSig, Header, Message, Sequence, Type};
     use crate::Error;
+
+    /// A message that nothing else holds gets its position in place. One that is held elsewhere
+    /// becomes a new message, and the other one keeps its position. One that is at the position
+    /// already isn't copied.
+    #[test]
+    fn at_position() {
+        let msg = Message::method_call("/", "Test").unwrap();
+        let msg = msg.build(&()).unwrap();
+        let msg = {
+            let held = msg.clone();
+
+            let msg = msg.at_position(0);
+            assert!(Arc::ptr_eq(&msg.inner, &held.inner));
+
+            let msg = msg.at_position(1);
+            assert_eq!(msg.recv_position(), Sequence { recv_seq: 1 });
+            assert_eq!(held.recv_position(), Sequence::default());
+            assert!(!Arc::ptr_eq(&msg.inner, &held.inner));
+            assert_eq!(msg.data()[..], held.data()[..]);
+
+            msg
+        };
+
+        let inner = Arc::as_ptr(&msg.inner);
+        let msg = msg.at_position(2);
+        assert_eq!(msg.recv_position(), Sequence { recv_seq: 2 });
+        assert_eq!(Arc::as_ptr(&msg.inner), inner, "the message was copied");
+    }
 
     #[test]
     fn test() {
@@ -454,6 +509,23 @@ mod tests {
         }
     }
 
+    /// Off Unix, file descriptors in a body are read as the `u32`s that they are in the bytes of
+    /// the message.
+    #[cfg(not(unix))]
+    #[test]
+    fn file_descriptors_in_a_body() {
+        let mut bytes = method_call(&[8, 1, b'g', 0, 2, b'a', b'h', 0]).to_vec();
+        let body = [4, 0, 0, 0, 7, 0, 0, 0];
+        bytes[4] = body.len() as u8;
+        bytes.extend(body);
+        let data = Data::new(bytes, Context::new_dbus(Endian::Little, 0));
+        let msg = Message::from_raw_parts(data, 0).unwrap();
+
+        assert_eq!(msg.header().signature(), "au");
+        assert_eq!(msg.body().signature(), "au");
+        assert_eq!(msg.body().deserialize::<Vec<u32>>().unwrap(), [7]);
+    }
+
     #[test]
     fn nesting_in_unknown_header_fields() {
         // A value can be in 64 containers, 2 of which are the array of the fields and the structure
@@ -474,6 +546,42 @@ mod tests {
         Message::from_raw_parts(method_call(&field), 0).unwrap();
     }
 
+    /// A field with an unknown code is ignored even if the type of its value has more nested arrays
+    /// than the specification allows. The field after it is read. Not every bus counts the arrays
+    /// in a type the same way.
+    #[test]
+    fn arrays_nested_too_deep_in_unknown_header_fields() {
+        // An array of an empty array.
+        let array = [4, 0, 0, 0, 0, 0, 0, 0];
+        for (signature, value) in [
+            ([&[b'a'; 33][..], b"y"].concat(), &array[..]),
+            // As many as a signature has room for.
+            ([&[b'a'; 254][..], b"y"].concat(), &array),
+            // The first field of a structure in an array, and one of a structure between others.
+            ([&b"a("[..], &[b'a'; 32], b"y)"].concat(), &[0; 8]),
+            (
+                [&b"(ut"[..], &[b'a'; 33], b"(yv)u)"].concat(),
+                &[
+                    7, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, //
+                    4, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0,
+                ],
+            ),
+        ] {
+            let mut fields = vec![10, signature.len().try_into().unwrap()];
+            fields.extend(&signature);
+            fields.push(0);
+            let alignment = if signature[0] == b'(' { 8 } else { 4 };
+            fields.resize(fields.len().next_multiple_of(alignment), 0);
+            fields.extend(value);
+            fields.resize(fields.len().next_multiple_of(8), 0);
+            fields.extend([3, 1, b's', 0, 4, 0, 0, 0]);
+            fields.extend(b"Ping\0");
+
+            let msg = Message::from_raw_parts(method_call(&fields), 0).unwrap();
+            assert_eq!(msg.header().member().unwrap(), "Ping", "{signature:?}");
+        }
+    }
+
     #[test]
     fn invalid_header_fields() {
         for field in [
@@ -481,6 +589,10 @@ mod tests {
             &[10, 0, 0][..],
             &[10, 1, b'(', 0, 0, 0, 0, 0],
             &[10, 2, b'm', b'y', 0, 7],
+            // An array whose elements are of no known type. So there's no telling their padding.
+            &[10, 2, b'a', b'z', 0, 0, 0, 0, 0, 0, 0, 0],
+            // Two values in a variant.
+            &[10, 2, b'u', b'u', 0, 0, 0, 0, 7, 0, 0, 0, 7, 0, 0, 0],
             // A signature without the 0 that ends it, and padding that isn't 0.
             &[10, 1, b'y', b'y', 7],
             &[10, 1, b't', 0, 0, 0, 0, 1, 7, 0, 0, 0, 0, 0, 0, 0],
@@ -496,12 +608,62 @@ mod tests {
     }
 
     #[test]
+    fn values_of_known_header_fields() {
+        // The code and the type of each field with a string, a value that's valid for it, and two
+        // that aren't.
+        for (code, ty, valid, invalid) in [
+            (1, b'o', "/org/zbus", ["org/zbus", "/org/"]),
+            (2, b's', "org.zbus.Test", ["Test", "org.zbus.1"]),
+            (3, b's', "Ping", ["", "org.zbus.Ping"]),
+            (4, b's', "org.zbus.Error", ["Error", "org..Error"]),
+            (6, b's', "org.zbus.Test", ["Test", ":1"]),
+            (7, b's', ":1.72", ["org.zbus.Test", ""]),
+        ] {
+            let parse = |ty, value: &str| {
+                let mut field = vec![code, 1, ty, 0];
+                field.extend((value.len() as u32).to_le_bytes());
+                field.extend(value.as_bytes());
+                field.push(0);
+
+                Message::from_raw_parts(method_call(&field), 0)
+            };
+
+            assert!(parse(ty, valid).is_ok(), "{code}");
+            for value in invalid {
+                assert!(parse(ty, value).is_err(), "{code}: {value}");
+            }
+            // The same value, but of the other type.
+            let other = if ty == b's' { b'o' } else { b's' };
+            assert!(parse(other, valid).is_err(), "{code}");
+        }
+
+        // A serial number and a number of FDs. The former can't be 0, but the latter can.
+        for (code, value, valid) in [(5, 1, true), (5, 0, false), (9, 0, true)] {
+            for (ty, valid) in [(b'u', valid), (b'i', false)] {
+                let msg = method_call(&[code, 1, ty, 0, value, 0, 0, 0]);
+                assert_eq!(Message::from_raw_parts(msg, 0).is_ok(), valid, "{code}");
+            }
+        }
+    }
+
+    #[test]
     fn invalid_header_field_code() {
         // A field with the code of a member name, and the same one with code 0, which is invalid.
         for (code, valid) in [(3, true), (0, false)] {
             let bytes = method_call(&[code, 1, b's', 0, 1, 0, 0, 0, b'a', 0]);
             assert_eq!(bytes.deserialize::<Header<'_>>().is_ok(), valid);
             assert_eq!(Message::from_raw_parts(bytes, 0).is_ok(), valid);
+        }
+    }
+
+    #[test]
+    fn incomplete_headers() {
+        let msg = method_call(&[3, 1, b's', 0, 1, 0, 0, 0, b'a', 0]);
+        assert!(msg.len() > 26);
+        // The header ends with the padding that comes before the body, even if there's no body.
+        for len in 0..msg.len() {
+            let data = Data::new(msg[..len].to_vec(), msg.context());
+            Message::from_raw_parts(data, 0).unwrap_err();
         }
     }
 

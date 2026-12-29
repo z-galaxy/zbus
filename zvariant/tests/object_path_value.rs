@@ -1,4 +1,7 @@
-use zvariant::{LE, ObjectPath, Value};
+use zvariant::{
+    LE, ObjectPath, OwnedValue, Value,
+    serialized::{Context, Data},
+};
 
 #[macro_use]
 mod common {
@@ -33,4 +36,14 @@ fn object_path_value() {
             Value::ObjectPath(ObjectPath::try_from("/hello/world").unwrap())
         );
     }
+}
+
+#[test]
+fn invalid_object_path_in_value() {
+    // The signature of the variant, the length of the path, the path, and the 0 that ends it.
+    let bytes = b"\x01o\0\0\x03\0\0\0a/b\0";
+    let data = Data::new(&bytes[..], Context::new_dbus(LE, 0));
+
+    data.deserialize::<Value<'_>>().unwrap_err();
+    data.deserialize::<OwnedValue>().unwrap_err();
 }
