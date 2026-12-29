@@ -173,9 +173,31 @@ impl<'a> TryFrom<Cow<'a, str>> for ObjectPath<'a> {
     }
 }
 
+impl<'a> TryFrom<Str<'a>> for ObjectPath<'a> {
+    type Error = Error;
+
+    fn try_from(value: Str<'a>) -> Result<Self> {
+        validate(value.as_bytes())?;
+
+        Ok(Self(value))
+    }
+}
+
 impl<'o> From<&ObjectPath<'o>> for ObjectPath<'o> {
     fn from(o: &ObjectPath<'o>) -> Self {
         o.clone()
+    }
+}
+
+impl<'a> From<ObjectPath<'a>> for Str<'a> {
+    fn from(path: ObjectPath<'a>) -> Self {
+        path.0
+    }
+}
+
+impl<'a> From<&ObjectPath<'a>> for Str<'a> {
+    fn from(path: &ObjectPath<'a>) -> Self {
+        path.0.clone()
     }
 }
 
@@ -285,6 +307,18 @@ impl<'unowned, 'owned: 'unowned> From<&'owned OwnedObjectPath> for ObjectPath<'u
     }
 }
 
+impl From<OwnedObjectPath> for Str<'_> {
+    fn from(path: OwnedObjectPath) -> Self {
+        path.into_inner().into()
+    }
+}
+
+impl<'a> From<&'a OwnedObjectPath> for Str<'a> {
+    fn from(path: &'a OwnedObjectPath) -> Self {
+        path.as_str().into()
+    }
+}
+
 impl<'a> std::convert::From<ObjectPath<'a>> for OwnedObjectPath {
     fn from(o: ObjectPath<'a>) -> Self {
         OwnedObjectPath(o.into_owned())
@@ -341,6 +375,27 @@ mod unit {
 
         assert_eq!(
             "not a path".parse::<OwnedObjectPath>(),
+            Err(Error::InvalidObjectPath)
+        );
+    }
+
+    #[test]
+    fn paths_convert_into_strings_and_back() {
+        let path = ObjectPath::try_from("/org/example").unwrap();
+        let owned = OwnedObjectPath::from(path.clone());
+
+        for string in [
+            Str::from(&path),
+            Str::from(&owned),
+            Str::from(path.clone()),
+            Str::from(owned.clone()),
+        ] {
+            assert_eq!(string, "/org/example");
+            assert_eq!(ObjectPath::try_from(string).unwrap(), path);
+        }
+
+        assert_eq!(
+            ObjectPath::try_from(Str::from("/org/example/")),
             Err(Error::InvalidObjectPath)
         );
     }
