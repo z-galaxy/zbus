@@ -157,8 +157,9 @@ commands of the authentication handshake in `connection/handshake/`, the parsing
   [`emojis.json`](https://raw.githubusercontent.com/zeenix/gimoji/refs/heads/main/emojis.json)
   rather than typing it: some end with an invisible variation selector (U+FE0F), and commitlint
   fails CI where the summary line doesn't start with one of them, byte for byte.
-- **Changelog**: `CHANGELOG.md` files are managed by [release-plz] — do **not** hand-edit
-  them. Write a good commit message and release-plz will generate the entry at release time.
+- **Changelog**: the `CHANGELOG.md` files only change in the commit of a release: do **not** edit
+  them otherwise. The entries of a release are written from the commit messages, so write good
+  ones.
 - **Changelog-skip trailer**: end a commit message with a `Changelog: skip` git trailer to
   keep it out of the user-facing changelog (use for AI-workflow artifacts such as design docs
   and implementation plans).
@@ -167,8 +168,6 @@ commands of the authentication handshake in `connection/handshake/`, the parsing
   no Unix domain sockets, no threads (`std::thread::spawn` fails and `park` returns at once) and
   no processes (`std::process::id` panics)
 - **Dependencies**: Check compatibility with async runtimes and optional features
-
-[release-plz]: https://release-plz.ieni.dev/
 
 ## Key Files for Understanding
 
