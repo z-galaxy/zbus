@@ -11,6 +11,8 @@
 #   changelog. If a crate is published already, create its GitHub release by hand, on the commit in
 #   the crate's `.cargo_vcs_info.json`.
 # - zbus_macros always has the same version as zbus.
+# - `zbus/fuzz` and `test_fixtures/wasi_p2p` have lockfiles of their own. CI fails if these are out
+#   of date. So a release PR has to record the new versions in them too.
 # - If a run fails or is cancelled, re-run it before the next release PR is merged. A run that you
 #   start by hand on `main` releases too. Each run skips what is released already.
 # - crates.io's trusted publishing is set up for a workflow file of this name. So don't rename it.
