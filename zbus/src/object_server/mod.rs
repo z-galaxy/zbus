@@ -2,6 +2,7 @@
 
 use std::{
     any::Any,
+    io,
     marker::PhantomData,
     sync::{Arc, atomic::Ordering},
 };
@@ -52,6 +53,12 @@ pub(crate) use node::{Node, Unknown};
 ///
 /// All object paths will have the standard interfaces implemented on your behalf, such as
 /// `org.freedesktop.DBus.Introspectable` or `org.freedesktop.DBus.Properties`.
+///
+/// A clone of an `ObjectServer` doesn't keep its [`Connection`] open.
+/// [`Connection::graceful_shutdown`] doesn't wait for such a clone either. Once all references to
+/// the connection are dropped, the methods that register, look up or unregister an interface fail
+/// with an I/O error ([`Error::InputOutput`]) of kind
+/// [`NotConnected`](io::ErrorKind::NotConnected).
 ///
 /// # Example
 ///
@@ -295,6 +302,8 @@ impl ObjectServer {
     {
         let path = path.try_into().map_err(Into::into)?;
         let mut root = self.root().write().await;
+        // If the connection is gone, this fails before anything changes.
+        let connection = self.connection()?;
         let existing_depth = root.existing_depth(&path);
         let (node, manager_path) = root.get_child_mut(&path, true);
         let manager_path = manager_path.map(OwnedObjectPath::from);
@@ -307,7 +316,7 @@ impl ObjectServer {
         }
         let added = node.add_arc_interface(name.clone(), make());
         debug_assert!(added);
-        self.interfaces_added(&root, path, name, existing_depth, manager_path)
+        self.interfaces_added(&connection, &root, path, name, existing_depth, manager_path)
             .await?;
 
         Ok(true)
@@ -345,6 +354,8 @@ impl ObjectServer {
     {
         let path = path.try_into().map_err(Into::into)?;
         let mut root = self.root.write().await;
+        // If the connection is gone, this fails before anything changes.
+        let connection = self.connection()?;
         let (node, manager_path) = root.get_child_mut(&path, false);
         let manager_path = manager_path.map(OwnedObjectPath::from);
         let node = node.ok_or(Error::InterfaceNotFound)?;
@@ -354,8 +365,15 @@ impl ObjectServer {
         // Prune before emitting the (fallible) signals, so that an emission failure can't leave
         // empty nodes behind.
         let pruned = root.remove_node(&path);
-        self.interfaces_removed(&root, path, interface_name, removed, &pruned, manager_path)
-            .await?;
+        self.interfaces_removed(
+            &connection,
+            &root,
+            path,
+            (interface_name, removed),
+            &pruned,
+            manager_path,
+        )
+        .await?;
 
         Ok(!pruned.is_empty())
     }
@@ -370,6 +388,7 @@ impl ObjectServer {
     #[cfg(feature = "object-manager")]
     async fn interfaces_added(
         &self,
+        connection: &Connection,
         root: &Node,
         path: ObjectPath<'_>,
         name: InterfaceName<'static>,
@@ -380,9 +399,9 @@ impl ObjectServer {
             // Just added an object manager. Need to signal all managed objects under it.
             let (node, fallbacks) = root.with_fallbacks(&path);
             let node = node.expect("the object manager was registered at an existing node");
-            let emitter = SignalEmitter::new(&self.connection(), path.clone())?;
+            let emitter = SignalEmitter::new(connection, path.clone())?;
             let objects = node
-                .get_managed_objects(fallbacks, self, &self.connection())
+                .get_managed_objects(fallbacks, self, connection)
                 .await?;
             for (path, owned_interfaces) in objects {
                 let interfaces = owned_interfaces
@@ -400,12 +419,13 @@ impl ObjectServer {
         }
         let signals = root.added_signals(&path, &name, existing_depth, manager_path.as_ref());
 
-        self.emit_manager_signals(signals).await
+        self.emit_manager_signals(connection, signals).await
     }
 
     #[cfg(not(feature = "object-manager"))]
     async fn interfaces_added(
         &self,
+        _connection: &Connection,
         _root: &Node,
         _path: ObjectPath<'_>,
         _name: InterfaceName<'static>,
@@ -423,25 +443,25 @@ impl ObjectServer {
     #[cfg(feature = "object-manager")]
     async fn interfaces_removed(
         &self,
+        connection: &Connection,
         root: &Node,
         path: ObjectPath<'_>,
-        name: InterfaceName<'static>,
-        removed: ArcInterface,
+        (name, removed): (InterfaceName<'static>, ArcInterface),
         pruned: &[OwnedObjectPath],
         manager_path: Option<OwnedObjectPath>,
     ) -> Result<()> {
         let signals = root.removed_signals(&path, &name, &removed, pruned, manager_path.as_ref());
 
-        self.emit_manager_signals(signals).await
+        self.emit_manager_signals(connection, signals).await
     }
 
     #[cfg(not(feature = "object-manager"))]
     async fn interfaces_removed(
         &self,
+        _connection: &Connection,
         _root: &Node,
         _path: ObjectPath<'_>,
-        _name: InterfaceName<'static>,
-        _removed: ArcInterface,
+        _removed: (InterfaceName<'static>, ArcInterface),
         _pruned: &[OwnedObjectPath],
         _manager_path: Option<OwnedObjectPath>,
     ) -> Result<()> {
@@ -450,8 +470,11 @@ impl ObjectServer {
 
     /// Emit `signals` from the `ObjectManager`s that they are for.
     #[cfg(feature = "object-manager")]
-    async fn emit_manager_signals(&self, signals: Vec<ManagerSignal>) -> Result<()> {
-        let connection = self.connection();
+    async fn emit_manager_signals(
+        &self,
+        connection: &Connection,
+        signals: Vec<ManagerSignal>,
+    ) -> Result<()> {
         for signal in signals {
             match signal {
                 ManagerSignal::Added {
@@ -461,7 +484,7 @@ impl ObjectServer {
                 } => {
                     let mut owned_interfaces = Vec::with_capacity(interfaces.len());
                     for (name, iface) in interfaces {
-                        let props = node::properties(&iface, &path, self, &connection).await?;
+                        let props = node::properties(&iface, &path, self, connection).await?;
                         owned_interfaces.push((name, props));
                     }
                     let interfaces = owned_interfaces
@@ -474,7 +497,7 @@ impl ObjectServer {
                             Ok((name.clone(), props))
                         })
                         .collect::<Result<_>>()?;
-                    let emitter = SignalEmitter::new(&connection, manager)?;
+                    let emitter = SignalEmitter::new(connection, manager)?;
                     ObjectManager::interfaces_added(&emitter, path.into(), interfaces).await?;
                 }
                 ManagerSignal::Removed {
@@ -482,7 +505,7 @@ impl ObjectServer {
                     path,
                     interfaces,
                 } => {
-                    let emitter = SignalEmitter::new(&connection, manager)?;
+                    let emitter = SignalEmitter::new(connection, manager)?;
                     ObjectManager::interfaces_removed(&emitter, path.into(), interfaces.into())
                         .await?;
                 }
@@ -546,6 +569,7 @@ impl ObjectServer {
     {
         let path = path.try_into().map_err(Into::into)?;
         let root = self.root().read().await;
+        let conn = self.connection()?;
         let lock = root
             .interface_at(&path, &I::name())
             .map_err(|_| Error::InterfaceNotFound)?
@@ -554,7 +578,6 @@ impl ObjectServer {
         // Ensure what we return can later be downcast safely.
         <dyn Any>::downcast_ref::<I>(&*lock.read().await).ok_or(Error::InterfaceNotFound)?;
 
-        let conn = self.connection();
         // SAFETY: We know that there is a valid path on the node as we already converted w/o error.
         let emitter = SignalEmitter::new(&conn, path).unwrap().into_owned();
 
@@ -796,10 +819,11 @@ impl ObjectServer {
         Ok(())
     }
 
-    pub(crate) fn connection(&self) -> Connection {
+    /// The connection that this object server belongs to, or an error if it's gone.
+    fn connection(&self) -> Result<Connection> {
         self.conn
             .upgrade()
-            .expect("ObjectServer can't exist w/o an associated Connection")
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected).into())
     }
 }
 

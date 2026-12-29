@@ -1,4 +1,4 @@
-use std::{num::NonZeroU32, time::Duration};
+use std::{io, num::NonZeroU32, time::Duration};
 
 use futures_util::{TryStreamExt, try_join};
 use ntest::timeout;
@@ -8,7 +8,7 @@ use zruntime::sync::Event;
 
 use super::{Interface, InterfaceRef};
 use crate::{
-    Connection, Guid, Message, MessageStream, Result,
+    Connection, Error, Guid, Message, MessageStream, Result,
     connection::{Builder, socket::Channel},
     message::Type,
     runtime::{Runtime, test_runtime::under_every_runtime},
@@ -94,6 +94,31 @@ fn option_can_be_set_without_connection() {
 
         server.serve_calls_sequentially(true);
         assert!(!server.serves_calls_sequentially());
+    });
+}
+
+/// An object server that outlives its connection can't register, look up or unregister an
+/// interface.
+#[test]
+#[timeout(15000)]
+fn interfaces_need_the_connection() {
+    under_every_runtime(|runtime| async move {
+        let configure = |builder: Builder<'static>| builder.serve_at(PATH, Spawning);
+        let (service, _client) = connect(&runtime, configure).await;
+        let server = service.object_server().clone();
+        service.graceful_shutdown().await;
+
+        for result in [
+            server.at(PATH, InTurn).await.map(|_| ()),
+            server.at_fallback(PATH, InTurn).await.map(|_| ()),
+            server.interface::<_, Spawning>(PATH).await.map(|_| ()),
+            server.remove::<Spawning, _>(PATH).await.map(|_| ()),
+        ] {
+            let Err(Error::InputOutput(e)) = result else {
+                panic!("the connection is gone, but got {result:?}");
+            };
+            assert_eq!(e.kind(), io::ErrorKind::NotConnected);
+        }
     });
 }
 
