@@ -290,6 +290,51 @@ fn hash() {
     );
 }
 
+/// Check that signatures are ordered by their types and then by those of their children, and that
+/// only equal ones compare as equal.
+#[test]
+fn order() {
+    let strings = [
+        "",
+        "y",
+        "b",
+        "n",
+        "q",
+        "i",
+        "u",
+        "x",
+        "t",
+        "d",
+        "s",
+        "g",
+        "o",
+        "v",
+        #[cfg(unix)]
+        "h",
+        "ay",
+        "as",
+        "aay",
+        "a{ss}",
+        "a{sv}",
+        "a{gy}",
+        "(y)",
+        "(yy)",
+        "(ys)",
+        "(s)",
+        "(ay)",
+        #[cfg(feature = "gvariant")]
+        "my",
+        #[cfg(feature = "gvariant")]
+        "ms",
+    ];
+    let signatures = strings.map(|string| Signature::from_str(string).unwrap());
+    for (i, a) in signatures.iter().enumerate() {
+        for (j, b) in signatures.iter().enumerate() {
+            assert_eq!(a.cmp(b), i.cmp(&j), "`{a}` and `{b}`");
+        }
+    }
+}
+
 fn test_hash(signature1: &Signature, signature2: &Signature) {
     assert_eq!(signature1, signature2);
 

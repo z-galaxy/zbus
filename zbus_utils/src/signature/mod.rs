@@ -597,22 +597,6 @@ impl PartialOrd for Signature {
 impl Ord for Signature {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         match (self, other) {
-            (Signature::Unit, Signature::Unit)
-            | (Signature::U8, Signature::U8)
-            | (Signature::Bool, Signature::Bool)
-            | (Signature::I16, Signature::I16)
-            | (Signature::U16, Signature::U16)
-            | (Signature::I32, Signature::I32)
-            | (Signature::U32, Signature::U32)
-            | (Signature::I64, Signature::I64)
-            | (Signature::U64, Signature::U64)
-            | (Signature::F64, Signature::F64)
-            | (Signature::Str, Signature::Str)
-            | (Signature::Signature, Signature::Signature)
-            | (Signature::ObjectPath, Signature::ObjectPath)
-            | (Signature::Variant, Signature::Variant) => std::cmp::Ordering::Equal,
-            #[cfg(unix)]
-            (Signature::Fd, Signature::Fd) => std::cmp::Ordering::Equal,
             (Signature::Array(a), Signature::Array(b)) => a.cmp(b),
             (
                 Signature::Dict {
@@ -630,7 +614,8 @@ impl Ord for Signature {
             (Signature::Structure(a), Signature::Structure(b)) => a.iter().cmp(b.iter()),
             #[cfg(feature = "gvariant")]
             (Signature::Maybe(a), Signature::Maybe(b)) => a.cmp(b),
-            (_, _) => std::cmp::Ordering::Equal,
+            // Either different types, or the same basic one.
+            _ => self.type_index().cmp(&other.type_index()),
         }
     }
 }
@@ -673,41 +658,46 @@ impl serde::de::Visitor<'_> for SignatureVisitor {
 
 impl Hash for Signature {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.type_index().hash(state);
         match self {
-            Signature::Unit => 0.hash(state),
-            Signature::U8 => 1.hash(state),
-            Signature::Bool => 2.hash(state),
-            Signature::I16 => 3.hash(state),
-            Signature::U16 => 4.hash(state),
-            Signature::I32 => 5.hash(state),
-            Signature::U32 => 6.hash(state),
-            Signature::I64 => 7.hash(state),
-            Signature::U64 => 8.hash(state),
-            Signature::F64 => 9.hash(state),
-            Signature::Str => 10.hash(state),
-            Signature::Signature => 11.hash(state),
-            Signature::ObjectPath => 12.hash(state),
-            Signature::Variant => 13.hash(state),
-            #[cfg(unix)]
-            Signature::Fd => 14.hash(state),
-            Signature::Array(child) => {
-                15.hash(state);
-                child.hash(state);
-            }
+            Signature::Array(child) => child.hash(state),
             Signature::Dict { key, value } => {
-                16.hash(state);
                 key.hash(state);
                 value.hash(state);
             }
-            Signature::Structure(fields) => {
-                17.hash(state);
-                fields.iter().for_each(|f| f.hash(state));
-            }
+            Signature::Structure(fields) => fields.iter().for_each(|f| f.hash(state)),
             #[cfg(feature = "gvariant")]
-            Signature::Maybe(child) => {
-                18.hash(state);
-                child.hash(state);
-            }
+            Signature::Maybe(child) => child.hash(state),
+            _ => (),
+        }
+    }
+}
+
+impl Signature {
+    /// The position of the type among all types, whatever its children are.
+    fn type_index(&self) -> u8 {
+        match self {
+            Signature::Unit => 0,
+            Signature::U8 => 1,
+            Signature::Bool => 2,
+            Signature::I16 => 3,
+            Signature::U16 => 4,
+            Signature::I32 => 5,
+            Signature::U32 => 6,
+            Signature::I64 => 7,
+            Signature::U64 => 8,
+            Signature::F64 => 9,
+            Signature::Str => 10,
+            Signature::Signature => 11,
+            Signature::ObjectPath => 12,
+            Signature::Variant => 13,
+            #[cfg(unix)]
+            Signature::Fd => 14,
+            Signature::Array(_) => 15,
+            Signature::Dict { .. } => 16,
+            Signature::Structure(_) => 17,
+            #[cfg(feature = "gvariant")]
+            Signature::Maybe(_) => 18,
         }
     }
 }
