@@ -342,7 +342,9 @@ mod tests {
                         IoSlice::new(&msg.data()[..]),
                     ];
                     let fds: Vec<_> = msg.data().fds().iter().map(|fd| fd.as_fd()).collect();
-                    let sent = zocket::sendmsg(&server, &bytes, &fds).unwrap();
+                    let sent = zocket::Socket::new(&server)
+                        .send(&zocket::Message::vectored(&bytes).with_fds(&fds))
+                        .unwrap();
                     assert_eq!(sent, answer.len() + msg.data().len());
 
                     server
@@ -546,12 +548,9 @@ mod tests {
         under_every_runtime(|runtime| async move {
             let (client, server) = UnixStream::pair().unwrap();
             let (pipe, _) = io::pipe().unwrap();
-            zocket::sendmsg(
-                &client,
-                &[IoSlice::new(b"\0AUTH EXTERNAL\r\n")],
-                &[pipe.as_fd()],
-            )
-            .unwrap();
+            zocket::Socket::new(&client)
+                .send(&zocket::Message::new(b"\0AUTH EXTERNAL\r\n").with_fds(&[pipe.as_fd()]))
+                .unwrap();
             let server = Server::new(
                 registered(&runtime, server, UnixOps).unwrap().into(),
                 Guid::generate().into(),
@@ -586,7 +585,9 @@ mod tests {
                 let (client, server) = UnixStream::pair().unwrap();
                 let bytes = [IoSlice::new(commands), IoSlice::new(&msg.data()[..])];
                 let fds: Vec<_> = msg.data().fds().iter().map(|fd| fd.as_fd()).collect();
-                zocket::sendmsg(&client, &bytes, &fds).unwrap();
+                zocket::Socket::new(&client)
+                    .send(&zocket::Message::vectored(&bytes).with_fds(&fds))
+                    .unwrap();
                 let server = Server::new(
                     registered(&runtime, server, UnixOps).unwrap().into(),
                     Guid::generate().into(),

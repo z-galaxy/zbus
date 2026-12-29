@@ -15,8 +15,7 @@
 #![cfg(unix)]
 
 use std::{
-    io::{self, IoSlice},
-    mem,
+    io, mem,
     os::{
         fd::{AsFd, BorrowedFd, OwnedFd},
         unix::net::UnixStream,
@@ -37,7 +36,7 @@ pub fn serve(socket: UnixStream) -> zbus::Result<()> {
         return Err(handshake_error("the socket tells no user ID"));
     };
     let mut client = Client {
-        socket,
+        socket: zocket::Socket::new(socket),
         bytes: Vec::new(),
         fds: Vec::new(),
         fd_passing: false,
@@ -108,7 +107,7 @@ fn error(msg: &Message, name: &str) -> zbus::Result<Vec<Message>> {
 
 /// The client at the other end of a socket, and what it sent that is not taken yet.
 struct Client {
-    socket: UnixStream,
+    socket: zocket::Socket<UnixStream>,
     /// The bytes that came in, out of which the commands and messages are taken.
     bytes: Vec<u8>,
     /// The file descriptors that came in, oldest first, for the messages to take.
@@ -219,10 +218,11 @@ impl Client {
     fn recv(&mut self, max: usize) -> io::Result<usize> {
         let have = self.bytes.len();
         self.bytes.resize(have + max, 0);
-        let received = zocket::recvmsg(&self.socket, &mut self.bytes[have..]);
-        let read = received.as_ref().map_or(0, |received| received.len);
+        let received = self.socket.recv(&mut self.bytes[have..]);
+        let read = received.as_ref().map_or(0, |message| message.bytes().len());
+        let fds = received.map(zocket::Message::into_fds);
         self.bytes.truncate(have + read);
-        self.fds.extend(received?.fds);
+        self.fds.extend(fds?);
 
         Ok(read)
     }
@@ -243,8 +243,8 @@ impl Client {
         let mut written = 0;
         while written < bytes.len() {
             let fds = if written == 0 { fds } else { &[] };
-            let buffers = [IoSlice::new(&bytes[written..])];
-            written += zocket::sendmsg(&self.socket, &buffers, fds)?;
+            let message = zocket::Message::new(&bytes[written..]).with_fds(fds);
+            written += self.socket.send(&message)?;
         }
 
         Ok(())

@@ -844,7 +844,7 @@ fn send(source: &IoSource, buffers: &[IoSlice<'_>]) -> io::Result<usize> {
     // that has gone away an error rather than a signal.
     #[cfg(unix)]
     {
-        zocket::sendmsg(source, buffers, &[])
+        zocket::Socket::new(source).send(&zocket::Message::vectored(buffers))
     }
     // As for `recv`. Windows and WASI raise no such signal, so a write to a peer that has gone
     // away is an error there whatever the flags.

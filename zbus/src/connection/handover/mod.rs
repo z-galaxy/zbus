@@ -3335,7 +3335,9 @@ mod tests {
             // of them.
             let fds: Vec<_> = lacking.data().fds().iter().map(|fd| fd.as_fd()).collect();
             let bytes = [IoSlice::new(&before.data()[..]), IoSlice::new(start)];
-            zocket::sendmsg(&peer, &bytes, &fds).unwrap();
+            zocket::Socket::new(&peer)
+                .send(&zocket::Message::vectored(&bytes).with_fds(&fds))
+                .unwrap();
             let received = stream.next().await.unwrap().unwrap();
             assert_eq!(&received.data()[..], &before.data()[..]);
             let conn = Connection::from(&stream);
@@ -3395,7 +3397,7 @@ mod tests {
             let msg = with_fds(1);
             let start = &msg.data()[..msg.data().len() / 2];
             let fds: Vec<_> = msg.data().fds().iter().map(|fd| fd.as_fd()).collect();
-            zocket::sendmsg(&peer, &[IoSlice::new(start)], &fds).unwrap();
+            send_with_fds(&peer, start, &fds);
             wait_until(|| unread_len(&probe) == 0);
             released.open();
 
@@ -7735,7 +7737,9 @@ mod tests {
 
     /// Writes `bytes` to `socket`, with `fds` along with them.
     fn send_with_fds(socket: &UnixStream, bytes: &[u8], fds: &[BorrowedFd<'_>]) {
-        let sent = zocket::sendmsg(socket, &[IoSlice::new(bytes)], fds).unwrap();
+        let sent = zocket::Socket::new(socket)
+            .send(&zocket::Message::new(bytes).with_fds(fds))
+            .unwrap();
         assert_eq!(sent, bytes.len());
     }
 
