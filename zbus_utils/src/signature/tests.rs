@@ -290,6 +290,42 @@ fn hash() {
     );
 }
 
+/// Check that a signature only equals its own string, which can leave out the outer parentheses of
+/// a structure.
+#[test]
+fn compare_with_strings() {
+    let signature = Signature::from_str("(ia(ys)a{sv})").unwrap();
+    assert_eq!(signature, "(ia(ys)a{sv})");
+    assert_eq!(signature, "ia(ys)a{sv}");
+
+    // Reject misplaced or missing delimiters.
+    for string in [
+        "(ia(ys)a{sv}x",
+        "xia(ys)a{sv})",
+        "iaxysxa{sv}",
+        "ia(ys)axsvx",
+        "(iaysa{sv})",
+        "iaysa{sv}",
+    ] {
+        assert_ne!(signature, string);
+    }
+    assert_ne!(Signature::from_str("a(ii)").unwrap(), "aii");
+
+    // The parentheses are all there is of an empty structure.
+    assert_eq!(Signature::structure([]), "()");
+    assert_ne!(Signature::structure([]), "");
+
+    // Characters of more than one byte.
+    for (signature, string) in [
+        ("a{sv}", "a{é}"),
+        ("(i)", "é)"),
+        ("(ii)", "é"),
+        ("as", "aé"),
+    ] {
+        assert_ne!(Signature::from_str(signature).unwrap(), string);
+    }
+}
+
 /// Check that signatures are ordered by their types and then by those of their children, and that
 /// only equal ones compare as equal.
 #[test]

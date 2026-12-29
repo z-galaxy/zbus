@@ -498,93 +498,34 @@ impl Eq for Signature {}
 
 impl PartialEq<&str> for Signature {
     fn eq(&self, other: &&str) -> bool {
-        match self {
-            Signature::Unit => other.is_empty(),
-            Self::Bool => *other == "b",
-            Self::U8 => *other == "y",
-            Self::I16 => *other == "n",
-            Self::U16 => *other == "q",
-            Self::I32 => *other == "i",
-            Self::U32 => *other == "u",
-            Self::I64 => *other == "x",
-            Self::U64 => *other == "t",
-            Self::F64 => *other == "d",
-            Self::Str => *other == "s",
-            Self::Signature => *other == "g",
-            Self::ObjectPath => *other == "o",
-            Self::Variant => *other == "v",
-            #[cfg(unix)]
-            Self::Fd => *other == "h",
-            Self::Array(child) => {
-                if other.len() < 2 || !other.starts_with('a') {
-                    return false;
-                }
+        let len = self.string_len();
+        let outer_parens = match self {
+            // The string can leave out the outer parentheses of a structure.
+            Signature::Structure(fields) if !fields.is_empty() && other.len() + 2 == len => false,
+            _ if other.len() == len => true,
+            _ => return false,
+        };
 
-                child.eq(&other[1..])
-            }
-            Self::Dict { key, value } => {
-                if other.len() < 4 || !other.starts_with("a{") || !other.ends_with('}') {
-                    return false;
-                }
-
-                let (key_str, value_str) = other[2..other.len() - 1].split_at(1);
-
-                key.eq(key_str) && value.eq(value_str)
-            }
-            Self::Structure(fields) => {
-                let string_len = self.string_len();
-                // self.string_len() will always take `()` into account so it can't be a smaller
-                // number than `other.len()`.
-                if string_len < other.len()
-                    // Their length is either equal (i-e `other` has outer `()`) or `other` has no
-                    // outer `()`.
-                    || (string_len != other.len() && string_len != other.len() + 2)
-                {
-                    return false;
-                }
-
-                let fields_str = if string_len == other.len() {
-                    &other[1..other.len() - 1]
-                } else {
-                    // No outer `()`.
-                    if other.is_empty() {
-                        return false;
-                    }
-
-                    other
-                };
-
-                let mut start = 0;
-                for field in fields.iter() {
-                    let len = field.string_len();
-                    let end = start + len;
-                    if end > fields_str.len() {
-                        return false;
-                    }
-                    if !field.eq(&fields_str[start..end]) {
-                        return false;
-                    }
-
-                    start += len;
-                }
-
-                true
-            }
-            #[cfg(feature = "gvariant")]
-            Self::Maybe(child) => {
-                if other.len() < 2 || !other.starts_with('m') {
-                    return false;
-                }
-
-                child.eq(&other[1..])
-            }
-        }
+        // As the lengths are the same, nothing is left of `other` if all writes succeed.
+        self.write_as_string(&mut Expected(other), outer_parens)
+            .is_ok()
     }
 }
 
 impl PartialEq<str> for Signature {
     fn eq(&self, other: &str) -> bool {
         self.eq(&other)
+    }
+}
+
+/// The rest of a string that's expected to be written. Writing anything else is an error.
+struct Expected<'s>(&'s str);
+
+impl fmt::Write for Expected<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0 = self.0.strip_prefix(s).ok_or(fmt::Error)?;
+
+        Ok(())
     }
 }
 
