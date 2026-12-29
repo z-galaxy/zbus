@@ -157,6 +157,12 @@ impl SocketReader {
             )
             .await?;
         self.prev_seq = seq;
+        // The default `ReadHalf::receive_message` fails on a message of another version of the
+        // protocol. A `Channel` passes a message on as it is, and so can a read half of the
+        // program's own.
+        if msg.primary_header().protocol_version() != 1 {
+            return Err(crate::Error::InvalidField);
+        }
 
         Ok(msg)
     }

@@ -109,9 +109,15 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
         )
         .await?;
 
+        let (primary_header, fields_len) = PrimaryHeader::read(&bytes)?;
+        // The D-Bus specification requires a message of another version of the protocol to end the
+        // connection.
+        if primary_header.protocol_version() != 1 {
+            return Err(crate::Error::InvalidField);
+        }
+
         // By this point we have a full primary header, so we know the exact length of the complete
         // message.
-        let (primary_header, fields_len) = PrimaryHeader::read(&bytes)?;
         let header_len = MIN_MESSAGE_SIZE + fields_len as usize;
         let body_padding = padding_for_8_bytes(header_len);
         let body_len = primary_header.body_len() as usize;
@@ -459,6 +465,19 @@ mod tests {
 
         let error = receive(&mut bytes, &mut fds_of(&msg)).unwrap_err();
         assert!(matches!(error, crate::Error::MissingParameter(_)));
+    }
+
+    #[test]
+    fn another_protocol_version() {
+        let msg = Message::method_call("/", "Ping")
+            .unwrap()
+            .build(&())
+            .unwrap();
+        let mut bytes = msg.data().to_vec();
+        bytes[3] = 2;
+
+        let error = receive(&mut bytes, &mut vec![]).unwrap_err();
+        assert!(matches!(error, crate::Error::InvalidField));
     }
 
     /// Receive a message that the handshake already received, along with its FDs.
