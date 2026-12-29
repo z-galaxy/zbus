@@ -155,11 +155,10 @@ jobs:
   #
   # Nor are they worth it for a draft, which is pushed to again and again: they run once it is
   # marked as ready for review, and for each push after that. A release changes nothing that they
-  # measure either: its pull request, which release-plz opens from a branch of its own, only bumps
-  # versions and changelogs, and so does its merge, which `release.yml` tells apart by the release
-  # emoji of its commits, as this does. Wherever they don't run, CodSpeed takes the results of the
-  # walltime ids from the run that it compares this one with, and the job that runs them, which
-  # needs this one, is skipped with it.
+  # measure either: its pull request, whose title starts with the release emoji, only bumps versions
+  # and changelogs, and so does its merge, whose commits have this emoji. Wherever they don't run,
+  # CodSpeed takes the results of the walltime ids from the run that it compares this one with, and
+  # the job that runs them, which needs this one, is skipped with it.
   #
   # In the container, the home directory and the workspace are at other paths than on a hosted
   # runner, and GitHub's cache only restores what was saved from the same paths: the build goes on
@@ -171,7 +170,7 @@ jobs:
     container: ubuntu:22.04
     if: >-
       ${{ needs.changes.outputs.measured == 'true' && !github.event.pull_request.draft &&
-      !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-plz-')) &&
+      !startsWith(github.event.pull_request.title, '🔖') &&
       !(github.event_name == 'push' && contains(join(github.event.commits.*.message), '🔖')) }}
     timeout-minutes: 30
     steps:
