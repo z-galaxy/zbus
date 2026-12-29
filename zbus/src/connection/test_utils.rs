@@ -80,6 +80,13 @@ pub(crate) const CAP: usize = 16;
 /// calls of `CAP` bytes. It still takes such a message in several calls.
 pub(crate) const BIG_CAP: usize = 64 * 1024;
 
+/// A signal longer than the buffer of a socket holds.
+pub(crate) fn big_signal() -> Message {
+    Message::signal("/org/zbus/Test", "org.zbus.Test", "Big")
+        .build(&vec![0u8; 1024 * 1024])
+        .unwrap()
+}
+
 /// Has `conn` call the bus that `bus` plays, which answers through `answer`, and waits for the
 /// reply, which comes in after whatever the bus sent before.
 pub(crate) async fn ping<A>(conn: &Connection, bus: &mut MessageStream, answer: A)

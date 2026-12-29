@@ -2522,7 +2522,7 @@ mod tests {
             names::{NameSignals, NameStatus, RegisteredName},
             socket::{BoxedSplit, Channel, ReadHalf, RecvmsgResult, Split, WriteHalf},
             socket_write::Unwritten,
-            test_utils::ping,
+            test_utils::{big_signal, ping},
         },
         fdo::{ReleaseNameReply, RequestNameFlags, RequestNameReply},
         message::{Flags, Sequence, Type, header::next_serial},
@@ -8134,13 +8134,6 @@ mod tests {
         msgs.iter()
             .map(|msg| msg.header().member().unwrap().to_string())
             .collect()
-    }
-
-    /// A signal longer than the buffer of a socket holds.
-    fn big_signal() -> Message {
-        Message::signal(PATH, INTERFACE, "Big")
-            .build(&vec![0u8; 1024 * 1024])
-            .unwrap()
     }
 
     /// Poll `first`, a hand-over of `conn`, until the connection stopped reading and the task of

@@ -1060,7 +1060,7 @@ mod tests {
         connection::{
             Builder,
             socket::{Channel, ReadHalf, Socket, Split, WriteHalf},
-            test_utils::{BIG_CAP, CAP, over_a_half_of_your_own},
+            test_utils::{BIG_CAP, CAP, big_signal, over_a_half_of_your_own},
         },
         runtime::{
             IoSource, Runtime,
@@ -2330,13 +2330,6 @@ mod tests {
     /// A signal that carries `n`.
     fn signal(n: u32) -> Message {
         Message::signal(PATH, INTERFACE, "Test").build(&n).unwrap()
-    }
-
-    /// A signal longer than the buffer of a socket holds.
-    fn big_signal() -> Message {
-        Message::signal(PATH, INTERFACE, "Big")
-            .build(&vec![0u8; 1024 * 1024])
-            .unwrap()
     }
 
     /// How many bytes the first send of a `FailingMidway` takes.
