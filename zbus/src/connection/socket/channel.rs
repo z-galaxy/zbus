@@ -14,7 +14,7 @@ use crate::{
     Message,
     conn::AuthMechanism,
     fdo::ConnectionCredentials,
-    message::{PrimaryHeader, header::MIN_MESSAGE_SIZE},
+    message::{Received, header::MIN_MESSAGE_SIZE},
 };
 
 /// An in-process channel-based socket.
@@ -79,22 +79,24 @@ impl super::ReadHalf for Reader {
         // Whole messages, as a connection over a channel that was handed over leaves unread, go
         // first. Part of one can only have come in over some other socket, and can't go on over a
         // channel, so it is left where it is rather than lost.
-        if !already_received_bytes.is_empty() {
+        while !already_received_bytes.is_empty() {
             let len = match already_received_bytes.len() {
                 have if have < MIN_MESSAGE_SIZE => return Err(not_whole()),
-                have => match PrimaryHeader::parse_with_len(already_received_bytes)? {
-                    (_, len) if have < len => return Err(not_whole()),
-                    (_, len) => len,
+                have => match Received::message_len(already_received_bytes)? {
+                    len if have < len => return Err(not_whole()),
+                    len => len,
                 },
             };
-
-            return take_message(
+            let msg = take_message(
                 seq,
                 len,
                 already_received_bytes,
                 #[cfg(unix)]
                 already_received_fds,
-            );
+            )?;
+            if let Some(msg) = msg {
+                return Ok(msg);
+            }
         }
         #[cfg(unix)]
         if !already_received_fds.is_empty() {
@@ -307,6 +309,37 @@ mod tests {
 
         assert_eq!(received.data().fds().len(), 1);
         assert!(bytes.is_empty() && fds.is_empty());
+    }
+
+    /// The read half of a channel ignores messages of unknown types among those that were already
+    /// received.
+    #[test]
+    fn a_reader_ignores_a_message_of_an_unknown_type_already_received() {
+        let (channel, peer) = Channel::pair();
+        let (mut reader, mut writer) = (channel.reader, peer.writer);
+        let msgs = [1u32, 2].map(|n| Message::method_call("/", "Test").build(&n).unwrap());
+        let mut unknown = msgs[0].data().to_vec();
+        unknown[1] = 5;
+        // The first message comes between two to ignore. The second one comes over the channel.
+        let mut bytes = [&unknown, &msgs[0].data()[..], &unknown].concat();
+
+        futures_lite::future::block_on(async {
+            writer.send_message(&msgs[1]).await.unwrap();
+            for sent in &msgs {
+                let received = reader
+                    .receive_message(
+                        0,
+                        &mut bytes,
+                        #[cfg(unix)]
+                        &mut vec![],
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(&received.data()[..], &sent.data()[..]);
+            }
+        });
+
+        assert!(bytes.is_empty());
     }
 
     /// A channel carries whole messages, so its read half fails on part of one that it is given

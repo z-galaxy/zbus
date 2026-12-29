@@ -14,7 +14,7 @@ pub(super) enum ParseError {
     TooLarge,
     /// The first byte isn't an endian signature.
     Endian,
-    /// The message type is unknown.
+    /// The message type is invalid, or unknown where only a message of a known type will do.
     MessageType,
     /// The serial number is 0.
     Serial,

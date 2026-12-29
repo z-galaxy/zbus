@@ -18,6 +18,7 @@ use crate::{
     Error, Result,
     wire::{
         DynamicDeserialize, DynamicType, Signature, Type, Variant,
+        shared_signature::SharedSignature,
         variant::{SignatureSeed, value_display_fmt},
     },
 };
@@ -34,7 +35,7 @@ use crate::{
 #[derive(Debug, Hash, PartialEq, PartialOrd, Eq, Ord)]
 pub struct Array<'a> {
     elements: Elements<'a>,
-    signature: Signature,
+    signature: SharedSignature,
 }
 
 impl<'a> Array<'a> {
@@ -44,28 +45,36 @@ impl<'a> Array<'a> {
 
         Array {
             elements: Elements::default(),
+            signature: SharedSignature::new(signature),
+        }
+    }
+
+    pub(crate) fn new_full_signature<S>(signature: S) -> Array<'a>
+    where
+        S: Into<SharedSignature>,
+    {
+        let signature = signature.into();
+        assert!(matches!(*signature, Signature::Array(_)));
+
+        Array {
+            elements: Elements::default(),
             signature,
         }
     }
 
-    pub(crate) fn new_full_signature(signature: &Signature) -> Array<'a> {
-        assert!(matches!(signature, Signature::Array(_)));
-
-        Array {
-            elements: Elements::default(),
-            signature: signature.clone(),
-        }
-    }
-
     /// An array of bytes, whose signature is `signature`, that holds `bytes` as they are.
-    pub(crate) fn from_bytes(signature: &Signature, bytes: Vec<u8>) -> Array<'a> {
+    pub(crate) fn from_bytes<S>(signature: S, bytes: Vec<u8>) -> Array<'a>
+    where
+        S: Into<SharedSignature>,
+    {
+        let signature = signature.into();
         debug_assert!(
-            matches!(signature, Signature::Array(child) if child.signature() == &Signature::U8)
+            matches!(&*signature, Signature::Array(child) if child.signature() == &Signature::U8)
         );
 
         Array {
             elements: Elements::from_bytes(bytes),
-            signature: signature.clone(),
+            signature,
         }
     }
 
@@ -75,7 +84,7 @@ impl<'a> Array<'a> {
     ///
     /// if `element`'s signature doesn't match the element signature `self` was created for.
     pub fn append<'e: 'a>(&mut self, element: Variant<'e>) -> Result<()> {
-        match &self.signature {
+        match &*self.signature {
             Signature::Array(child) if element.value_signature() != child.signature() => {
                 return Err(Error::signature_mismatch(
                     element.value_signature(),
@@ -94,7 +103,7 @@ impl<'a> Array<'a> {
     /// Get all the elements.
     ///
     /// An array of bytes (`ay`) holds its bytes as they are, so the first call on one, or the first
-    /// dereference of it to a slice, makes a [`Variant`] of each byte, which takes 64 bytes on
+    /// dereference of it to a slice, makes a [`Variant`] of each byte, which takes 48 bytes on
     /// 64-bit targets, and the array keeps them for as long as it lives. The rest of the API, such
     /// as [`Array::get`] or the conversion to a `Vec<u8>`, works on the bytes.
     ///
@@ -132,7 +141,7 @@ impl<'a> Array<'a> {
 
     /// Get the signature of the elements in the `Array`.
     pub fn element_signature(&self) -> &Signature {
-        match &self.signature {
+        match &*self.signature {
             Signature::Array(child) => child.signature(),
             _ => unreachable!("Incorrect `Array` signature"),
         }
@@ -244,14 +253,14 @@ pub(crate) fn array_display_fmt(
 
 /// Use this to deserialize an [Array].
 pub struct ArraySeed {
-    signature: Signature,
+    signature: SharedSignature,
     phantom: std::marker::PhantomData<()>,
 }
 
 impl ArraySeed {
     fn new(signature: &Signature) -> ArraySeed {
         ArraySeed {
-            signature: signature.clone(),
+            signature: signature.into(),
             phantom: std::marker::PhantomData,
         }
     }
@@ -259,13 +268,13 @@ impl ArraySeed {
 
 impl DynamicType for Array<'_> {
     fn signature(&self) -> Signature {
-        self.signature.clone()
+        Signature::clone(&self.signature)
     }
 }
 
 impl DynamicType for ArraySeed {
     fn signature(&self) -> Signature {
-        self.signature.clone()
+        Signature::clone(&self.signature)
     }
 }
 
@@ -300,11 +309,10 @@ where
 {
     fn from(values: Vec<T>) -> Self {
         let elements = Elements::collect(T::SIGNATURE, values.into_iter().map(Variant::new));
-        let signature = Signature::array(T::SIGNATURE.clone());
 
         Self {
             elements,
-            signature,
+            signature: SharedSignature::from_static(Vec::<T>::SIGNATURE),
         }
     }
 }
@@ -318,11 +326,10 @@ where
             T::SIGNATURE,
             values.iter().map(|value| Variant::new(value.clone())),
         );
-        let signature = Signature::array(T::SIGNATURE.clone());
 
         Self {
             elements,
-            signature,
+            signature: SharedSignature::from_static(<[T]>::SIGNATURE),
         }
     }
 }
@@ -355,7 +362,7 @@ impl<'a> From<&'a [Fd<'_>]> for Array<'a> {
 
         Self {
             elements: Elements::Variants(elements),
-            signature: Signature::array(Fd::SIGNATURE.clone()),
+            signature: SharedSignature::from_static(<[Fd<'_>]>::SIGNATURE),
         }
     }
 }
@@ -429,7 +436,7 @@ impl<'de> DeserializeSeed<'de> for ArraySeed {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ArrayVisitor {
-    signature: Signature,
+    signature: SharedSignature,
 }
 
 impl<'de> Visitor<'de> for ArrayVisitor {
@@ -444,7 +451,7 @@ impl<'de> Visitor<'de> for ArrayVisitor {
         V: SeqAccess<'de>,
     {
         SignatureSeed {
-            signature: &self.signature,
+            signature: self.signature.as_ref(),
         }
         .visit_array(visitor)
     }
@@ -453,7 +460,7 @@ impl<'de> Visitor<'de> for ArrayVisitor {
 /// The elements of an [`Array`].
 ///
 /// An array of bytes holds its bytes as they are once it has any, rather than a [`Variant`] of
-/// each, which takes 64 bytes on 64-bit targets. The traits treat the elements as `Variant`s,
+/// each, which takes 48 bytes on 64-bit targets. The traits treat the elements as `Variant`s,
 /// whatever the array holds, so that `Array` derives them as it did when it held only `Variant`s.
 enum Elements<'a> {
     Variants(Vec<Variant<'a>>),
@@ -734,8 +741,8 @@ mod tests {
 
     #[test]
     #[cfg(target_pointer_width = "64")]
-    fn a_variant_takes_64_bytes() {
-        assert_eq!(std::mem::size_of::<Variant<'static>>(), 64);
+    fn a_variant_takes_48_bytes() {
+        assert_eq!(std::mem::size_of::<Variant<'static>>(), 48);
     }
 
     #[test]

@@ -6,8 +6,8 @@ use serde::{
 use std::fmt::{Display, Write};
 
 use crate::wire::{
-    DynamicDeserialize, DynamicType, OwnedVariant, Signature, Variant, value_display_fmt,
-    variant::SignatureSeed,
+    DynamicDeserialize, DynamicType, OwnedVariant, Signature, Variant,
+    shared_signature::SharedSignature, value_display_fmt, variant::SignatureSeed,
 };
 
 /// Use this to efficiently build a [`Structure`].
@@ -24,6 +24,11 @@ impl<'a> StructureBuilder<'a> {
     /// Same as `StructureBuilder::default()`.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create a new `StructureBuilder` with room for `num_fields` fields, and no more.
+    pub(crate) fn with_capacity(num_fields: usize) -> Self {
+        Self(Vec::with_capacity(num_fields))
     }
 
     /// Append `field` to `self`.
@@ -83,15 +88,18 @@ impl<'a> StructureBuilder<'a> {
 
         Ok(Structure {
             fields: self.0,
-            signature,
+            signature: SharedSignature::new(signature),
         })
     }
 
     /// Same as `build` except Signature is provided.
-    pub(crate) fn build_with_signature<'s: 'a>(self, signature: &Signature) -> Structure<'a> {
+    pub(crate) fn build_with_signature<S>(self, signature: S) -> Structure<'a>
+    where
+        S: Into<SharedSignature>,
+    {
         Structure {
             fields: self.0,
-            signature: signature.clone(),
+            signature: signature.into(),
         }
     }
 }
@@ -99,7 +107,7 @@ impl<'a> StructureBuilder<'a> {
 /// Use this to deserialize a [`Structure`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructureSeed {
-    signature: Signature,
+    signature: SharedSignature,
 }
 
 impl StructureSeed {
@@ -109,7 +117,7 @@ impl StructureSeed {
     #[must_use]
     pub fn new_unchecked(signature: &Signature) -> Self {
         StructureSeed {
-            signature: signature.clone(),
+            signature: signature.into(),
         }
     }
 }
@@ -122,7 +130,9 @@ impl TryFrom<Signature> for StructureSeed {
             return Err(crate::Error::IncorrectType);
         }
 
-        Ok(StructureSeed { signature })
+        Ok(StructureSeed {
+            signature: SharedSignature::new(signature),
+        })
     }
 }
 
@@ -140,7 +150,7 @@ impl<'de> DeserializeSeed<'de> for StructureSeed {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StructureVisitor {
-    signature: Signature,
+    signature: SharedSignature,
 }
 
 impl<'de> Visitor<'de> for StructureVisitor {
@@ -155,7 +165,7 @@ impl<'de> Visitor<'de> for StructureVisitor {
         V: SeqAccess<'de>,
     {
         SignatureSeed {
-            signature: &self.signature,
+            signature: self.signature.as_ref(),
         }
         .visit_struct(visitor)
     }
@@ -169,7 +179,7 @@ impl<'de> Visitor<'de> for StructureVisitor {
 #[derive(Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Structure<'a> {
     fields: Vec<Variant<'a>>,
-    signature: Signature,
+    signature: SharedSignature,
 }
 
 impl<'a> Structure<'a> {
@@ -213,7 +223,7 @@ impl<'a> Structure<'a> {
                 .iter()
                 .map(|v| v.try_to_owned().map(Into::into))
                 .collect::<crate::Result<_>>()?,
-            signature: self.signature.to_owned(),
+            signature: self.signature.clone(),
         })
     }
 
@@ -280,13 +290,13 @@ pub(crate) fn structure_display_fmt(
 
 impl DynamicType for Structure<'_> {
     fn signature(&self) -> Signature {
-        self.signature.clone()
+        Signature::clone(&self.signature)
     }
 }
 
 impl DynamicType for StructureSeed {
     fn signature(&self) -> Signature {
-        self.signature.clone()
+        Signature::clone(&self.signature)
     }
 }
 
@@ -299,7 +309,9 @@ impl<'a> DynamicDeserialize<'a> for Structure<'a> {
             s => Signature::structure([s.clone()]),
         };
 
-        Ok(StructureSeed { signature })
+        Ok(StructureSeed {
+            signature: SharedSignature::new(signature),
+        })
     }
 }
 
@@ -341,10 +353,12 @@ macro_rules! tuple_impls {
             {
                 type Error = crate::Error;
 
-                fn try_from(mut s: Structure<'a>) -> core::result::Result<Self, Self::Error> {
+                fn try_from(s: Structure<'a>) -> core::result::Result<Self, Self::Error> {
+                    let mut fields = s.fields.into_iter();
+
                     Ok((
                     $(
-                         $name::try_from(s.fields.remove(0))?,
+                        $name::try_from(fields.next().ok_or(crate::Error::IncorrectType)?)?,
                     )+
                     ))
                 }
@@ -417,7 +431,7 @@ pub struct OwnedStructure(pub Structure<'static>);
 
 /// Use this to deserialize an [`OwnedStructure`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OwnedStructureSeed(Signature);
+pub struct OwnedStructureSeed(SharedSignature);
 
 impl DynamicType for OwnedStructure {
     fn signature(&self) -> Signature {
@@ -427,7 +441,7 @@ impl DynamicType for OwnedStructure {
 
 impl DynamicType for OwnedStructureSeed {
     fn signature(&self) -> Signature {
-        self.0.clone()
+        Signature::clone(&self.0)
     }
 }
 

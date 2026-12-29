@@ -37,9 +37,14 @@ pub(crate) struct QuickFields {
 
 impl QuickFields {
     /// The number of file descriptors that accompany the message.
-    #[cfg(unix)]
     pub(crate) fn unix_fds(&self) -> Option<u32> {
         self.unix_fds
+    }
+
+    /// The serial number of the message that the message replies to.
+    #[cfg(feature = "comms")]
+    pub(crate) fn reply_serial(&self) -> Option<NonZeroU32> {
+        self.reply_serial
     }
 
     /// Check that the fields that a message of type `msg_type` requires are all there.

@@ -7,11 +7,14 @@ use winnow::{Parser, token::any};
 use super::{ByteOrder, Input, PResult, ParseError};
 use crate::message::{Flags, PrimaryHeader, Type};
 
-/// The primary header of a message in byte order `O`.
+/// The primary header of a message in byte order `O`. `None` if the message is of a type that the
+/// specification doesn't define.
 ///
 /// `O` is the byte order that the endian signature, the first byte, gave, so that byte isn't
 /// checked again.
-pub(super) fn primary_header<O: ByteOrder>(input: &mut Input<'_>) -> PResult<PrimaryHeader> {
+pub(super) fn primary_header<O: ByteOrder>(
+    input: &mut Input<'_>,
+) -> PResult<Option<PrimaryHeader>> {
     (
         any,
         any.try_map(message_type),
@@ -23,27 +26,33 @@ pub(super) fn primary_header<O: ByteOrder>(input: &mut Input<'_>) -> PResult<Pri
     )
         .map(
             |(_, msg_type, flags, protocol_version, body_len, serial_num)| {
-                PrimaryHeader::from_parts(
-                    O::ENDIAN_SIG,
-                    msg_type,
-                    flags,
-                    protocol_version,
-                    body_len,
-                    serial_num,
-                )
+                msg_type.map(|msg_type| {
+                    PrimaryHeader::from_parts(
+                        O::ENDIAN_SIG,
+                        msg_type,
+                        flags,
+                        protocol_version,
+                        body_len,
+                        serial_num,
+                    )
+                })
             },
         )
         .parse_next(input)
 }
 
-/// The type of a message, from its code.
-fn message_type(code: u8) -> Result<Type, ParseError> {
+/// The type of a message, from its code. `None` for a code that the specification doesn't define.
+///
+/// The specification requires messages of unknown types to be ignored. It defines type 0 as
+/// invalid, so that one is an error.
+fn message_type(code: u8) -> Result<Option<Type>, ParseError> {
     match code {
-        1 => Ok(Type::MethodCall),
-        2 => Ok(Type::MethodReturn),
-        3 => Ok(Type::Error),
-        4 => Ok(Type::Signal),
-        _ => Err(ParseError::MessageType),
+        0 => Err(ParseError::MessageType),
+        1 => Ok(Some(Type::MethodCall)),
+        2 => Ok(Some(Type::MethodReturn)),
+        3 => Ok(Some(Type::Error)),
+        4 => Ok(Some(Type::Signal)),
+        _ => Ok(None),
     }
 }
 

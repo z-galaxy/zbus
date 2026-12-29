@@ -17,18 +17,43 @@ use zbus_utils::{
 
 use super::{
     ByteOrder, Input, PResult, ParseError, QuickFields,
-    body::MAX_DEPTH,
+    body::{MAX_DEPTH, alignment, complete_type_len, is_basic},
     quick_fields::{Field, FieldPos},
 };
 use crate::{
     Signature,
     message::FieldCode,
-    wire::{DICT_ENTRY_ALIGNMENT_DBUS, Endian},
+    wire::{Endian, signature::platform_signature},
 };
 
 /// The header fields, up to the end of `input`, which is where the fields end.
 pub(super) fn fields<O: ByteOrder>(input: &mut Input<'_>) -> PResult<QuickFields> {
     repeat_till(0.., preceded(padding(8), field::<O>), eof)
+        .map(|(fields, _)| fields)
+        .parse_next(input)
+}
+
+/// The header fields of an invalid message, up to the end of `input`. That is where the fields end.
+///
+/// Only the fields that tell what goes with the message are read: how many file descriptors it has,
+/// and which message it replies to. The others are skipped, like those with unknown codes. So it
+/// doesn't matter what is wrong with their values.
+#[cfg(feature = "comms")]
+pub(super) fn invalid_fields(input: &mut Input<'_>, endian: Endian) -> PResult<QuickFields> {
+    let number = |input: &mut Input<'_>| match variant_signature(input)? {
+        b'u' => take(4usize)
+            .map(|bytes: &[u8]| endian.read_u32(bytes))
+            .parse_next(input),
+        _ => Err(ParseError::Field),
+    };
+    let skipped = |input: &mut Input<'_>| skip_variant(input, endian, 2);
+    let field = dispatch! {any;
+        REPLY_SERIAL => number.try_map(reply_serial).map(Field::ReplySerial),
+        UNIX_FDS => number.map(Field::UnixFds),
+        _ => skipped.map(|()| Field::Unknown),
+    };
+
+    repeat_till(0.., preceded(padding(8), field), eof)
         .map(|(fields, _)| fields)
         .parse_next(input)
 }
@@ -132,7 +157,7 @@ fn body_signature(input: &mut Input<'_>) -> PResult<Field> {
     let len = any(input)?;
     let (pos, signature) = nul_terminated(input, len.into())?;
 
-    Signature::from_message_body_bytes(signature)
+    Signature::from_message_body_bytes(&platform_signature(signature))
         .map(|signature| Field::signature(signature, pos))
         .map_err(|_| ParseError::Signature)
 }
@@ -153,52 +178,59 @@ fn unknown_field<O: ByteOrder>(input: &mut Input<'_>) -> PResult<Field> {
 fn skip_variant(input: &mut Input<'_>, endian: Endian, depth: u8) -> PResult<()> {
     let len = any(input)?;
     let (_, signature) = nul_terminated(input, len.into())?;
-    let signature = Signature::from_bytes(signature).map_err(|_| ParseError::Field)?;
-    // An empty signature is of no type. Where zbus_utils is built for GVariant as well, a signature
-    // can have the maybe type, which has no alignment in D-Bus.
-    if len == 0 || signature.contains_maybe() {
-        return Err(ParseError::Field);
-    }
 
-    skip_value(input, &signature, endian, depth + 1)
+    match skip_value(input, signature, endian, depth + 1)? {
+        [] => Ok(()),
+        // The signature of a variant is that of a single type.
+        _ => Err(ParseError::Field),
+    }
 }
 
-/// Skip a value of the type of `signature`, in `depth` containers, reading no more of it than its
-/// padding and what tells where it ends.
-fn skip_value(
+/// Skip a value of the first complete type of `signature`, in `depth` containers. The result is the
+/// rest of `signature`.
+///
+/// Nothing reads the value. So this only checks its padding and what tells where it ends. An array
+/// is skipped as a whole, whatever the type of its elements. That type can have more nested arrays
+/// than the specification allows.
+fn skip_value<'s>(
     input: &mut Input<'_>,
-    signature: &Signature,
+    signature: &'s [u8],
     endian: Endian,
     depth: u8,
-) -> PResult<()> {
+) -> PResult<&'s [u8]> {
     // A value can be in no more containers, which also keeps the recursion bounded.
     if depth > MAX_DEPTH {
         return Err(ParseError::Field);
     }
-    let alignment = signature.alignment_dbus();
-    padding(alignment).parse_next(input)?;
+    let (&code, mut rest) = signature.split_first().ok_or(ParseError::Field)?;
+    padding(alignment(code)).parse_next(input)?;
     let len = take(4usize).map(|bytes: &[u8]| endian.read_u32(bytes));
 
-    match signature {
+    match code {
         // The length of a string, or of a signature, doesn't count the 0 that ends it.
-        Signature::Str | Signature::ObjectPath => (length_take(len), any).void().parse_next(input),
-        Signature::Signature => (length_take(any), any).void().parse_next(input),
-        Signature::Variant => skip_variant(input, endian, depth),
+        b's' | b'o' => (length_take(len), any).void().parse_next(input)?,
+        b'g' => (length_take(any), any).void().parse_next(input)?,
+        b'v' => skip_variant(input, endian, depth)?,
         // The length of an array doesn't count the padding before its first element.
-        Signature::Array(element) => {
-            length_take(terminated(len, padding(element.alignment_dbus())))
+        b'a' => {
+            let element_len = complete_type_len(rest).map_err(|_| ParseError::Field)?;
+            length_take(terminated(len, padding(alignment(rest[0]))))
                 .void()
-                .parse_next(input)
+                .parse_next(input)?;
+            rest = &rest[element_len..];
         }
-        Signature::Dict { .. } => length_take(terminated(len, padding(DICT_ENTRY_ALIGNMENT_DBUS)))
-            .void()
-            .parse_next(input),
-        Signature::Structure(fields) => fields
-            .iter()
-            .try_for_each(|field| skip_value(input, field, endian, depth + 1)),
-        // The values of any other type are of a fixed size, which is their alignment.
-        _ => take(alignment).void().parse_next(input),
+        b'(' => {
+            while !rest.starts_with(b")") {
+                rest = skip_value(input, rest, endian, depth + 1)?;
+            }
+            rest = &rest[1..];
+        }
+        // The values of the other basic types are of a fixed size. That size is their alignment.
+        code if is_basic(code) => take(alignment(code)).void().parse_next(input)?,
+        _ => return Err(ParseError::Field),
     }
+
+    Ok(rest)
 }
 
 /// The padding up to the next multiple of `alignment` from the start of the message, all of whose

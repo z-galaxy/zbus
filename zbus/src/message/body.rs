@@ -96,6 +96,9 @@ impl Body {
     }
 
     /// The signature of the body.
+    ///
+    /// Only Unix has file descriptors. On other platforms, the signature has a `u32` (`u`) in the
+    /// place of a file descriptor (`h`). The body holds each file descriptor as such a number.
     pub fn signature(&self) -> &Signature {
         self.msg.quick_fields().signature()
     }

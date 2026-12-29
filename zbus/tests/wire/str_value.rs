@@ -1,6 +1,10 @@
 use zbus::{
     Variant,
-    wire::{LE, serialized::Context, to_bytes},
+    wire::{
+        LE,
+        serialized::{Context, Data},
+        to_bytes,
+    },
 };
 
 #[test]
@@ -33,4 +37,14 @@ fn str_value() {
     assert_eq!(encoded.len(), 10);
     let (v, _) = encoded.deserialize::<Variant<'_>>().unwrap();
     assert_eq!(v, Variant::new("c"));
+}
+
+#[test]
+fn string_longer_than_the_data() {
+    // On a 32-bit platform, the end of the second one is past the greatest `usize`.
+    for len in [7, u32::MAX] {
+        let bytes = [&len.to_le_bytes()[..], b"hello\0"].concat();
+        let data = Data::new(bytes, Context::new(LE, 0));
+        data.deserialize::<&str>().unwrap_err();
+    }
 }

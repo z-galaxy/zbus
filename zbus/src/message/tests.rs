@@ -6,7 +6,7 @@ use std::num::NonZeroU32;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use test_log::test;
 
-use super::{MAX_MESSAGE_SIZE, Message, Sequence, Type, parser};
+use super::{MAX_MESSAGE_SIZE, Message, Received, Sequence, Type, parser};
 use crate::{
     Error,
     wire::{Endian, serialized::Data},
@@ -197,8 +197,9 @@ fn with_sender() {
 }
 
 /// A message that nothing else holds gets its position in place, and one held elsewhere
-/// becomes a new message, which leaves the position of the one held elsewhere as it was.
-#[cfg(feature = "p2p")]
+/// becomes a new message, which leaves the position of the one held elsewhere as it was. One that
+/// is at the position already isn't copied.
+#[cfg(feature = "comms")]
 #[test]
 fn at_position() {
     use std::sync::Arc;
@@ -207,6 +208,9 @@ fn at_position() {
 
     let msg = Message::method_call("/", "Test").build(&()).unwrap();
     let held = msg.clone();
+
+    let msg = msg.at_position(0);
+    assert!(Arc::ptr_eq(&msg.inner, &held.inner));
 
     let msg = msg.at_position(1);
     assert_eq!(msg.recv_position(), Sequence { recv_seq: 1 });
@@ -251,6 +255,55 @@ fn protocol_version() {
 
     let error = Message::from_raw_parts(data, 0).unwrap_err();
     assert_eq!(error, Error::InvalidField);
+}
+
+/// A message of an unknown type is one to ignore if the rest of it is well-formed. There's no
+/// `Message` for it. The specification defines type 0 as invalid.
+#[test]
+fn unknown_types() {
+    let m = Message::method_call("/org/zbus/Test", "Ping")
+        .build(&())
+        .unwrap();
+    let of_type = |msg_type| {
+        let mut bytes = m.data().bytes().to_vec();
+        bytes[1] = msg_type;
+
+        bytes
+    };
+    let received = |bytes: Vec<u8>| -> crate::Result<Option<Message>> {
+        let received = Received::check(
+            &bytes,
+            #[cfg(unix)]
+            0,
+        )?;
+
+        // SAFETY: `bytes` are those that were just checked.
+        Ok(unsafe {
+            received.into_message(
+                bytes,
+                #[cfg(unix)]
+                vec![],
+                0,
+            )
+        })
+    };
+
+    for msg_type in [5, 255] {
+        let bytes = of_type(msg_type);
+        assert!(received(bytes.clone()).unwrap().is_none(), "{msg_type}");
+        let data = Data::new(bytes, m.data().context());
+        let error = Message::from_raw_parts(data, 0).unwrap_err();
+        assert_eq!(error, Error::InvalidField, "{msg_type}");
+    }
+
+    assert_eq!(received(of_type(0)).unwrap_err(), Error::InvalidField);
+    let mut malformed = of_type(5);
+    let path = malformed
+        .windows(14)
+        .position(|w| w == b"/org/zbus/Test")
+        .unwrap();
+    malformed[path] = b'.';
+    assert_eq!(received(malformed).unwrap_err(), Error::InvalidObjectPath);
 }
 
 #[test]
@@ -514,6 +567,35 @@ fn validating_unknown_header_fields() {
 
         assert_eq!(msg.body().validate().is_ok(), valid);
     }
+}
+
+/// Off Unix, file descriptors in a body are read as the `u32`s that they are in the bytes of the
+/// message. So are those in a variant.
+#[cfg(not(unix))]
+#[test]
+fn file_descriptors_in_a_body() {
+    use crate::{Variant, as_variant, message::Header};
+
+    let msg = received(b"ah", &[4, 0, 0, 0, 7, 0, 0, 0]);
+    assert_eq!(msg.header().signature(), "au");
+    let (header, _) = msg.data().deserialize::<Header<'_>>().unwrap();
+    assert_eq!(header.signature(), "au");
+    assert_eq!(msg.body().signature(), "au");
+    assert_eq!(msg.body().deserialize::<Vec<u32>>().unwrap(), [7]);
+
+    let body = received(b"v", &[1, b'h', 0, 0, 7, 0, 0, 0]).body();
+    assert_eq!(body.deserialize::<Variant<'_>>().unwrap(), Variant::U32(7));
+    // Expecting a `u32` in the variant is an error, as it is on Unix.
+    let value = body.deserialize::<as_variant::Deserialize<'_, u32>>();
+    assert!(value.is_err());
+    // An empty array, so only the signature has the type.
+    let body = received(
+        b"v",
+        &[4, b'a', b'(', b'h', b')', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    )
+    .body();
+    let array = body.deserialize::<Variant<'_>>().unwrap();
+    assert_eq!(array.value_signature(), "a(u)");
 }
 
 /// A body is sent as the values that it holds, one after the other, and read back with the

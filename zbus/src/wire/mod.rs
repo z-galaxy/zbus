@@ -251,6 +251,8 @@ pub mod dbus;
 pub mod signature;
 pub use signature::Signature;
 
+mod shared_signature;
+
 mod str;
 pub use str::*;
 

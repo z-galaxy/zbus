@@ -1,12 +1,25 @@
+use std::{
+    io::{Read, Write},
+    net::{Shutdown, TcpListener, TcpStream},
+};
+
 use crate::wire::{Endian, NATIVE_ENDIAN};
+#[cfg(feature = "proxy")]
+use futures_util::StreamExt;
 use futures_util::TryStreamExt;
 use ntest::timeout;
 use test_log::test;
 use zruntime::sync::Event;
 
+#[cfg(unix)]
+use super::test_utils::over_a_half_of_your_own;
 use super::{Builder, Connection, socket};
+#[cfg(feature = "proxy")]
+use crate::Proxy;
 #[cfg(all(unix, feature = "tokio", feature = "default-rt"))]
 use crate::runtime::Runtime;
+#[cfg(unix)]
+use crate::runtime::test_runtime::under_every_runtime;
 use crate::{Guid, Message, MessageStream, Result, conn::AuthMechanism};
 
 // Same numbered client and server are already paired up.
@@ -127,6 +140,34 @@ async fn tcp_p2p_pipe() -> Result<(Connection, Connection)> {
     )
 }
 
+// An invalid message ends a connection, and closes its socket. A program that then closes the
+// connection too gets no error, even if the peer is gone by then.
+#[test]
+#[timeout(15000)]
+fn close_after_an_invalid_message() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    peer.write_all(b"\0AUTH ANONYMOUS 7a627573\r\nBEGIN\r\n")
+        .unwrap();
+    peer.write_all(&[0; 16]).unwrap();
+
+    crate::utils::block_on(async {
+        let conn = Builder::tcp_stream(stream)
+            .server(Guid::generate())
+            .p2p()
+            .auth_mechanism(AuthMechanism::Anonymous)
+            .build()
+            .await
+            .unwrap();
+        conn.closed().await;
+        peer.read_to_end(&mut vec![]).unwrap();
+        peer.shutdown(Shutdown::Both).unwrap();
+
+        conn.close().await.unwrap();
+    });
+}
+
 // The server side of a connection keeps the credentials of the client that its handshake
 // looked up, and gives them while a send holds the socket up.
 #[cfg(unix)]
@@ -170,6 +211,85 @@ async fn unix_p2p_pipe() -> Result<(Connection, Connection)> {
         Builder::unix_stream(p1).p2p().build(),
         Builder::unix_stream(p0).server(guid).p2p().build(),
     )
+}
+
+// The D-Bus specification requires messages of unknown types to be ignored. Such a message reaches
+// no stream. The connection goes on with the messages after it.
+#[cfg(unix)]
+#[test]
+#[timeout(15000)]
+fn a_message_of_an_unknown_type_leaves_the_connection_open() {
+    use std::io::Write;
+
+    under_every_runtime(|runtime| async move {
+        let (conn, mut peer, _) = over_a_half_of_your_own(&runtime, None, None).await;
+        let mut stream = MessageStream::from(&conn);
+        let signal = Message::signal("/", "org.zbus.p2p", "Test")
+            .build(&())
+            .unwrap();
+        let mut unknown = signal.data().to_vec();
+        unknown[1] = 5;
+
+        peer.write_all(&unknown).unwrap();
+        peer.write_all(signal.data()).unwrap();
+
+        let msg = stream.try_next().await.unwrap().unwrap();
+        assert_eq!(msg.data().bytes(), signal.data().bytes());
+        assert!(!conn.is_closed(), "the connection is closed");
+    });
+}
+
+// A peer can send a `NameOwnerChanged` signal with any arguments. We ignore one with the wrong
+// arguments. A proxy then still waits for the reply with the owner of its destination, and
+// `receive_owner_changed` for the next signal.
+#[cfg(feature = "proxy")]
+#[test]
+#[timeout(15000)]
+fn name_owner_changed_with_wrong_arguments_is_ignored() {
+    use futures_lite::FutureExt;
+
+    const BUS: &str = "org.freedesktop.DBus";
+    const NAME: &str = "org.zbus.p2p";
+    const OWNER: &str = ":1.1";
+
+    let name_owner_changed =
+        || Message::signal("/org/freedesktop/DBus", BUS, "NameOwnerChanged").sender(BUS);
+
+    crate::utils::block_on(async {
+        let (client, peer) = create_channel_pair().await;
+        let proxy = Proxy::new(&client, NAME, "/", NAME).await?;
+        let mut calls = MessageStream::from(&peer);
+
+        let watch = async {
+            let mut signals = proxy.receive_signal("Test").await?;
+            for sender in [":1.2", OWNER] {
+                let signal = Message::signal("/", NAME, "Test").sender(sender);
+                peer.send(&signal.build(&())?).await?;
+            }
+            let signal = signals.next().await.unwrap();
+            assert_eq!(signal.header().sender().unwrap(), OWNER);
+
+            let mut owners = proxy.receive_owner_changed().await?;
+            peer.send(&name_owner_changed().build(&NAME)?).await?;
+            let changed = name_owner_changed().build(&(NAME, "", ":1.3"))?;
+            peer.send(&changed).await?;
+            assert_eq!(owners.next().await.unwrap().unwrap(), ":1.3");
+
+            Result::Ok(())
+        };
+        let answer_calls = async {
+            // The proxy only calls `GetNameOwner`.
+            while let Some(call) = calls.try_next().await? {
+                peer.send(&name_owner_changed().build(&NAME)?).await?;
+                peer.reply(&call.header(), &OWNER).await?;
+            }
+
+            Ok(())
+        };
+
+        watch.or(answer_calls).await
+    })
+    .unwrap();
 }
 
 // A connection built outside every Tokio context lands on zruntime, even where Tokio is
@@ -222,6 +342,29 @@ async fn test_channel_pair() -> Result<()> {
     let (server2, client2) = create_channel_pair().await;
 
     test_p2p(server1, client1, server2, client2).await
+}
+
+// A `Channel` passes a message on as it is. One of another version of the protocol still ends the
+// connection.
+#[test]
+#[timeout(15000)]
+fn another_protocol_version_over_a_channel() {
+    crate::utils::block_on(async {
+        let (client, server) = create_channel_pair().await;
+        let mut stream = MessageStream::from(&server);
+        let msg = Message::signal("/", "org.zbus.Test", "Test")
+            .build(&())
+            .unwrap();
+        let mut header = msg.header();
+        header.primary_mut().set_protocol_version(2);
+        let msg = crate::message::Builder::from(header).build(&()).unwrap();
+
+        client.send(&msg).await.unwrap();
+
+        let error = stream.try_next().await.unwrap_err();
+        assert_eq!(error, crate::Error::InvalidField);
+        assert!(stream.try_next().await.unwrap().is_none());
+    });
 }
 
 async fn create_channel_pair() -> (Connection, Connection) {

@@ -12,6 +12,7 @@ use crate::{
         container_depths::ContainerDepths,
         de::{DeserializerCommon, ValueParseStage},
         serialized::Context,
+        signature::platform_signature,
         utils::*,
     },
 };
@@ -709,7 +710,7 @@ impl<'de, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> SeqAccess<'de>
                 let value_start = sig_end + 1;
 
                 let slice = subslice(self.de.0.bytes, sig_start..sig_end)?;
-                let signature = Signature::from_bytes(slice)?;
+                let signature = Signature::from_bytes(&platform_signature(slice))?;
                 super::reject_maybe(&signature)?;
 
                 let ctxt = Context::new(

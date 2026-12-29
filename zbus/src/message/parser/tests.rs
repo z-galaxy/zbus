@@ -1,3 +1,5 @@
+#[cfg(feature = "comms")]
+use std::num::NonZeroU32;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -6,7 +8,9 @@ use std::{
 use serde::de::IgnoredAny;
 use test_log::test;
 
-use super::{parse, validate_header};
+#[cfg(feature = "comms")]
+use super::parse_invalid;
+use super::{parse, parse_any_type, validate_header};
 use crate::{
     Error, MaxDepthExceeded, ObjectPath, Signature, Variant,
     message::{FieldCode, Fields, Header, Message, PrimaryHeader, Type, header::MIN_MESSAGE_SIZE},
@@ -63,6 +67,15 @@ fn decoding_fields_of_another_type() {
         Error::Failure("invalid value: string \"ay\", expected a value of signature `o`".into())
     );
     assert_eq!(parse(&bytes).unwrap_err(), Error::InvalidField);
+
+    // A reply serial and a number of file descriptors are each a `u32`. A handle isn't one, even
+    // off Unix, where zbus reads the handles in a body as `u32`s.
+    for code in [FieldCode::ReplySerial, FieldCode::UnixFDs] {
+        let bytes = raw_header(&[code as u8, 1, b'h', 0, 7, 0, 0, 0]);
+        let data = Data::new(&bytes[..], Context::new(LE, 0));
+        assert!(data.deserialize::<Header<'_>>().is_err(), "{code:?}");
+        assert_eq!(parse(&bytes).unwrap_err(), Error::InvalidField, "{code:?}");
+    }
 }
 
 #[test]
@@ -115,10 +128,34 @@ fn unknown_fields() {
     assert_eq!(header(&bytes).member().unwrap(), "Ping");
     assert_same(&bytes);
 
-    // The file descriptor of a handle isn't looked up. There are handles on Unix only.
+    // The file descriptor of a handle isn't looked up.
     let bytes = raw_header(&[10, 1, b'h', 0, 7, 0, 0, 0]);
-    assert_eq!(parse(&bytes).is_ok(), cfg!(unix));
+    assert!(parse(&bytes).is_ok());
     assert_same(&bytes);
+}
+
+/// A field with an unknown code is ignored on every platform, even if its value holds handles. The
+/// fields after it are read.
+#[test]
+fn handles_in_unknown_fields() {
+    for field in [
+        &[10, 1, b'h', 0, 7, 0, 0, 0][..],
+        // In an array, in a structure, as the key of a dict, and in a variant in the variant.
+        &[10, 2, b'a', b'h', 0, 0, 0, 0, 4, 0, 0, 0, 7, 0, 0, 0],
+        &[10, 4, b'(', b'y', b'h', b')', 0, 0, 7, 0, 0, 0, 7, 0, 0, 0],
+        &[
+            10, 5, b'a', b'{', b'h', b'y', b'}', 0, 5, 0, 0, 0, 0, 0, 0, 0, //
+            7, 0, 0, 0, 7, 0, 0, 0,
+        ],
+        &[10, 1, b'v', 0, 1, b'h', 0, 0, 7, 0, 0, 0, 0, 0, 0, 0],
+    ] {
+        let member = [&[3, 1, b's', 0, 4, 0, 0, 0], &b"Ping\0"[..]].concat();
+        let bytes = raw_header(&[field, &member].concat());
+        assert_eq!(header(&bytes).member().unwrap(), "Ping", "{field:?}");
+        // The value is valid if the message has the file descriptor.
+        assert!(validate_header(&bytes, 8).is_ok(), "{field:?}");
+        assert!(!is_valid(&bytes), "{field:?}");
+    }
 }
 
 #[test]
@@ -129,6 +166,16 @@ fn invalid_unknown_fields() {
         (&[10, 0, 0][..], Error::InvalidField),
         (&[10, 1, b'(', 0, 0, 0, 0, 0], Error::InvalidField),
         (&[10, 1, b'y', b'y', 7], Error::InvalidField),
+        // An array whose elements are of no known type. So there's no telling their padding.
+        (
+            &[10, 2, b'a', b'z', 0, 0, 0, 0, 0, 0, 0, 0],
+            Error::InvalidField,
+        ),
+        // Two values in a variant.
+        (
+            &[10, 2, b'u', b'u', 0, 0, 0, 0, 7, 0, 0, 0, 7, 0, 0, 0],
+            Error::InvalidField,
+        ),
         // A string, and an array, that run past the end of the fields.
         (
             &[10, 1, b's', 0, 2, 0, 0, 0, b'a', b'b'],
@@ -154,8 +201,6 @@ fn invalid_unknown_fields() {
         &[10, 1, b'b', 0, 2, 0, 0, 0],
         // An array whose length isn't a multiple of the size of its elements.
         &[10, 2, b'a', b'u', 0, 0, 0, 0, 2, 0, 0, 0, 7, 0],
-        // Two values in a variant.
-        &[10, 2, b'u', b'u', 0, 0, 0, 0, 7, 0, 0, 0, 7, 0, 0, 0],
     ] {
         let bytes = raw_header(field);
         assert!(parse(&bytes).unwrap().2.unknown(), "{field:?}");
@@ -188,6 +233,100 @@ fn nesting_in_unknown_fields() {
             assert_eq!(decoded.is_ok(), decodes, "{variants}");
             assert_same(&bytes);
         }
+    }
+}
+
+/// A field with an unknown code is ignored even if the type of its value has more nested arrays
+/// than the specification allows. The fields after it are read. Not every bus counts the arrays in
+/// a type the same way.
+#[test]
+fn arrays_nested_too_deep_in_unknown_fields() {
+    // An array of an empty array.
+    let array = [4, 0, 0, 0, 0, 0, 0, 0];
+    for (signature, value) in [
+        ([&[b'a'; 33][..], b"y"].concat(), &array[..]),
+        // As many as a signature has room for.
+        ([&[b'a'; 254][..], b"y"].concat(), &array),
+        // The first field of a structure in an array, and one of a structure between others.
+        ([&b"a("[..], &[b'a'; 32], b"y)"].concat(), &[0; 8]),
+        (
+            [&b"(ut"[..], &[b'a'; 33], b"(yv)u)"].concat(),
+            &[
+                7, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, //
+                4, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0,
+            ],
+        ),
+    ] {
+        let mut field = vec![10, signature.len().try_into().unwrap()];
+        field.extend(&signature);
+        field.push(0);
+        let alignment = if signature[0] == b'(' { 8 } else { 4 };
+        field.resize(field.len().next_multiple_of(alignment), 0);
+        field.extend(value);
+        let member = [3, 1, b's', 0, 4, 0, 0, 0, b'P', b'i', b'n', b'g', 0];
+        let bytes = header_of(&[&field, &member]);
+
+        assert_eq!(header(&bytes).member().unwrap(), "Ping", "{signature:?}");
+        assert!(!is_valid(&bytes), "{signature:?}");
+        assert_same(&bytes);
+    }
+}
+
+/// An invalid message tells how many file descriptors it has and which message it replies to. It
+/// doesn't matter what is wrong with its other fields, nor where those are.
+#[cfg(feature = "comms")]
+#[test]
+fn fields_of_an_invalid_message() {
+    let nested = [&[8, 1, b'g', 0, 34][..], &[b'a'; 33], b"y\0"].concat();
+    for invalid in [
+        // A member that isn't a name, and one whose value isn't a string.
+        &[3, 1, b's', 0, 4, 0, 0, 0, b'P', b'.', b'n', b'g', 0][..],
+        &[3, 1, b'u', 0, 7, 0, 0, 0],
+        // A destination that only some buses take for a unique name.
+        &[6, 1, b's', 0, 2, 0, 0, 0, b':', b'1', 0],
+        // The signature of a body that has more nested arrays than the specification allows.
+        &nested,
+        // The code that the specification defines as invalid.
+        &[0, 1, b'u', 0, 7, 0, 0, 0],
+    ] {
+        for fields in [
+            [&UNIX_FDS, &REPLY_SERIAL, invalid],
+            [&REPLY_SERIAL, invalid, &UNIX_FDS],
+            [invalid, &UNIX_FDS, &REPLY_SERIAL],
+        ] {
+            let bytes = header_of(&fields);
+            assert!(parse(&bytes).is_err(), "{fields:?}");
+
+            let parsed = parse_invalid(&bytes).unwrap();
+            assert_eq!(parsed.unix_fds(), Some(2), "{fields:?}");
+            assert_eq!(parsed.reply_serial(), NonZeroU32::new(7), "{fields:?}");
+        }
+    }
+}
+
+/// An invalid message doesn't tell what goes with it if its fields can't be told apart, or if a
+/// field that tells comes twice or has a wrong value.
+#[cfg(feature = "comms")]
+#[test]
+fn fields_of_an_invalid_message_that_dont_tell() {
+    for (fields, error) in [
+        (&[&UNIX_FDS[..], &UNIX_FDS][..], Error::InvalidField),
+        (&[&REPLY_SERIAL, &REPLY_SERIAL], Error::InvalidField),
+        // An `i32` for a `u32`, and a serial number of 0.
+        (&[&[9, 1, b'i', 0, 2, 0, 0, 0]], Error::InvalidField),
+        (&[&[5, 1, b'i', 0, 7, 0, 0, 0]], Error::InvalidField),
+        (&[&[5, 1, b'u', 0, 0, 0, 0, 0]], Error::InvalidField),
+        // A value of no known type, one that runs past the end of the fields, and padding that
+        // isn't 0.
+        (&[&[3, 1, b'z', 0, 0, 0, 0, 0]], Error::InvalidField),
+        (&[&[3, 1, b's', 0, 2, 0, 0, 0, b'P', 0]], Error::OutOfBounds),
+        (
+            &[&[3, 1, b'y', 0, 7, 1, 0, 0], &UNIX_FDS],
+            Error::PaddingNot0(1),
+        ),
+    ] {
+        let bytes = header_of(fields);
+        assert_eq!(parse_invalid(&bytes).unwrap_err(), error, "{fields:?}");
     }
 }
 
@@ -265,8 +404,12 @@ fn primary_header() {
     assert_eq!(primary.flags().bits(), 0x9);
     assert_eq!(primary.protocol_version(), 2);
 
+    // There's no primary header for an unknown type. Type 0 is invalid.
     bytes[1] = 5;
+    assert!(parse_any_type(&bytes).unwrap().0.is_none());
     assert_eq!(parse(&bytes).unwrap_err(), Error::InvalidField);
+    bytes[1] = 0;
+    assert_eq!(parse_any_type(&bytes).unwrap_err(), Error::InvalidField);
     bytes[1] = 1;
 
     bytes[8..12].copy_from_slice(&[0; 4]);
@@ -341,7 +484,7 @@ fn assert_same(bytes: &[u8]) {
         }
         (Err(_), Err(_)) => (),
         // Decoding through serde doesn't check that strings end with a 0, that no known field comes
-        // twice, nor that the variant of an unknown one has a type.
+        // twice, nor that the variant of an unknown one has exactly one type.
         (Err(Error::InvalidField), Ok(_))
             if !canonical_fields(bytes, &field_codes(bytes, endian)) => {}
         // The parser only skips the value of an unknown field, of which decoding through serde
@@ -362,7 +505,9 @@ fn assert_same(bytes: &[u8]) {
 /// `codes`, are valid beyond what decoding through serde checks: whether their values are, and no
 /// known field comes twice.
 fn canonical_fields(bytes: &[u8], codes: &[FieldCode]) -> bool {
-    if !is_valid(bytes) {
+    // A handle counts as valid here. If it didn't, a handle that decodes as the number of a known
+    // field would go unnoticed.
+    if validate_header(bytes, u32::MAX).is_err() {
         return false;
     }
     let mut known = HashSet::new();
@@ -449,6 +594,18 @@ fn header_len(bytes: &[u8]) -> usize {
     len
 }
 
+/// Like `raw_header`, but this puts each of `fields` on an 8-byte boundary. Every field has to
+/// start on one.
+fn header_of(fields: &[&[u8]]) -> Vec<u8> {
+    let mut bytes = vec![];
+    for field in fields {
+        bytes.resize(bytes.len().next_multiple_of(8), 0);
+        bytes.extend(*field);
+    }
+
+    raw_header(&bytes)
+}
+
 /// A little-endian header of a method call, with `fields` as the bytes of its fields.
 fn raw_header(fields: &[u8]) -> Vec<u8> {
     let mut bytes = vec![b'l', 1, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0];
@@ -457,6 +614,13 @@ fn raw_header(fields: &[u8]) -> Vec<u8> {
 
     bytes
 }
+
+/// The bytes of a field that says that 2 file descriptors go with the message.
+#[cfg(feature = "comms")]
+const UNIX_FDS: [u8; 8] = [9, 1, b'u', 0, 2, 0, 0, 0];
+/// The bytes of a field that says that the message replies to the one with serial number 7.
+#[cfg(feature = "comms")]
+const REPLY_SERIAL: [u8; 8] = [5, 1, b'u', 0, 7, 0, 0, 0];
 
 /// Headers with every field, of every type of message, and with unknown fields, in both byte
 /// orders.

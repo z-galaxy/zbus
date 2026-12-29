@@ -71,6 +71,9 @@ impl From<EndianSig> for Endian {
 }
 
 /// Message header representing the D-Bus type of the message.
+///
+/// As the D-Bus specification requires, a connection ignores a well-formed message of any other
+/// type. A message of type 0 isn't well-formed: the specification defines that type as invalid.
 #[repr(u8)]
 #[derive(
     Debug, Copy, Clone, Deserialize_repr, PartialEq, Eq, Hash, Serialize_repr, VariantType,
@@ -207,18 +210,7 @@ impl PrimaryHeader {
     /// ```
     pub fn parse_with_len(bytes: &[u8]) -> Result<(PrimaryHeader, usize), Error> {
         let (primary_header, fields_len) = Self::read(bytes)?;
-        let body_len = primary_header.body_len();
-        // Within the limits of the specification, the lengths add up to no more than a 32-bit
-        // `usize` holds.
-        if fields_len > MAX_ARRAY_LEN || body_len as usize > MAX_MESSAGE_SIZE {
-            return Err(Error::ExcessData);
-        }
-        let header_len = MIN_MESSAGE_SIZE + fields_len as usize;
-        // The body starts on an 8-byte boundary.
-        let len = header_len.next_multiple_of(8) + body_len as usize;
-        if len > MAX_MESSAGE_SIZE {
-            return Err(Error::ExcessData);
-        }
+        let len = message_len(primary_header.body_len(), fields_len)?;
 
         Ok((primary_header, len))
     }
@@ -398,6 +390,9 @@ impl<'m> Header<'m> {
     }
 
     /// The signature of the message body.
+    ///
+    /// On platforms other than Unix, it has a `u32` (`u`) in the place of a file descriptor (`h`),
+    /// as [`Body::signature`](super::Body::signature) does.
     pub fn signature(&self) -> &Signature {
         &self.fields.signature
     }
@@ -406,6 +401,23 @@ impl<'m> Header<'m> {
     pub fn unix_fds(&self) -> Option<u32> {
         self.fields.unix_fds
     }
+}
+
+/// The length of a message with a body of `body_len` bytes and `fields_len` bytes of header fields.
+pub(super) fn message_len(body_len: u32, fields_len: u32) -> Result<usize, Error> {
+    // Within the limits of the specification, the lengths add up to no more than a 32-bit `usize`
+    // holds.
+    if fields_len > MAX_ARRAY_LEN || body_len as usize > MAX_MESSAGE_SIZE {
+        return Err(Error::ExcessData);
+    }
+    let header_len = MIN_MESSAGE_SIZE + fields_len as usize;
+    // The body starts on an 8-byte boundary.
+    let len = header_len.next_multiple_of(8) + body_len as usize;
+    if len > MAX_MESSAGE_SIZE {
+        return Err(Error::ExcessData);
+    }
+
+    Ok(len)
 }
 
 /// The serial number that the next message built in this process gets.

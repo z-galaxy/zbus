@@ -21,7 +21,7 @@ use crate::{
     conn::AuthMechanism,
     fdo::ConnectionCredentials,
     log::trace,
-    message::{PrimaryHeader, Received, header::MIN_MESSAGE_SIZE},
+    message::{Invalid, Received, header::MIN_MESSAGE_SIZE},
 };
 #[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -200,36 +200,64 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
     ///
     /// # Parameters
     ///
-    /// - `seq`: The sequence number of the message. The returned message should have this sequence.
+    /// - `seq`: The position of the message among those that the connection receives
+    ///   ([`Message::recv_position`]). If the returned message has another position, the connection
+    ///   sets this one on it.
     /// - `already_received_bytes`: Sometimes, zbus already received some bytes from the socket
     ///   belonging to the first message(s) (as part of the connection handshake process). This is
     ///   the buffer containing those bytes (if any). If you're implementing this method, most
-    ///   likely you can safely ignore this parameter.
+    ///   likely you can safely ignore this parameter, unless you leave bytes in it on an error.
     /// - `already_received_fds`: Same goes for file descriptors belonging to first messages.
+    ///
+    /// # Errors
+    ///
+    /// An error ends the connection, unless it's about a message that the connection ignores: a
+    /// well-formed message of an unknown type, or an invalid one from a bus
+    /// ([`Connection::is_closed`]). For that, this method has to leave the whole message at the
+    /// start of `already_received_bytes`, and its file descriptors at the start of
+    /// `already_received_fds`. The connection takes them out. What is left goes to the next call of
+    /// this method, which has to use it before anything that it reads from the socket. Otherwise,
+    /// the messages after the ignored one are lost. The default implementation does all of this.
+    ///
+    /// [`Connection::is_closed`]: crate::Connection::is_closed
     async fn receive_message(
         &mut self,
         seq: u64,
         already_received_bytes: &mut Vec<u8>,
         #[cfg(unix)] already_received_fds: &mut Vec<OwnedFd>,
     ) -> crate::Result<Message> {
-        // The primary header says how long the whole message is, so it is read on its own first,
-        // and the message gets an allocation of its exact length once it is in. Each read is
-        // straight into `already_received_bytes`, no further than the end of the message, and
-        // into room for no more than `READ_MAX` bytes of it.
-        let len = loop {
+        // The primary header says how long the whole message is, so it is read on its own first.
+        // Each read is straight into `already_received_bytes`, no further than the end of the
+        // message, and into room for no more than `READ_MAX` bytes of it. The allocation grows as
+        // the bytes of the message come in, up to its exact length.
+        loop {
             let have = already_received_bytes.len();
             let want = if have < MIN_MESSAGE_SIZE {
                 MIN_MESSAGE_SIZE
             } else {
-                let (_, len) = PrimaryHeader::parse_with_len(already_received_bytes)?;
+                let len = Received::message_len(already_received_bytes)?;
                 if have >= len {
-                    break len;
+                    let msg = take_message(
+                        seq,
+                        len,
+                        already_received_bytes,
+                        #[cfg(unix)]
+                        already_received_fds,
+                    )?;
+                    match msg {
+                        Some(msg) => return Ok(msg),
+                        // The message is one to ignore, so the next one takes its place.
+                        None => continue,
+                    }
                 }
 
                 len
             };
-            already_received_bytes.reserve_exact(want - have);
-            let mut room = Room::new(already_received_bytes, want.min(have + READ_MAX));
+            if already_received_bytes.capacity() == have {
+                already_received_bytes.reserve_exact(room_for_more(have, want));
+            }
+            let end = want.min(already_received_bytes.capacity());
+            let mut room = Room::new(already_received_bytes, end.min(have + READ_MAX));
             let received = self.recvmsg(room.unfilled()).await;
             #[cfg(unix)]
             let (read, fds) = received?;
@@ -255,15 +283,7 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
                     .into());
                 }
             }
-        };
-
-        take_message(
-            seq,
-            len,
-            already_received_bytes,
-            #[cfg(unix)]
-            already_received_fds,
-        )
+        }
     }
 
     /// Attempt to receive bytes from the socket.
@@ -350,22 +370,27 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
     /// `bytes`. Move the file descriptors that came in with it, and that no message took, to the
     /// end of `fds`. Both go in the order that they came in.
     ///
-    /// A connection calls this once, as it stops reading for a hand-over, if
-    /// [`ReadHalf::can_take_unread`] says that it can. That comes after its last call to
-    /// [`ReadHalf::receive_message`], which it may have dropped while that call waited. `bytes` and
-    /// `fds` then hold the `already_received_bytes` and `already_received_fds` that the connection
-    /// kept for its next call. As [`ReadHalf::can_take_unread`] is, this is for the halves that
-    /// zbus makes, and hidden.
+    /// `bytes` and `fds` hold the `already_received_bytes` and `already_received_fds` that a
+    /// connection keeps for its next call to [`ReadHalf::receive_message`]. The connection calls
+    /// this after `receive_message` failed. If `bytes` then start with a whole message that the
+    /// connection ignores, and `fds` hold all of its file descriptors, the connection can drop that
+    /// message. It then goes on with the messages after it. Otherwise, the connection ends.
     ///
-    /// The default implementation moves nothing. That suits a half that keeps nothing of its own
-    /// from one call of `receive_message` to the next, such as one that leaves `receive_message`
-    /// to the default implementation.
+    /// With the `handover` feature, on Linux, a connection also calls this once, as it stops
+    /// reading for a hand-over, if `ReadHalf::can_take_unread` says that it can. That comes after
+    /// its last call to `receive_message`. The connection may have dropped the future of that call
+    /// while it waited.
     ///
-    /// This method is only available on Linux, with the `handover` feature.
+    /// This is hidden because only the halves that zbus makes need it. The default implementation
+    /// moves nothing. That suits a half that keeps nothing of its own from one call of
+    /// `receive_message` to the next, such as one that leaves `receive_message` to the default
+    /// implementation. If any other half fails on an invalid message that it keeps to itself, the
+    /// connection ends.
     #[doc(hidden)]
-    #[cfg(all(target_os = "linux", feature = "handover"))]
-    fn take_unread(&mut self, bytes: &mut Vec<u8>, fds: &mut Vec<OwnedFd>) {
-        let _ = (bytes, fds);
+    fn take_unread(&mut self, bytes: &mut Vec<u8>, #[cfg(unix)] fds: &mut Vec<OwnedFd>) {
+        let _ = bytes;
+        #[cfg(unix)]
+        let _ = fds;
     }
 }
 
@@ -546,7 +571,8 @@ pub trait WriteHalf: std::fmt::Debug + Send + Sync + 'static {
 }
 
 /// Take the message that `bytes` start with, `len` bytes long, which is whole in them, out of them,
-/// with as many of `fds` as its header counts.
+/// with as many of `fds` as its header counts. The result is `None` if the message is one to
+/// ignore.
 ///
 /// The message is checked where it lies, so that an error leaves both `bytes` and `fds` as they
 /// are, and its header is parsed once.
@@ -555,7 +581,7 @@ pub(crate) fn take_message(
     len: usize,
     bytes: &mut Vec<u8>,
     #[cfg(unix)] fds: &mut Vec<OwnedFd>,
-) -> crate::Result<Message> {
+) -> crate::Result<Option<Message>> {
     let received = Received::check(
         &bytes[..len],
         #[cfg(unix)]
@@ -581,12 +607,73 @@ pub(crate) fn take_message(
     Ok(msg)
 }
 
+/// Drop the message that `bytes` start with, along with as many of `fds` as its header counts, if
+/// the connection ignores the message. The result is what the message said.
+///
+/// Every connection ignores a valid message of an unknown type, as the D-Bus specification
+/// requires. There's no [`Message`] for it, so a read half of the program's own can fail on it. A
+/// connection to a bus (`is_bus`) also ignores an invalid message.
+///
+/// The result is `None` if `bytes` don't start with a whole message that the connection ignores.
+/// It's also `None` if [`Invalid::parse`] fails on the message, or if the message lacks file
+/// descriptors. `bytes` and `fds` then stay as they are.
+pub(super) fn drop_ignored_message(
+    bytes: &mut Vec<u8>,
+    #[cfg(unix)] fds: &mut Vec<OwnedFd>,
+    is_bus: bool,
+) -> Option<Invalid> {
+    let len = Received::message_len(bytes).ok()?;
+    let message = bytes.get(..len)?;
+    let checked = Received::check(
+        message,
+        #[cfg(unix)]
+        fds.len(),
+    );
+    let is_ignored = match checked {
+        // If the type is known, the read half failed on something else.
+        Ok(received) => !received.has_known_type(),
+        Err(_) => is_bus,
+    };
+    if !is_ignored {
+        return None;
+    }
+    let invalid = Invalid::parse(message).ok()?;
+    #[cfg(unix)]
+    {
+        if invalid.num_fds > fds.len() {
+            return None;
+        }
+        fds.drain(..invalid.num_fds);
+    }
+    // Nothing is allocated when nothing follows the message. The allocation of the message is
+    // freed.
+    *bytes = bytes.split_off(len);
+
+    Some(invalid)
+}
+
 /// The most that a read of the default [`ReadHalf::receive_message`] has room for.
 ///
 /// The room is zero-filled before each read, and what the read leaves of it is given up after,
 /// so a read costs zero-filling up to this much, however little it brings in. A message longer
 /// than this is read in pieces of no more than this.
 const READ_MAX: usize = 64 * 1024;
+
+/// How much room to add to the allocation of a message once the `have` bytes of the message that
+/// came in have filled it. The whole message is `len` bytes long.
+///
+/// The peer may never send as much as the header of the message says. So the allocation doubles
+/// each time that it's full, from [`ROOM_MIN`] on, up to the length of the message. It then stays
+/// in proportion to what came in.
+pub(crate) fn room_for_more(have: usize, len: usize) -> usize {
+    (len - have).min(have.max(ROOM_MIN))
+}
+
+/// The least room that [`room_for_more`] adds, unless less of the message is left.
+///
+/// This is more than a Unix socket holds by default on Linux, so one read can take all of that in.
+/// Most messages longer than the buffer of a reader get their exact length at once.
+const ROOM_MIN: usize = 256 * 1024;
 
 /// Room at the end of a buffer for a read to fill, which the buffer gives up again when this is
 /// dropped, but for what the read is said to have filled.
@@ -664,9 +751,12 @@ impl ReadHalf for Box<dyn ReadHalf> {
         (**self).can_take_unread()
     }
 
-    #[cfg(all(target_os = "linux", feature = "handover"))]
-    fn take_unread(&mut self, bytes: &mut Vec<u8>, fds: &mut Vec<OwnedFd>) {
-        (**self).take_unread(bytes, fds)
+    fn take_unread(&mut self, bytes: &mut Vec<u8>, #[cfg(unix)] fds: &mut Vec<OwnedFd>) {
+        (**self).take_unread(
+            bytes,
+            #[cfg(unix)]
+            fds,
+        )
     }
 }
 
@@ -720,17 +810,27 @@ impl WriteHalf for Box<dyn WriteHalf> {
     }
 }
 
+/// The inode of the file that `fd` is open on.
+#[cfg(all(test, unix))]
+pub(super) fn inode(fd: &impl AsFd) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+
+    std::fs::File::from(fd.as_fd().try_clone_to_owned().unwrap())
+        .metadata()
+        .unwrap()
+        .ino()
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
-    #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt;
 
     use futures_lite::future::{block_on, poll_once};
     use ntest::timeout;
     use test_log::test;
 
     use super::*;
+    use crate::message::Type;
     #[cfg(unix)]
     use crate::{Error, Fd};
 
@@ -840,6 +940,38 @@ mod tests {
         assert_eq!(half.largest_room, READ_MAX);
     }
 
+    /// The allocation of a message grows as the message comes in, up to the length of the message.
+    #[test]
+    #[timeout(15000)]
+    fn a_message_takes_memory_as_it_comes_in() {
+        let msg = Message::method_call("/", "Test")
+            .build(&vec![7u8; 1024 * 1024])
+            .unwrap();
+        let len = msg.data().len();
+        let mut half = Scripted::default();
+        let mut bytes = vec![];
+        #[cfg(unix)]
+        let mut fds = vec![];
+
+        let mut have = 0;
+        for piece in pieces(&msg.data()[..], &[READ_MAX]) {
+            have += piece.len();
+            half.push(piece);
+            let received = half.receive(
+                &mut bytes,
+                #[cfg(unix)]
+                &mut fds,
+            );
+
+            assert_eq!(received.is_some(), have == len);
+            let room = bytes.capacity();
+            assert!(
+                room <= len.min(have + have.max(ROOM_MIN)),
+                "{room} bytes for the {have} bytes of the message in",
+            );
+        }
+    }
+
     /// Each message takes as many of the file descriptors that came in as its header counts, in
     /// the order that they came in: those that came with any of its bytes, after those that came
     /// before it and that no message took.
@@ -903,6 +1035,39 @@ mod tests {
         assert!(fds.is_empty(), "descriptors were left over");
     }
 
+    /// A message of an unknown type is ignored, along with the file descriptors that its header
+    /// counts. The next message is received with its own file descriptors.
+    #[cfg(unix)]
+    #[test]
+    #[timeout(15000)]
+    fn a_message_of_an_unknown_type_is_ignored() {
+        let pipes = [pipe(), pipe()];
+        let [unknown, msg] = pipes.each_ref().map(|pipe| {
+            Message::method_call("/", "Test")
+                .build(&Fd::from(pipe.as_fd()))
+                .unwrap()
+        });
+        let mut unknown = unknown.data().to_vec();
+        unknown[1] = 5;
+        let mut half = Scripted::default();
+        half.push_with_fds([&unknown, &msg.data()[..]].concat(), clones(&pipes));
+        let (mut bytes, mut fds) = (vec![], vec![]);
+
+        let received = half
+            .receive(&mut bytes, &mut fds)
+            .expect("a call waits with the message read")
+            .unwrap();
+
+        assert_eq!(&received.data()[..], &msg.data()[..]);
+        let inodes: Vec<_> = received.data().fds().iter().map(inode).collect();
+        assert_eq!(
+            inodes,
+            [inode(&pipes[1])],
+            "the message took another descriptor"
+        );
+        assert!(bytes.is_empty() && fds.is_empty());
+    }
+
     /// A message whose header counts more file descriptors than came in is an error, rather than
     /// a panic, whichever of them the handshake read, and so is an invalid one. Either stays where
     /// it is, with the descriptors.
@@ -936,6 +1101,159 @@ mod tests {
             }
             assert_eq!(bytes, sent);
             assert_eq!(fds.len(), 1, "the descriptor was taken");
+        }
+    }
+
+    /// An invalid message is only dropped if all of it came in and it tells what goes with it. What
+    /// follows the message stays.
+    #[test]
+    fn only_a_whole_invalid_message_is_dropped() {
+        let msg = Message::method_call("/", "Test").build(&()).unwrap();
+        let valid = msg.data().to_vec();
+        // The serial number of a message can't be 0.
+        let mut invalid = valid.clone();
+        invalid[8..12].fill(0);
+        let with = |at: usize, byte| {
+            let mut bytes = invalid.clone();
+            bytes[at] = byte;
+
+            bytes
+        };
+
+        for bytes in [
+            vec![],
+            valid.clone(),
+            // Parts of an invalid message.
+            invalid[..10].to_vec(),
+            invalid[..invalid.len() - 1].to_vec(),
+            // One has no known byte order, so there's no telling its length. The other one is of
+            // another version of the protocol.
+            with(0, b'x'),
+            with(3, 2),
+        ] {
+            let mut left = bytes.clone();
+            let dropped = drop_ignored_message(
+                &mut left,
+                #[cfg(unix)]
+                &mut vec![],
+                true,
+            );
+            assert!(dropped.is_none(), "{bytes:?}");
+            assert_eq!(left, bytes);
+        }
+
+        let mut left = [&invalid[..], &valid].concat();
+        let dropped = drop_ignored_message(
+            &mut left,
+            #[cfg(unix)]
+            &mut vec![],
+            true,
+        );
+        assert!(dropped.is_some());
+        assert_eq!(left, valid);
+    }
+
+    /// A valid message of an unknown type is dropped, as a read half of the program's own can fail
+    /// on it. An invalid one is only dropped if it's from a bus. What follows the message stays.
+    #[test]
+    fn a_message_of_an_unknown_type_is_dropped() {
+        let msg = Message::method_call("/", "Test").build(&()).unwrap();
+        let next = msg.data().to_vec();
+        let mut unknown = next.clone();
+        unknown[1] = 5;
+        // The serial number of a message can't be 0.
+        let mut invalid = unknown.clone();
+        invalid[8..12].fill(0);
+
+        for (sent, is_bus, is_ignored) in [
+            (&unknown, true, true),
+            (&unknown, false, true),
+            (&invalid, true, true),
+            (&invalid, false, false),
+        ] {
+            let bytes = [&sent[..], &next].concat();
+            let mut left = bytes.clone();
+
+            let dropped = drop_ignored_message(
+                &mut left,
+                #[cfg(unix)]
+                &mut vec![],
+                is_bus,
+            );
+
+            assert_eq!(dropped.is_some(), is_ignored, "{is_bus}: {sent:?}");
+            assert_eq!(left, if is_ignored { &next } else { &bytes }[..]);
+        }
+    }
+
+    /// An invalid message is dropped with as many file descriptors as its header counts. It stays
+    /// if fewer came in. The next message is received with its own file descriptors.
+    #[cfg(unix)]
+    #[test]
+    #[timeout(15000)]
+    fn an_invalid_message_is_dropped_with_its_descriptors() {
+        let pipes = [(); 3].map(|()| pipe());
+        let fd = |i: usize| Fd::from(pipes[i].as_fd());
+        let msg = Message::method_call("/", "Test")
+            .build(&(fd(0), fd(1)))
+            .unwrap();
+        // The serial number of a message can't be 0.
+        let mut invalid = msg.data().to_vec();
+        invalid[8..12].fill(0);
+        let next = Message::method_call("/", "Test").build(&fd(2)).unwrap();
+        let mut half = Scripted::default();
+        half.push_with_fds([&invalid, &next.data()[..]].concat(), clones(&pipes));
+        let (mut bytes, mut fds) = (vec![], vec![]);
+        let received = half
+            .receive(&mut bytes, &mut fds)
+            .expect("a call waits with the message read");
+        assert_eq!(received.unwrap_err(), Error::InvalidSerial);
+
+        let mut too_few = clones(&pipes[..1]);
+        assert!(drop_ignored_message(&mut bytes, &mut too_few, true).is_none());
+        assert_eq!(bytes, invalid);
+        assert_eq!(too_few.len(), 1, "the descriptor was taken");
+        assert!(drop_ignored_message(&mut bytes, &mut fds, true).is_some());
+        let received = half
+            .receive(&mut bytes, &mut fds)
+            .expect("a call waits with the message read")
+            .unwrap();
+
+        assert_eq!(&received.data()[..], &next.data()[..]);
+        let inodes: Vec<_> = received.data().fds().iter().map(inode).collect();
+        assert_eq!(
+            inodes,
+            [inode(&pipes[2])],
+            "the message took another descriptor"
+        );
+        assert!(bytes.is_empty() && fds.is_empty());
+    }
+
+    /// An invalid message tells which call it replies to, if it's a reply.
+    #[test]
+    fn an_invalid_reply_tells_which_call_it_replies_to() {
+        let call = Message::method_call("/", "Test").build(&()).unwrap();
+        let reply = Message::method_return(&call.header()).build(&()).unwrap();
+        let serial = call.primary_header().serial_num();
+
+        for (msg_type, reply_serial) in [
+            (Type::MethodReturn, Some(serial)),
+            (Type::Error, Some(serial)),
+            // A signal doesn't reply to anything, whatever its fields say.
+            (Type::Signal, None),
+        ] {
+            let mut bytes = reply.data().to_vec();
+            bytes[1] = msg_type as u8;
+            // The serial number of a message can't be 0.
+            bytes[8..12].fill(0);
+
+            let dropped = drop_ignored_message(
+                &mut bytes,
+                #[cfg(unix)]
+                &mut vec![],
+                true,
+            );
+            assert_eq!(dropped.unwrap().reply_serial, reply_serial, "{msg_type:?}");
         }
     }
 
@@ -1077,15 +1395,6 @@ mod tests {
     #[cfg(unix)]
     fn clones(fds: &[OwnedFd]) -> Vec<OwnedFd> {
         fds.iter().map(|fd| fd.try_clone().unwrap()).collect()
-    }
-
-    /// The inode of the file that `fd` is open on.
-    #[cfg(unix)]
-    fn inode(fd: &impl AsFd) -> u64 {
-        std::fs::File::from(fd.as_fd().try_clone_to_owned().unwrap())
-            .metadata()
-            .unwrap()
-            .ino()
     }
 
     /// Raises the limit on the descriptors that the process may have open to `count`, if it is

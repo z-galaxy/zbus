@@ -256,11 +256,15 @@ fn impl_struct(
                 }
                 Some(_) | None => (
                     quote! {
-                        let mut fields = #zv::Structure::try_from(value)?.into_fields();
+                        let mut fields =
+                            #zv::Structure::try_from(value)?.into_fields().into_iter();
 
                         ::std::result::Result::Ok(Self {
                             #(
-                                #field_names: fields.remove(0).downcast()?
+                                #field_names: fields
+                                    .next()
+                                    .ok_or_else(|| #zv::Error::IncorrectType)?
+                                    .downcast()?
                             ),*
                         })
                     },

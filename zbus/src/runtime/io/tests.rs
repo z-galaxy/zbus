@@ -559,6 +559,57 @@ fn a_message_takes_descriptors_that_come_with_any_of_its_bytes() {
     });
 }
 
+/// A message of an unknown type is ignored, along with the file descriptors that its header counts.
+/// It doesn't matter whether the message fits in the buffer of a reader. The next message is
+/// received with its own file descriptors.
+#[cfg(unix)]
+#[test]
+#[timeout(15000)]
+fn a_message_of_an_unknown_type_is_ignored() {
+    let ignored = pipe_with("ignored");
+    let taken = pipe_with("taken");
+    let msg = Message::method_call("/", "Test")
+        .build(&Fd::from(taken.as_fd()))
+        .unwrap();
+
+    for len in [10, 6000] {
+        let unknown = Message::method_call("/", "Test")
+            .build(&(vec![0u8; len], Fd::from(ignored.as_fd())))
+            .unwrap();
+        let mut unknown = unknown.data().to_vec();
+        unknown[1] = 5;
+
+        under_every_runtime(|runtime| {
+            let reads = VecDeque::from([
+                (unknown.clone(), vec![ignored.try_clone().unwrap()]),
+                (msg.data().to_vec(), vec![taken.try_clone().unwrap()]),
+            ]);
+            let (msg, taken) = (&msg, &taken);
+
+            async move {
+                let (left, mut right) = UnixStream::pair().unwrap();
+                // The reads don't take this byte, so the socket stays readable for any runtime
+                // that waits for it to be before each read.
+                right.write_all(b"!").unwrap();
+                let mut receiver = Reader::new(half(&runtime, left, Scripted(Mutex::new(reads))));
+
+                let received = receiver
+                    .receive_message(0, &mut vec![], &mut vec![])
+                    .await
+                    .unwrap();
+
+                assert_eq!(&received.data()[..], &msg.data()[..]);
+                let inodes: Vec<_> = received.data().fds().iter().map(inode).collect();
+                assert_eq!(
+                    inodes,
+                    [inode(taken)],
+                    "the message took another descriptor"
+                );
+            }
+        });
+    }
+}
+
 /// File descriptors that no header counts wait for the messages after them to take them, but no
 /// more than those of three reads, which is the most that a sender that counts them could have
 /// wait.
@@ -1089,6 +1140,45 @@ where
         dropped >= 2,
         "the message came out before the rest of it was written"
     );
+}
+
+/// The allocation of a message longer than the buffer of a reader grows as the message comes in, up
+/// to the length of the message.
+#[cfg(unix)]
+#[test]
+#[timeout(15000)]
+fn a_long_message_takes_memory_as_it_comes_in() {
+    let msg = Message::method_call("/", "Test")
+        .build(&vec![7u8; 1024 * 1024])
+        .unwrap();
+
+    under_every_runtime(|runtime| {
+        let msg = &msg;
+
+        async move {
+            let rooms = Arc::new(Mutex::new(vec![]));
+            let script = VecDeque::from([(msg.data().to_vec(), vec![])]);
+            let ops = Rooms(Scripted(Mutex::new(script)), rooms.clone());
+            let (mut reader, _peer) = scripted(&runtime, ops);
+
+            let received = reader
+                .receive_message(0, &mut vec![], &mut vec![])
+                .await
+                .unwrap();
+
+            assert_eq!(&received.data()[..], &msg.data()[..]);
+            // Each read fills the room that it's given.
+            let mut have = 0;
+            for room in &*rooms.lock().unwrap() {
+                assert!(
+                    *room <= have.max(256 * 1024),
+                    "{room} bytes of room, with {have} bytes of the message in",
+                );
+                have += room;
+            }
+            assert_eq!(have, msg.data().len(), "the message has room left over");
+        }
+    });
 }
 
 /// What a reader read and is yet to return in a message is what it hands over: exactly the bytes
@@ -1684,7 +1774,7 @@ where
 ///
 /// The other end has written a byte, which the reads of `ops` leave alone, so the socket stays
 /// readable for any runtime that waits for it to be before each read.
-#[cfg(all(target_os = "linux", feature = "handover"))]
+#[cfg(unix)]
 fn scripted<O>(runtime: &Runtime, ops: O) -> (Box<dyn ReadHalf>, UnixStream)
 where
     O: SocketOps,
@@ -1728,11 +1818,11 @@ impl SocketOps for Stalling {
 }
 
 /// The operations of a [`Scripted`] socket that note how much room each read is given.
-#[cfg(all(target_os = "linux", feature = "handover"))]
+#[cfg(unix)]
 #[derive(Debug)]
 struct Rooms(Scripted, Arc<Mutex<Vec<usize>>>);
 
-#[cfg(all(target_os = "linux", feature = "handover"))]
+#[cfg(unix)]
 impl SocketOps for Rooms {
     fn recv(&self, source: &IoSource, buffer: &mut [u8]) -> std::io::Result<Recv> {
         self.1.lock().unwrap().push(buffer.len());

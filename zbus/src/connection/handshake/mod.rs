@@ -151,17 +151,19 @@ fn sasl_auth_id() -> Result<String> {
     }
 }
 
-// The handshake runs over a real socket pair.
+// Most of the handshakes run over a real socket pair.
 #[cfg(all(test, unix, feature = "p2p"))]
 mod tests {
     use std::{
-        io::{self, IoSlice, Write},
+        io::{self, Cursor, IoSlice, Write},
+        net::Shutdown,
         os::{
             fd::{AsFd, BorrowedFd},
             unix::net::UnixStream,
         },
     };
 
+    use futures_lite::future::block_on;
     use futures_util::future::join;
     use ntest::timeout;
     use test_log::test;
@@ -169,7 +171,7 @@ mod tests {
     use super::*;
     use crate::{
         Fd, Guid, Message,
-        connection::socket::{BoxedSplit, Split},
+        connection::socket::{BoxedSplit, RecvmsgResult, Split},
         runtime::{
             Runtime,
             io::{
@@ -403,6 +405,35 @@ mod tests {
         });
     }
 
+    /// A server that has no credentials of its client rejects `EXTERNAL`, whether the client sends
+    /// a user ID or not.
+    #[test]
+    #[timeout(15000)]
+    fn missing_external_data_without_credentials() {
+        under_every_runtime(|runtime| async move {
+            for data in [String::new(), hex::encode(sasl_auth_id().unwrap())] {
+                let (client, server) = UnixStream::pair().unwrap();
+                let commands = format!("\0AUTH EXTERNAL\r\nDATA {data}\r\n");
+                (&client).write_all(commands.as_bytes()).unwrap();
+                client.shutdown(Shutdown::Write).unwrap();
+                let server = Server::new(
+                    registered(&runtime, server, UnixOps).unwrap().into(),
+                    Guid::generate().into(),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+
+                // The client doesn't try again.
+                server.perform().await.unwrap_err();
+
+                let answers = io::read_to_string(&client).unwrap();
+                assert_eq!(answers, "DATA\r\nREJECTED EXTERNAL\r\n");
+            }
+        });
+    }
+
     #[test]
     #[timeout(15000)]
     fn anonymous_handshake() {
@@ -472,6 +503,143 @@ mod tests {
         });
     }
 
+    /// A line that is too long fails the handshake of a server, and that of a client.
+    #[test]
+    fn a_line_that_does_not_end() {
+        let line = [b"\0AUTH EXTERNAL ", &[b'3'; 20 * 1024][..]].concat();
+        let too_long = "D-Bus handshake failed: Line too long in handshake";
+
+        let error = server_reading(line.clone(), None).unwrap_err();
+        assert_eq!(error.to_string(), too_long);
+
+        let client = Client::new(socket_in_memory(line), None, None, false, None);
+        let error = block_on(client.perform()).unwrap_err();
+        assert_eq!(error.to_string(), too_long);
+    }
+
+    /// A line can be 16 KiB long. A longer one fails the handshake, even if the end of the line
+    /// comes in along with what makes the line too long.
+    #[test]
+    fn the_longest_line() {
+        let handshake = |len: usize| {
+            let mut commands = b"\0AUTH ANONYMOUS ".to_vec();
+            commands.resize(len - 2, b'3');
+            commands.extend(b"\r\nBEGIN\r\n");
+
+            server_reading(commands, Some(AuthMechanism::Anonymous))
+        };
+        let too_long = "D-Bus handshake failed: Line too long in handshake";
+
+        handshake(16 * 1024).unwrap();
+        // The server reads 1024 bytes at once. The end of the line is the first byte of the last
+        // read, and then the last one.
+        for len in [16 * 1024 + 1, 17 * 1024] {
+            let error = handshake(len).unwrap_err().to_string();
+            assert_eq!(error, too_long, "{len}");
+        }
+    }
+
+    /// File descriptors that come along with a line before the last one fail the handshake.
+    #[test]
+    #[timeout(15000)]
+    fn descriptors_before_the_end_of_the_handshake() {
+        under_every_runtime(|runtime| async move {
+            let (client, server) = UnixStream::pair().unwrap();
+            let (pipe, _) = io::pipe().unwrap();
+            zocket::sendmsg(
+                &client,
+                &[IoSlice::new(b"\0AUTH EXTERNAL\r\n")],
+                &[pipe.as_fd()],
+            )
+            .unwrap();
+            let server = Server::new(
+                registered(&runtime, server, UnixOps).unwrap().into(),
+                Guid::generate().into(),
+                Some(geteuid()),
+                None,
+                None,
+            )
+            .unwrap();
+
+            let error = server.perform().await.unwrap_err().to_string();
+
+            let unexpected = "D-Bus handshake failed: Unexpected file descriptors in handshake";
+            assert_eq!(error, unexpected);
+        });
+    }
+
+    /// A client can send its first message along with the last line of its handshake. The
+    /// connection then receives the message with its file descriptors.
+    #[test]
+    #[timeout(15000)]
+    fn descriptors_along_with_the_end_of_the_handshake() {
+        let (pipe, _) = io::pipe().unwrap();
+        let msg = Message::method_call("/", "Test")
+            .build(&Fd::from(pipe.as_fd()))
+            .unwrap();
+        let commands = b"\0AUTH EXTERNAL\r\nDATA\r\nNEGOTIATE_UNIX_FD\r\nBEGIN\r\n";
+
+        under_every_runtime(|runtime| {
+            let msg = msg.clone();
+
+            async move {
+                let (client, server) = UnixStream::pair().unwrap();
+                let bytes = [IoSlice::new(commands), IoSlice::new(&msg.data()[..])];
+                let fds: Vec<_> = msg.data().fds().iter().map(|fd| fd.as_fd()).collect();
+                zocket::sendmsg(&client, &bytes, &fds).unwrap();
+                let server = Server::new(
+                    registered(&runtime, server, UnixOps).unwrap().into(),
+                    Guid::generate().into(),
+                    Some(geteuid()),
+                    None,
+                    None,
+                )
+                .unwrap();
+
+                let mut server = server.perform().await.unwrap();
+                let received = server
+                    .socket_read
+                    .as_mut()
+                    .unwrap()
+                    .receive_message(
+                        0,
+                        &mut server.already_received_bytes,
+                        &mut server.already_received_fds,
+                    )
+                    .await
+                    .unwrap();
+
+                assert_eq!(&received.data()[..], &msg.data()[..]);
+                assert_eq!(received.data().fds().len(), 1);
+            }
+        });
+    }
+
+    /// A client that the server rejected can try again. The handshake fails once the server
+    /// rejected the client too many times.
+    #[test]
+    #[timeout(15000)]
+    fn rejected_too_many_times() {
+        let commands = |rejected| {
+            format!(
+                "\0{}AUTH EXTERNAL\r\nDATA\r\nBEGIN\r\n",
+                "AUTH ANONYMOUS\r\n".repeat(rejected),
+            )
+        };
+
+        under_every_runtime(|runtime| async move {
+            server_greeted_with(&runtime, commands(5).as_bytes(), None)
+                .await
+                .unwrap();
+
+            let error = server_greeted_with(&runtime, commands(6).as_bytes(), None)
+                .await
+                .unwrap_err();
+            let too_many = "D-Bus handshake failed: Client rejected too many times";
+            assert_eq!(error.to_string(), too_many);
+        });
+    }
+
     /// A server handshake over a socket a client has already sent `commands` down.
     ///
     /// Everything the client has to say is in the socket before the server reads a byte, which is
@@ -499,6 +667,31 @@ mod tests {
 
             authenticated
         }
+    }
+
+    /// A server handshake over a socket in memory that `commands` come in on.
+    fn server_reading(
+        commands: Vec<u8>,
+        mechanism: Option<AuthMechanism>,
+    ) -> Result<Authenticated> {
+        let server = Server::new(
+            socket_in_memory(commands),
+            Guid::generate().into(),
+            Some(geteuid()),
+            mechanism,
+            None,
+        )
+        .unwrap();
+
+        block_on(server.perform())
+    }
+
+    /// A socket in memory. `bytes` are all that comes in on it. What goes out is lost.
+    ///
+    /// It holds any number of bytes. By default, a unix socket on macOS only holds 8 KiB. A test
+    /// that writes more to it before anything reads from it never ends.
+    fn socket_in_memory(bytes: Vec<u8>) -> BoxedSplit {
+        Split::new(Box::new(Cursor::new(bytes)), Box::new(io::sink()))
     }
 
     /// Both ends of a socket pair, each registered on `runtime`.
@@ -556,6 +749,24 @@ mod tests {
 
         async fn close(&mut self) -> io::Result<()> {
             self.half.close().await
+        }
+    }
+
+    #[async_trait]
+    impl ReadHalf for Cursor<Vec<u8>> {
+        async fn recvmsg(&mut self, buffer: &mut [u8]) -> RecvmsgResult {
+            Ok((io::Read::read(self, buffer)?, vec![]))
+        }
+    }
+
+    #[async_trait]
+    impl WriteHalf for io::Sink {
+        async fn sendmsg(&mut self, buffer: &[u8], _: &[BorrowedFd<'_>]) -> io::Result<usize> {
+            Ok(buffer.len())
+        }
+
+        async fn close(&mut self) -> io::Result<()> {
+            Ok(())
         }
     }
 }
