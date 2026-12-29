@@ -5,6 +5,79 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 5.19.2 - 2026-12-29
+
+### 📦 Dependencies
+- Bump zvariant to 5.15.2, for the security fixes in it.
+
+### 📝 Documentation
+- Document that the server of a peer-to-peer connection waits for its client's handshake for as long
+  as the client takes.
+
+### 🐛 Fixed
+- Return an error from Message::from_bytes if there are no bytes, or if they end before the body
+  starts. Previously, such bytes caused a panic.
+- Reject a message with an unknown header field whose variant holds more than one value. The D-Bus
+  specification only allows one.
+- Set the position of each message that comes in over a connection::socket::Channel, or that another
+  crate's implementation of connection::socket::ReadHalf makes. Previously, such a message was at
+  position 0, so a join of a method call with a stream of signals could yield their messages in the
+  wrong order.
+- Leave file descriptors that come in along with the handshake for the message that they belong to.
+  Previously, a message without file descriptors was an error if some came in for a message after
+  it.
+- End a connection and its streams if the task that reads its socket panics or is dropped.
+  Previously, pending method calls, message streams and Connection::closed then waited indefinitely.
+- Once a connection has ended, fail Connection::call_method, and the calls of a proxy that expect a
+  reply, before the call is sent. Previously, the peer could still get the call, although it failed
+  for its caller.
+- Close the socket if an invalid message ends the connection. Previously, the socket stayed open
+  until the program closed or dropped the connection, and the peer could wait indefinitely.
+  Connection::close now also succeeds on a socket that isn't connected any more.
+- Close the standard input of the child process when a unixexec: connection is closed. Previously,
+  the input stayed open until the program dropped the connection.
+
+### 🔒️ Security
+- Have a Connection ignore well-formed messages of unknown types (GHSA-v9rf-3vmw-55xv). The D-Bus
+  specification requires that. Previously, such a message ended the connection. This mostly concerns
+  peer-to-peer connections. A bus only passes such messages on to monitors. Message::from_bytes
+  still returns an error for such a message.
+- Ignore most invalid messages from a bus. If such a message is a reply, the method call that its
+  reply serial refers to fails. Previously, an invalid message ended the connection to the bus,
+  although another peer had made it. The documentation of Connection::is_closed lists those that
+  still do.
+- Ignore header fields with unknown codes even if their types go beyond a limit of the D-Bus
+  specification. Previously, the whole message was invalid.
+- End the connection on a message of another version of the D-Bus protocol. Previously, zbus read it
+  like a message of version 1.
+- On platforms other than Unix, treat the type of a file descriptor (h) as that of a u32 in the
+  signature of a message body. The value is the index of the file descriptor, which zbus can't
+  receive there. Previously, a message with this type in its signature ended the connection. A Value
+  that holds a file descriptor still can't be deserialized there.
+- Check the object path and the names in the header of a received message. Previously, an invalid
+  one caused a panic, and the connection could hang.
+- End the connection on a message that comes in along with the handshake, with some of its file
+  descriptors but not all of them. Previously, such a message caused a panic, and the connection
+  hung.
+- Return an error for a message whose lengths a 32-bit platform can't add up. Previously, such a
+  message caused a panic.
+- Return an error for a line feed without a carriage return in the handshake. Previously, it caused
+  a panic. #2211
+- Ignore NameOwnerChanged signals with wrong arguments in the stream of
+  Proxy::receive_owner_changed, and when a stream of the signals of a well-known name is created.
+  Previously, such a signal from the peer of a peer-to-peer connection caused a panic.
+- Fail a handshake on a line longer than 16 KiB, on file descriptors that come before its end, and
+  after the server rejects the client 6 times. Previously, there were no such limits.
+- Reject a client that authenticates with EXTERNAL and leaves out its user ID, if the socket has no
+  credentials and connection::Builder::user_id isn't set. Previously, the server let the client in.
+- Grow the buffer of a received message as its bytes come in. Previously, the buffer had the whole
+  length that the header gives as soon as the header was in.
+- End the connection if the file descriptors of a message come in parts. Previously, the connection
+  kept them all until it had the whole message.
+- Stop reading a message after the last argument that a match rule needs. Previously, each match
+  rule with arguments had zbus deserialize the whole body. MatchRule::matches now also returns true
+  for a message that is invalid after that argument.
+
 ## 5.19.1 - 2026-12-28
 
 ### 📦 Dependencies

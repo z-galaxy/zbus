@@ -1,6 +1,6 @@
 [package]
 name = "zbus"
-version = "5.19.1"
+version = "5.19.2"
 authors = ["Zeeshan Ali Khan <zeeshanak@gnome.org>"]
 edition = { workspace = true }
 rust-version = { workspace = true }
@@ -48,10 +48,10 @@ serde_bytes = ["zvariant/serde_bytes"]
 async-fs = []
 
 [dependencies]
-zbus_macros = { path = "../zbus_macros", version = "5.19.1" }
+zbus_macros = { path = "../zbus_macros", version = "5.19.2" }
 zvariant = { path = "../zvariant", features = [
     "enumflags2",
-], version = "5.15.0" }
+], version = "5.15.2" }
 zbus_names = { path = "../zbus_names", version = "4.3.4" }
 
 serde.workspace = true
