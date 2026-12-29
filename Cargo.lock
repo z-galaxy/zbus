@@ -2150,7 +2150,7 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "5.19.1"
+version = "5.19.2"
 dependencies = [
  "async-broadcast",
  "async-executor",
@@ -2194,7 +2194,7 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "5.19.1"
+version = "5.19.2"
 dependencies = [
  "async-io",
  "futures-util",
@@ -2335,7 +2335,7 @@ checksum = "e6d6085d62852e35540689d1f97ad663e3971fc19cf5eceab364d62c646ea167"
 
 [[package]]
 name = "zvariant"
-version = "5.15.1"
+version = "5.15.2"
 dependencies = [
  "arrayvec",
  "camino",
@@ -2375,7 +2375,7 @@ dependencies = [
 
 [[package]]
 name = "zvariant_utils"
-version = "4.2.0"
+version = "4.2.1"
 dependencies = [
  "proc-macro2",
  "quote",

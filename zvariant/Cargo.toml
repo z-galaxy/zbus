@@ -1,6 +1,6 @@
 [package]
 name = "zvariant"
-version = "5.15.1"
+version = "5.15.2"
 authors = ["Zeeshan Ali Khan <zeeshanak@gnome.org>"]
 edition = { workspace = true }
 rust-version = { workspace = true }
@@ -28,7 +28,7 @@ camino = ["dep:camino"]
 
 [dependencies]
 zvariant_derive = { path = "../zvariant_derive", version = "5.15.0" }
-zvariant_utils = { path = "../zvariant_utils", version = "4.2.0" }
+zvariant_utils = { path = "../zvariant_utils", version = "4.2.1" }
 zcheapstr.workspace = true
 endi.workspace = true
 serde.workspace = true
