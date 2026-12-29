@@ -329,20 +329,27 @@ impl<'m> MatchRule<'m> {
             let Some(signature) = signature else {
                 return false;
             };
-            let arg = args.next_if(|(i, _)| *i == index);
-            let path = paths.next_if(|(i, _)| *i == index);
+            let arg = args.next_if(|(i, _)| *i == index).map(|(_, arg)| arg);
+            let path = paths.next_if(|(i, _)| *i == index).map(|(_, path)| path);
             let data = body.data().slice(start..);
             let len = match (signature, arg, path) {
                 (_, None, None) => match data.deserialize_for_signature(signature) {
                     Ok((IgnoredAny, len)) => len,
                     Err(_) => return false,
                 },
-                (Signature::Str, Some((_, expected)), None)
-                | (Signature::ObjectPath, None, Some((_, expected))) => {
-                    match data.deserialize_for_signature::<_, &str>(signature) {
-                        Ok((arg, len)) if arg == expected => len,
-                        _ => return false,
+                // Unlike `argN`, `argNpath` can match an object path.
+                (Signature::Str, arg, path) | (Signature::ObjectPath, arg @ None, path) => {
+                    let Ok((value, len)) = data.deserialize_for_signature::<_, &str>(signature)
+                    else {
+                        return false;
+                    };
+                    if arg.is_some_and(|arg| value != arg)
+                        || path.is_some_and(|path| !matches_arg_path(value, path))
+                    {
+                        return false;
                     }
+
+                    len
                 }
                 // The argument is of another type.
                 _ => return false,
@@ -368,6 +375,15 @@ impl<'m> MatchRule<'m> {
             .interface("org.freedesktop.DBus")
             .member(signal_name)
     }
+}
+
+/// Whether `value`, an argument of a message, matches `path`, the value of an `argNpath` key.
+///
+/// It does if the two are equal, or if one of them ends with a `/` and is a prefix of the other.
+fn matches_arg_path(value: &str, path: &str) -> bool {
+    value == path
+        || (path.ends_with('/') && value.starts_with(path))
+        || (value.ends_with('/') && path.starts_with(value))
 }
 
 /// The match rule string, which [`MatchRule::try_from`] parses back to an equal rule.

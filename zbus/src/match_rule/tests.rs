@@ -448,12 +448,12 @@ fn matches_arguments() {
         [
             // Another value.
             "arg2='b'",
+            "arg2path='/a'",
             "arg3path='/b'",
             "arg2='a',arg3path='/b'",
             // Another type.
             "arg0='x'",
             "arg1='y'",
-            "arg2path='/a'",
             "arg3='/a'",
             "arg4='a'",
             // No such argument.
@@ -471,6 +471,47 @@ fn matches_arguments() {
     assert_no_match(&structure, ["arg0='a'", "arg1='b'"]);
     let empty = signal().build(&()).unwrap();
     assert_no_match(&empty, ["arg0='a'", "arg1='a'"]);
+}
+
+#[test]
+fn matches_path_arguments() {
+    let signal = || Message::signal("/org/zbus", "org.zbus.Interface", "Event");
+
+    for (rule, arg, matched) in [
+        ("arg0path='/aa/bb'", "/aa/bb", true),
+        // The argument ends with a `/` and is a prefix of the value of the key.
+        ("arg0path='/aa/bb'", "/", true),
+        ("arg0path='/aa/bb'", "/aa/", true),
+        ("arg0path='/aa/bb'", "/aa", false),
+        ("arg0path='/aa/bb'", "/aa/b", false),
+        ("arg0path='/aa/bb'", "/aa/bb/", false),
+        ("arg0path='/aa/bb'", "/aa/bb/cc", false),
+        ("arg0path='/aa/bb'", "", false),
+        // The value of the key ends with a `/` and is a prefix of the argument.
+        ("arg0path='/'", "/", true),
+        ("arg0path='/'", "/aa", true),
+        ("arg0path='/'", "/aa/bb/", true),
+        ("arg0path='/'", "aa", false),
+        // `MatchRule` takes both keys for the same argument. dbus-daemon and dbus-broker refuse
+        // such a rule.
+        ("arg0='/aa/',arg0path='/aa/bb'", "/aa/", true),
+        ("arg0='/',arg0path='/aa/bb'", "/aa/", false),
+    ] {
+        let rule = MatchRule::try_from(rule).unwrap();
+        let string = signal().build(&arg).unwrap();
+        assert_eq!(
+            rule.matches(&string).unwrap(),
+            matched,
+            "{rule}: {string:?}"
+        );
+
+        // The type of the argument makes no difference, if it can be an object path at all.
+        let Ok(arg) = ObjectPath::try_from(arg) else {
+            continue;
+        };
+        let path = signal().build(&arg).unwrap();
+        assert_eq!(rule.matches(&path).unwrap(), matched, "{rule}: {path:?}");
+    }
 }
 
 #[test]
@@ -528,7 +569,7 @@ fn matches_several_arguments() {
             "arg0='a',arg2path='/b',arg4='b',arg5path='/a'",
             "arg0='a',arg2path='/a',arg4='a',arg5path='/a'",
             "arg0='a',arg2path='/a',arg4='b',arg5path='/b'",
-            // An argument can't be both a string and an object path.
+            // Only one of the two keys for the same argument matches it.
             "arg0='a',arg0path='/a'",
             "arg2='/a',arg2path='/a'",
         ],
