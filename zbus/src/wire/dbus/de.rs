@@ -346,14 +346,19 @@ impl<'de, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> de::Deserializer<'de>
     where
         V: Visitor<'de>,
     {
-        let alignment = self.0.signature.alignment_dbus();
-        self.0.parse_padding(alignment)?;
+        let signature = self.0.signature;
+        self.0.parse_padding(signature.alignment_dbus())?;
 
-        visitor.visit_enum(crate::wire::de::Enum {
-            de: self,
+        let v = visitor.visit_enum(crate::wire::de::Enum {
+            de: &mut *self,
             name,
             _phantom: PhantomData,
-        })
+        })?;
+        // `deserialize_identifier` left the signature of the data behind. The next element of an
+        // array needs that of the enum again.
+        self.0.signature = signature;
+
+        Ok(v)
     }
 
     fn deserialize_identifier<V>(self, visitor: V) -> Result<V::Value>

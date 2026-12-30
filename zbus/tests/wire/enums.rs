@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt::Debug};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 #[cfg(unix)]
 use zbus::Fd;
 use zbus::{
@@ -131,16 +131,16 @@ fn arrays_of_variants_with_data() {
 
 #[test]
 fn newtype_variants_of_structures() {
-    #[derive(Serialize, Type)]
+    #[derive(Debug, PartialEq, Serialize, Deserialize, Type)]
     enum Op {
         Add(Item),
         Remove(Item),
     }
 
-    #[derive(Serialize, Type)]
+    #[derive(Debug, PartialEq, Serialize, Deserialize, Type)]
     struct Item(u8, String);
 
-    #[derive(Serialize, Type)]
+    #[derive(Debug, PartialEq, Serialize, Deserialize, Type)]
     enum Nested {
         First(Fields),
         Second(Fields),
@@ -221,25 +221,25 @@ enum Unit {
     First,
 }
 
-#[derive(Serialize, Type)]
+#[derive(Debug, PartialEq, Serialize, Deserialize, Type)]
 enum NewType {
     Name(String),
     Path(String),
 }
 
-#[derive(Serialize, Type)]
+#[derive(Debug, PartialEq, Serialize, Deserialize, Type)]
 enum Fields {
     Tuple(u8, String),
     Struct { id: u8, name: String },
 }
 
 /// Assert that a value with enum variants in it encodes to the same bytes as the tuples that these
-/// variants stand for.
+/// variants stand for, and that it decodes from them.
 ///
 /// The tuple that a variant stands for has two fields: the index of the variant and its data.
 fn assert_same_encoding<E, T>(value: &E, tuples: &T)
 where
-    E: Serialize + Type,
+    E: Debug + PartialEq + Serialize + DeserializeOwned + Type,
     T: Serialize + Type,
 {
     assert_eq!(E::SIGNATURE, T::SIGNATURE);
@@ -250,6 +250,10 @@ where
             let expected = to_bytes(ctxt, tuples).unwrap();
             let encoded = to_bytes(ctxt, value).unwrap();
             assert_eq!(encoded.bytes(), expected.bytes());
+
+            let (decoded, len) = encoded.deserialize::<E>().unwrap();
+            assert_eq!(&decoded, value);
+            assert_eq!(len, encoded.len());
         }
     }
 }
