@@ -718,6 +718,21 @@ fn nested_structures_keep_their_signatures() {
     assert_eq!(msg.body().deserialize::<(u32,)>().unwrap(), (7,));
 }
 
+/// An empty tuple struct (`struct Empty();`) is the body of a message without arguments.
+#[test]
+fn body_of_an_empty_tuple_struct() {
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, crate::Type)]
+    struct Empty();
+
+    let msg = with_body(&Empty());
+    assert_eq!(sent_signature(&msg), "");
+    assert_eq!(msg.body().deserialize::<Empty>().unwrap(), Empty());
+
+    // This message has an argument.
+    let msg = with_body(&7u32);
+    msg.body().deserialize::<Empty>().unwrap_err();
+}
+
 /// The structure of a body's arguments isn't a container on the wire: a body of the deepest
 /// structure that a signature can hold, alone or after another argument, deserializes as
 /// [`Body::validate`] takes it, and a message can be built with it.

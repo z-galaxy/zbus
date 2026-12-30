@@ -53,6 +53,12 @@ where
                     // This is likely a D-Bus message body containing a single type being
                     // deserialized as a single-field struct. No need to be super strict here.
                 }
+                Signature::Structure(fields)
+                    if fields.is_empty() && *signature == Signature::Unit =>
+                {
+                    // This is likely the empty body of a D-Bus message being deserialized as an
+                    // empty tuple struct.
+                }
                 _ => {
                     return Err(crate::Error::signature_mismatch(
                         signature,
