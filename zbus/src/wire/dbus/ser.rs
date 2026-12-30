@@ -281,9 +281,9 @@ where
         };
 
         // In case of an array, we'll only be serializing the array's child elements from now on and
-        // in case of a dict, we'll swap key and value signatures during serlization of each entry,
-        // so let's assume the element signature for array and key signature for dict, from now on.
-        // We restore the original signature at the end of serialization.
+        // in case of a dict, we'll swap key and value signatures during serialization of each
+        // entry, so let's assume the element signature for array and key signature for dict, from
+        // now on. We restore the original signature at the end of serialization.
         let array_signature = self.0.signature;
         self.0.signature = child_signature;
         let first_padding = self.0.add_padding(alignment)?;

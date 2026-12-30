@@ -449,9 +449,10 @@ impl<'d, 'de, 'sig, 'f, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F>
         // element (i-e empty array) so we parse padding already.
         de.0.parse_padding(element_alignment)?;
 
-        // In case of an array, we'll only be serializing the array's child elements from now on and
-        // in case of a dict, we'll swap key and value signatures during serlization of each entry,
-        // so let's assume the element signature for array and key signature for dict, from now on.
+        // In case of an array, we'll only be deserializing the array's child elements from now on
+        // and in case of a dict, we'll swap key and value signatures during deserialization of each
+        // entry, so let's assume the element signature for array and key signature for dict, from
+        // now on.
         // We restore the original signature at the end of deserialization.
         let array_signature = de.0.signature;
         de.0.signature = child_signature;
@@ -590,7 +591,7 @@ impl<'de, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> MapAccess<'de>
 #[derive(Debug)]
 struct StructureDeserializer<'d, 'de, 'sig, 'f, F> {
     de: &'d mut Deserializer<'de, 'sig, 'f, F>,
-    /// Index of the next field to serialize.
+    /// Index of the next field to deserialize.
     field_idx: usize,
     /// The number of fields in the structure.
     num_fields: usize,
