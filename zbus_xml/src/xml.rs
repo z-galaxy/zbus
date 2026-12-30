@@ -25,6 +25,7 @@ use winnow::{
 use zbus::{
     Signature, Str,
     names::{InterfaceName, MemberName, PropertyName},
+    wire::signature,
 };
 
 use crate::{
@@ -585,7 +586,7 @@ impl SignatureAttr {
     fn parse(value: Option<&str>) -> Self {
         match value {
             None => SignatureAttr::Missing,
-            Some(value) => match Signature::try_from(value.as_bytes()) {
+            Some(value) => match parse_signature(value) {
                 // The empty signature parses as `Unit`, which is only valid as a top-level
                 // signature — inside a composed signature (`Struct`/`Mapping::signature`) it
                 // produces invalid signatures.
@@ -1023,7 +1024,7 @@ impl<'i> Attrs<'i> {
 
     /// The required `type` attribute, parsed as a signature.
     fn signature(&self) -> PResult<Signature> {
-        Signature::try_from(self.required("type")?.as_bytes())
+        parse_signature(self.required("type")?)
             .map_err(|e| ParseError::domain(zbus::Error::from(e).into()))
     }
 
@@ -1039,6 +1040,19 @@ impl<'i> Attrs<'i> {
             .find(|attribute| is_it(attribute.name))
             .map(|attribute| &attribute.value)
     }
+}
+
+/// Parse the signature in the value of a `type` attribute.
+///
+/// The types that only GVariant has are an error. The parser of signatures accepts such types if a
+/// crate such as zgvariant enables the `gvariant` feature of zbus_utils.
+fn parse_signature(value: &str) -> std::result::Result<Signature, signature::Error> {
+    let signature = Signature::try_from(value.as_bytes())?;
+    if signature.contains_gvariant_type() {
+        return Err(signature::Error::InvalidSignature);
+    }
+
+    Ok(signature)
 }
 
 /// The attributes of an element, no two of which may have the same name.
