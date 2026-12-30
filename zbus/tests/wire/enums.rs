@@ -1,9 +1,13 @@
-use zbus::wire::{serialized::Context, to_bytes_for_signature};
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use zbus::{
+    Type,
+    wire::{BE, LE, serialized::Context, to_bytes, to_bytes_for_signature},
+};
 
 #[test]
 fn enums() {
-    use serde::{Deserialize, Serialize};
-
     #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
     enum Unit {
         Variant1,
@@ -78,6 +82,73 @@ fn enums() {
             assert_eq!(encoded.len(), expected_len);
             let decoded: Structs = encoded.deserialize_for_signature(signature).unwrap().0;
             assert_eq!(decoded, Structs::Struct { y: 42, t: 42 });
+        }
+    }
+}
+
+// Each variant is a structure. No more than 32 structures can be nested, but an array or a dict can
+// hold more variants than that.
+#[test]
+fn arrays_of_variants_with_data() {
+    let variants = |_| [NewType::Name("a".into()), NewType::Path("bc".into())];
+    let tuples = |_| [(0u32, "a"), (1, "bc")];
+    assert_same_encoding(
+        &(0..20).flat_map(variants).collect::<Vec<_>>(),
+        &(0..20).flat_map(tuples).collect::<Vec<_>>(),
+    );
+
+    let variants = |_| {
+        [
+            Fields::Tuple(7, "a".into()),
+            Fields::Struct {
+                id: 8,
+                name: "bc".into(),
+            },
+        ]
+    };
+    let tuples = |_| [(0u32, (7u8, "a")), (1, (8, "bc"))];
+    assert_same_encoding(
+        &(0..20).flat_map(variants).collect::<Vec<_>>(),
+        &(0..20).flat_map(tuples).collect::<Vec<_>>(),
+    );
+
+    let variants = (0..40u8).map(|key| (key, NewType::Path("bc".into())));
+    let tuples = (0..40u8).map(|key| (key, (1u32, "bc")));
+    assert_same_encoding(
+        &variants.collect::<BTreeMap<_, _>>(),
+        &tuples.collect::<BTreeMap<_, _>>(),
+    );
+}
+
+#[derive(Serialize, Type)]
+enum NewType {
+    Name(String),
+    Path(String),
+}
+
+#[derive(Serialize, Type)]
+enum Fields {
+    Tuple(u8, String),
+    Struct { id: u8, name: String },
+}
+
+/// Assert that a value with enum variants in it encodes to the same bytes as the tuples that these
+/// variants stand for.
+///
+/// The tuple that a variant stands for has two fields: the index of the variant and its data.
+fn assert_same_encoding<E, T>(value: &E, tuples: &T)
+where
+    E: Serialize + Type,
+    T: Serialize + Type,
+{
+    assert_eq!(E::SIGNATURE, T::SIGNATURE);
+
+    for endian in [LE, BE] {
+        for position in 0..8 {
+            let ctxt = Context::new(endian, position);
+            let expected = to_bytes(ctxt, tuples).unwrap();
+            let encoded = to_bytes(ctxt, value).unwrap();
+            assert_eq!(encoded.bytes(), expected.bytes());
         }
     }
 }

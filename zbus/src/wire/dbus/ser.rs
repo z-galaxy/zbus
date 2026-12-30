@@ -446,7 +446,9 @@ where
 #[doc(hidden)]
 pub struct StructSerializer<'ser, 'b, W> {
     ser: &'b mut Serializer<'ser, W>,
-    // The original container depths. We restore to that at the end.
+    // The signature of the structure or variant whose fields we serialize.
+    signature: &'ser Signature,
+    // The container depths of these fields.
     container_depths: ContainerDepths,
     // Index of the next field to serialize.
     field_idx: usize,
@@ -457,23 +459,20 @@ where
     W: Write + Seek,
 {
     fn variant(ser: &'b mut Serializer<'ser, W>) -> Self {
-        // The depths of the value are known once its signature is.
-        let container_depths = ser.0.container_depths;
-
         Self {
+            signature: ser.0.signature,
+            // The depths of the value are known once its signature is.
+            container_depths: ser.0.container_depths,
             ser,
-            container_depths,
             field_idx: 0,
         }
     }
 
     fn structure(ser: &'b mut Serializer<'ser, W>) -> Result<Self> {
-        let container_depths = ser.0.container_depths;
-        ser.0.container_depths = ser.0.container_depths.inc_structure()?;
-
         Ok(Self {
+            signature: ser.0.signature,
+            container_depths: ser.0.container_depths.inc_structure()?,
             ser,
-            container_depths,
             field_idx: 0,
         })
     }
@@ -482,10 +481,10 @@ where
         // serialize as a `0u8`
         serde::Serializer::serialize_u8(&mut *ser, 0)?;
 
-        let container_depths = ser.0.container_depths;
         Ok(Self {
+            signature: ser.0.signature,
+            container_depths: ser.0.container_depths,
             ser,
-            container_depths,
             field_idx: 0,
         })
     }
@@ -506,8 +505,8 @@ where
         if let Some(field) = struct_field {
             // Add struct padding for inner struct and pretend we're the inner struct.
             struct_ser.ser.0.add_padding(STRUCT_ALIGNMENT_DBUS)?;
+            struct_ser.signature = field;
             struct_ser.field_idx = 0;
-            struct_ser.ser.0.signature = field;
         }
 
         Ok(struct_ser)
@@ -517,9 +516,8 @@ where
     where
         T: ?Sized + Serialize,
     {
-        let signature = self.ser.0.signature;
-        let mut container_depths = self.ser.0.container_depths;
-        let field_signature = match signature {
+        let mut container_depths = self.container_depths;
+        let field_signature = match self.signature {
             Signature::Variant => {
                 match &self.ser.0.value_sign {
                     // Serializing the value of a Variant, which means signature was serialized
@@ -536,7 +534,7 @@ where
             Signature::Structure(fields) => {
                 let signature = fields
                     .get(self.field_idx)
-                    .ok_or_else(|| Error::signature_mismatch(signature, "a struct"))?;
+                    .ok_or_else(|| Error::signature_mismatch(self.signature, "a struct"))?;
                 self.field_idx += 1;
 
                 signature
@@ -558,13 +556,6 @@ where
         value.serialize(&mut ser)?;
         self.ser.0.bytes_written = ser.0.bytes_written;
         self.ser.0.value_sign = ser.0.value_sign;
-
-        Ok(())
-    }
-
-    fn end_struct(self) -> Result<()> {
-        // Restore the original container depths.
-        self.ser.0.container_depths = self.container_depths;
 
         Ok(())
     }
@@ -595,7 +586,7 @@ macro_rules! serialize_struct_anon_fields {
             }
 
             fn end(self) -> Result<()> {
-                self.end_struct()
+                Ok(())
             }
         }
 
@@ -619,7 +610,7 @@ macro_rules! serialize_struct_anon_fields {
 
             fn end(self) -> Result<()> {
                 match self {
-                    StructSeqSerializer::Struct(ser) => ser.end_struct(),
+                    StructSeqSerializer::Struct(_) => Ok(()),
                     StructSeqSerializer::Seq(ser) => ser.end_seq(),
                     StructSeqSerializer::Map(_) => unreachable!(),
                 }
@@ -689,7 +680,7 @@ macro_rules! serialize_struct_named_fields {
             }
 
             fn end(self) -> Result<()> {
-                self.end_struct()
+                Ok(())
             }
         }
 
@@ -716,7 +707,7 @@ macro_rules! serialize_struct_named_fields {
 
             fn end(self) -> Result<()> {
                 match self {
-                    StructSeqSerializer::Struct(ser) => ser.end_struct(),
+                    StructSeqSerializer::Struct(_) => Ok(()),
                     StructSeqSerializer::Seq(ser) => ser.end_seq(),
                     StructSeqSerializer::Map(ser) => ser.end(),
                 }
