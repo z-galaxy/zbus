@@ -700,7 +700,7 @@ fn nested_structures_keep_their_signatures() {
 
 /// The structure of a body's arguments isn't a container on the wire: a body of the deepest
 /// structure that a signature can hold, alone or after another argument, deserializes as
-/// [`Body::validate`] takes it.
+/// [`Body::validate`] takes it, and a message can be built with it.
 #[test]
 fn deepest_structures_in_a_body() {
     let deepest = [vec![b'('; 32], vec![b'u'], vec![b')'; 32]].concat();
@@ -717,8 +717,14 @@ fn deepest_structures_in_a_body() {
         let name = String::from_utf8_lossy(&signature);
 
         body.validate().unwrap();
-        body.deserialize::<crate::Structure<'_>>()
+        let structure = body
+            .deserialize::<crate::Structure<'_>>()
             .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let built = Message::method_call("/", "m")
+            .endian(Endian::Little)
+            .build(&structure)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(built.body().data().bytes(), body.data().bytes(), "{name}");
     }
 }
 
@@ -736,6 +742,10 @@ fn deepest_variants_in_a_body_of_one_structure() {
         assert_eq!(typed.is_ok(), valid, "{variants}: {typed:?}");
         let structure = body.deserialize::<crate::Structure<'_>>();
         assert_eq!(structure.is_ok(), valid, "{variants}: {structure:?}");
+
+        // The same body, built.
+        let built = Message::method_call("/", "m").build(&((in_variants(variants),),));
+        assert_eq!(built.is_ok(), valid, "{variants}: {built:?}");
     }
 }
 
@@ -783,6 +793,13 @@ fn variants_after(start: &[u8], n: usize) -> Vec<u8> {
     bytes.extend(7u32.to_le_bytes());
 
     bytes
+}
+
+/// The number 7 in `n` variants, each of which holds the one inside it.
+fn in_variants(n: usize) -> crate::Variant<'static> {
+    (1..n).fold(7u32.into(), |value, _| {
+        crate::Variant::Variant(Box::new(value))
+    })
 }
 
 /// Two fields, as the body of a message or as a structure in it.

@@ -7,7 +7,7 @@ use crate::{
     message::{EndianSig, Fields, Flags, Header, Message, PrimaryHeader, Sequence, Type},
     names::{BusName, ErrorName, InterfaceName, MemberName, UniqueName},
     utils::padding_for_8_bytes,
-    wire::{Endian, serialized, serialized::Context},
+    wire::{Endian, container_depths::ContainerDepths, serialized, serialized::Context},
 };
 
 use crate::message::header::MAX_MESSAGE_SIZE;
@@ -215,8 +215,15 @@ impl<'a> Builder<'a> {
         let mut body_bytes = Vec::new();
         let mut cursor = Cursor::new(&mut body_bytes);
         // SAFETY: The FDs end up in the same Message as the body.
-        let written =
-            unsafe { crate::wire::to_writer_for_signature(&mut cursor, ctxt, &signature, body) }?;
+        let written = unsafe {
+            crate::wire::to_writer_in(
+                &mut cursor,
+                ctxt,
+                &signature,
+                body,
+                ContainerDepths::arguments(),
+            )
+        }?;
         #[cfg(unix)]
         let fds = written.into_fds();
         #[cfg(not(unix))]
