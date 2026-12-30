@@ -20,6 +20,7 @@ mod recursion_limits;
 mod serde_bytes;
 mod serialized_size;
 mod signature;
+mod signature_mismatch;
 mod str_value;
 mod struct_byte_array;
 mod struct_ref;

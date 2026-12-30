@@ -184,9 +184,9 @@ where
         }
 
         #[cfg(not(feature = "option-as-array"))]
-        unreachable!(
+        Err(ser::Error::custom(
             "Can only encode Option<T> in D-Bus format if `option-as-array` feature is enabled",
-        );
+        ))
     }
 
     fn serialize_some<T>(self, #[allow(unused)] value: &T) -> Result<()>
@@ -201,9 +201,9 @@ where
         }
 
         #[cfg(not(feature = "option-as-array"))]
-        unreachable!(
+        Err(ser::Error::custom(
             "Can only encode Option<T> in D-Bus format if `option-as-array` feature is enabled",
-        );
+        ))
     }
 
     fn serialize_unit(self) -> Result<()> {
@@ -535,7 +535,13 @@ where
 
                 signature
             }
-            _ => unreachable!("Incorrect signature for struct"),
+            // `y` is the signature of a struct without fields.
+            _ => {
+                return Err(Error::signature_mismatch(
+                    self.ser.0.signature,
+                    "a struct with fields",
+                ));
+            }
         };
         let bytes_written = self.ser.0.bytes_written;
         let mut ser = Serializer(crate::wire::SerializerCommon::<W> {
@@ -607,7 +613,7 @@ macro_rules! serialize_struct_anon_fields {
                 match self {
                     StructSeqSerializer::Struct(ser) => ser.$method(value),
                     StructSeqSerializer::Seq(ser) => ser.serialize_element(value),
-                    StructSeqSerializer::Map(_) => unreachable!(),
+                    StructSeqSerializer::Map(ser) => Err(ser.tuple_error()),
                 }
             }
 
@@ -615,7 +621,7 @@ macro_rules! serialize_struct_anon_fields {
                 match self {
                     StructSeqSerializer::Struct(ser) => ser.end_struct(),
                     StructSeqSerializer::Seq(ser) => ser.end_seq(),
-                    StructSeqSerializer::Map(_) => unreachable!(),
+                    StructSeqSerializer::Map(ser) => Err(ser.tuple_error()),
                 }
             }
         }
@@ -632,6 +638,16 @@ pub struct MapSerializer<'ser, 'b, W> {
     seq: SeqSerializer<'ser, 'b, W>,
     key_signature: &'ser Signature,
     value_signature: &'ser Signature,
+}
+
+impl<W> MapSerializer<'_, '_, W> {
+    /// The error of a tuple with the signature of a dict. A tuple has no names to use as keys.
+    fn tuple_error(&self) -> Error {
+        Error::signature_mismatch(
+            self.seq.array_signature,
+            "a signature for unnamed fields, such as that of a struct or an array",
+        )
+    }
 }
 
 impl<W> SerializeMap for MapSerializer<'_, '_, W>
