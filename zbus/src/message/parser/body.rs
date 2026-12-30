@@ -18,8 +18,6 @@
 //! checked wherever it is, without a call of a function of its own, as is each entry of a dict, and
 //! the bytes of a string are checked 8 at a time for ASCII, as most strings are.
 
-use std::str;
-
 use serde::de::{Error as _, Unexpected};
 use winnow::stream::{Location, Stream};
 use zbus_utils::{object_path, signature};
@@ -550,12 +548,8 @@ impl Invalid {
                     EndianSig::Little => LittleEndian::u32_from_bytes(len),
                     EndianSig::Big => BigEndian::u32_from_bytes(len),
                 };
-                match str::from_utf8(&body[start..start + len as usize]) {
-                    Ok(_) => {
-                        Error::invalid_value(Unexpected::Char('\0'), &"a string without a 0 in it")
-                    }
-                    Err(e) => Error::Utf8(e),
-                }
+
+                Error::invalid_string(&body[start..start + len as usize])
             }
             Self::ObjectPath => Error::InvalidObjectPath,
             Self::Signature => Error::SignatureParse(signature::Error::InvalidSignature),
@@ -653,10 +647,11 @@ mod tests {
             Err(Error::Utf8(_))
         ));
         // A 0 in the string, and a string that doesn't end with one.
-        assert!(matches!(
-            check(b"s", &[2, 0, 0, 0, b'h', 0, 0]),
-            Err(Error::Failure(_))
-        ));
+        let error = check(b"s", &[2, 0, 0, 0, b'h', 0, 0]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid value: null byte, expected a string without null bytes"
+        );
         assert!(matches!(
             check(b"s", &[2, 0, 0, 0, b'h', b'i', 1]),
             Err(Error::Failure(_))

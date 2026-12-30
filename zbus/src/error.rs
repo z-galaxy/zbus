@@ -302,8 +302,8 @@ impl Error {
     pub(crate) fn invalid_string(bytes: &[u8]) -> Self {
         match str::from_utf8(bytes) {
             Ok(_) => de::Error::invalid_value(
-                de::Unexpected::Char('\0'),
-                &"D-Bus string type must not contain interior null bytes",
+                de::Unexpected::Other("null byte"),
+                &"a string without null bytes",
             ),
             Err(e) => Self::Utf8(e),
         }

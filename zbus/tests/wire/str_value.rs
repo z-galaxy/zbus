@@ -60,7 +60,10 @@ fn bytes_that_are_no_string() {
     assert_eq!(decode("höher".as_bytes()).unwrap(), "höher");
     for with_nul in [&b"\0"[..], b"a\0b", "ö\0".as_bytes()] {
         let error = decode(with_nul).unwrap_err();
-        assert!(error.to_string().contains("null bytes"), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "invalid value: null byte, expected a string without null bytes"
+        );
     }
     assert!(matches!(decode(b"a\xff").unwrap_err(), Error::Utf8(_)));
 }
