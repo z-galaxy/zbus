@@ -244,6 +244,53 @@ fn serves_calls_of_a_bus_without_a_destination() {
     });
 }
 
+/// Without a bus, a call can come without a destination. The server serves it, but no call that is
+/// for another name. The unique name can also be set once the server runs.
+#[cfg(feature = "bus-impl")]
+#[test]
+#[timeout(15000)]
+fn serves_calls_without_a_destination_or_to_its_own_names() {
+    under_every_runtime(|runtime| async move {
+        for has_name_at_start in [true, false] {
+            let (service, mut client) = connect(&runtime, |builder| {
+                #[allow(deprecated)]
+                let builder = if has_name_at_start {
+                    builder.unique_name(":1.1")
+                } else {
+                    builder
+                };
+
+                builder
+                    .name("org.zbus.Ours")
+                    // The replies then come in the order of the calls.
+                    .serve_calls_sequentially(true)
+                    .serve_at(PATH, Spawning)
+            })
+            .await;
+            if !has_name_at_start {
+                #[allow(deprecated)]
+                service.set_unique_name(":1.1").unwrap();
+            }
+            let call = || Message::method_call(PATH, "Wait").interface("org.zbus.Spawning");
+            let calls = [
+                call().destination(":1.2"),
+                call().destination("org.zbus.Theirs"),
+                call(),
+                call().destination(":1.1"),
+                call().destination("org.zbus.Ours"),
+            ]
+            .map(|call| call.build(&()).unwrap());
+            Connection::from(&client).send_all(&calls).await.unwrap();
+
+            // The first two are for others.
+            for call in &calls[2..] {
+                let serial = call.primary_header().serial_num();
+                assert_eq!(answered(&mut client).await.unwrap(), serial);
+            }
+        }
+    });
+}
+
 /// An interface that has a task spawned for each call.
 struct Spawning;
 
