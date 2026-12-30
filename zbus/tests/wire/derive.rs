@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use zbus::{
-    OwnedVariant, Type, Variant,
+    OwnedVariant, Type, Variant, as_variant,
     wire::{Error, LE, serialized::Context, to_bytes},
 };
 
@@ -198,4 +198,33 @@ fn struct_from_structure_with_fewer_fields() {
     let owned = OwnedVariant::try_from(&value).unwrap();
     assert_eq!(Struct::try_from(value), Err(Error::IncorrectType));
     assert_eq!(Struct::try_from(owned), Err(Error::IncorrectType));
+}
+
+/// A struct with braces but no fields (`struct Empty {}`) is encoded as one byte. D-Bus has no
+/// structures without fields.
+#[test]
+fn braced_struct_without_fields() {
+    #[derive(Debug, PartialEq, Serialize, Type, Variant, OwnedVariant)]
+    struct Empty {}
+
+    assert_eq!(Empty::SIGNATURE, "y");
+    let variant = Variant::from(Empty {});
+    assert_eq!(variant, Variant::U8(0));
+    let owned = OwnedVariant::try_from(Empty {}).unwrap();
+    assert_eq!(*owned, variant);
+
+    // The conversion gives what serde does.
+    let ctxt = Context::new(LE, 0);
+    let encoded = to_bytes(ctxt, &variant).unwrap();
+    let expected = to_bytes(ctxt, &as_variant::Serialize(&Empty {})).unwrap();
+    assert_eq!(encoded.bytes(), expected.bytes());
+
+    // A `Variant` that borrows from the buffer it was decoded from converts too.
+    let (decoded, _): (Variant<'_>, _) = encoded.deserialize().unwrap();
+    assert_eq!(Empty::try_from(decoded), Ok(Empty {}));
+
+    assert_eq!(Empty::try_from(variant), Ok(Empty {}));
+    assert_eq!(Empty::try_from(owned), Ok(Empty {}));
+    let string = Variant::from("");
+    assert_eq!(Empty::try_from(string), Err(Error::IncorrectType));
 }

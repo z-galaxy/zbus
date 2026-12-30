@@ -41,6 +41,10 @@ pub fn expand_variant_derive(
     };
     match &ast.data {
         Data::Struct(ds) => match &ds.fields {
+            Fields::Unnamed(fields) if fields.unnamed.is_empty() => Err(Error::new(
+                ast.span(),
+                "Tuple structures without fields not supported",
+            )),
             Fields::Named(_) | Fields::Unnamed(_) => impl_struct(
                 variant_type,
                 ast.ident,
@@ -105,6 +109,11 @@ fn impl_struct(
                     fresh_lifetime = Some(lifetime.clone());
 
                     lifetime
+                }
+                // A struct without fields holds no borrowed data. So it converts from and to a
+                // `Variant` of any lifetime.
+                None if fields.is_empty() => {
+                    LifetimeParam::new(Lifetime::new("'_", Span::call_site()))
                 }
                 None => statc_lifetime.clone(),
             };
@@ -254,6 +263,19 @@ fn impl_struct(
                         },
                     )
                 }
+                // The signature of a struct with braces but no fields is that of a byte, `y`.
+                Some(_) | None if fields.is_empty() => (
+                    quote! {
+                        <u8 as ::std::convert::TryFrom<#value_type>>::try_from(value)?;
+
+                        ::std::result::Result::Ok(Self {})
+                    },
+                    quote! {
+                        let #name {} = s;
+
+                        <#value_type>::#into_value_method(0u8) #into_value_error_transform
+                    },
+                ),
                 Some(_) | None => (
                     quote! {
                         let mut fields =
@@ -493,6 +515,25 @@ mod tests {
             err.to_string().contains("duplicate"),
             "unexpected error: {err}",
         );
+    }
+
+    #[test]
+    fn structs_without_fields() {
+        let expand = |ast| expand_variant_derive(ast, VariantType::Variant, &config());
+
+        expand(parse_quote! { struct Braces {} }).unwrap();
+        for (ast, error) in [
+            (
+                parse_quote! { struct Tuple(); },
+                "Tuple structures without fields not supported",
+            ),
+            (
+                parse_quote! { struct Unit; },
+                "Unit structures not supported",
+            ),
+        ] {
+            assert_eq!(expand(ast).unwrap_err().to_string(), error);
+        }
     }
 
     #[test]
