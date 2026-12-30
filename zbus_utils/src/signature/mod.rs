@@ -279,6 +279,11 @@ impl Signature {
     /// a signature bound for D-Bus must not contain one. This walks the whole signature tree,
     /// since a maybe can be nested inside any container.
     pub fn contains_maybe(&self) -> bool {
+        // Without the feature, there's nothing to look for.
+        if !cfg!(feature = "gvariant") {
+            return false;
+        }
+
         match self {
             Signature::Array(child) => child.contains_maybe(),
             Signature::Dict { key, value } => key.contains_maybe() || value.contains_maybe(),
