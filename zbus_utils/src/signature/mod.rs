@@ -54,13 +54,13 @@ use std::{
 pub enum Signature {
     // Basic types
     /// The signature for the unit type (`()`). This is not a valid D-Bus signature, but is used to
-    /// represnt "no data" (for example, a D-Bus method call without any arguments will have this
+    /// represent "no data" (for example, a D-Bus method call without any arguments will have this
     /// as its body signature).
     ///
     /// # Warning
     ///
     /// This variant only exists for convenience and must only be used as a top-level signature. If
-    /// used inside container signatures, it will cause errors and in somce cases, panics. It's
+    /// used inside container signatures, it will cause errors and in some cases, panics. It's
     /// best to not use it directly.
     #[default]
     Unit,
