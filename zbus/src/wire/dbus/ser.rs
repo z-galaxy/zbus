@@ -31,7 +31,7 @@ where
         #[cfg(unix)] fds: &'f mut crate::wire::ser::FdList,
         ctxt: Context,
     ) -> Result<Self> {
-        super::reject_maybe(signature)?;
+        super::reject_gvariant_types(signature)?;
 
         Ok(Self(crate::wire::SerializerCommon {
             ctxt,
@@ -136,10 +136,11 @@ where
             }
             Signature::Signature | Signature::Variant => {
                 let len = u8::try_from(v.len()).map_err(too_long)?;
-                // A `g` or `v` value carries a signature; a maybe type in it is not valid D-Bus.
-                super::reject_maybe_in_signature_str(v.as_bytes())?;
+                // A `g` or `v` value carries a signature. It must have types of D-Bus only.
                 if matches!(signature, Signature::Variant) {
                     self.0.value_sign = Some(super::variant_signature(v.as_bytes())?);
+                } else {
+                    super::reject_gvariant_types_in_str(v.as_bytes())?;
                 }
                 self.0
                     .write_u8(self.0.ctxt.endian(), len)

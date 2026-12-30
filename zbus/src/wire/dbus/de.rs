@@ -34,7 +34,7 @@ impl<'de, 'sig, 'f, F> Deserializer<'de, 'sig, 'f, F> {
         signature: &'sig Signature,
         ctxt: Context,
     ) -> Result<Self> {
-        super::reject_maybe(signature)?;
+        super::reject_gvariant_types(signature)?;
 
         Ok(Self(DeserializerCommon {
             ctxt,
@@ -237,9 +237,9 @@ impl<'de, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> de::Deserializer<'de>
         let s = string::from_bytes(slice).ok_or_else(|| Error::invalid_string(slice))?;
         self.0.pos += 1; // skip trailing null byte
 
-        // A `g` or `v` value carries a signature; a maybe type in it is not valid D-Bus.
+        // A `g` or `v` value carries a signature. It must have types of D-Bus only.
         if matches!(self.0.signature, Signature::Signature | Signature::Variant) {
-            super::reject_maybe_in_signature_str(slice)?;
+            super::reject_gvariant_types_in_str(slice)?;
         }
 
         visitor.visit_borrowed_str(s)
@@ -721,7 +721,6 @@ impl<'de, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> SeqAccess<'de>
 
                 let slice = subslice(self.de.0.bytes, sig_start..sig_end)?;
                 let signature = super::variant_signature(&platform_signature(slice))?;
-                super::reject_maybe(&signature)?;
 
                 let ctxt = Context::new(
                     self.de.0.ctxt.endian(),

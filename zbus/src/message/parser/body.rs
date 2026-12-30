@@ -618,7 +618,7 @@ mod tests {
                     }
                     match deserialize(&bytes, &body) {
                         Ok(()) => (),
-                        Err(e) if e == crate::wire::dbus::maybe_not_in_dbus() => (),
+                        Err(e) if e == crate::wire::dbus::gvariant_type_in_dbus() => (),
                         Err(e) => panic!("{bytes:?} of `{signature}`: {e}"),
                     }
                 }
