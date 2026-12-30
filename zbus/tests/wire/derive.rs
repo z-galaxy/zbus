@@ -219,6 +219,10 @@ fn braced_struct_without_fields() {
     let expected = to_bytes(ctxt, &as_variant::Serialize(&Empty {})).unwrap();
     assert_eq!(encoded.bytes(), expected.bytes());
 
+    // A `Variant` that borrows from the buffer it was decoded from converts too.
+    let (decoded, _): (Variant<'_>, _) = encoded.deserialize().unwrap();
+    assert_eq!(Empty::try_from(decoded), Ok(Empty {}));
+
     assert_eq!(Empty::try_from(variant), Ok(Empty {}));
     assert_eq!(Empty::try_from(owned), Ok(Empty {}));
     let string = Variant::from("");

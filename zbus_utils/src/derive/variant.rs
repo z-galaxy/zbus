@@ -106,6 +106,11 @@ fn impl_struct(
 
                     lifetime
                 }
+                // A struct without fields holds no borrowed data. So it converts from and to a
+                // `Variant` of any lifetime.
+                None if fields.is_empty() => {
+                    LifetimeParam::new(Lifetime::new("'_", Span::call_site()))
+                }
                 None => statc_lifetime.clone(),
             };
             if lifetimes.next().is_some() {
