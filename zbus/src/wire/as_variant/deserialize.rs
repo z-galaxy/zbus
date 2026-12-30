@@ -3,12 +3,20 @@ use std::marker::PhantomData;
 
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
-use crate::wire::{Signature, Type, variant::Field};
+use crate::wire::{
+    Signature, Type,
+    variant::{Field, reject_gvariant_types},
+};
 
 /// A wrapper to deserialize a value to `T: Type + serde::Deserialize`.
 ///
 /// When the type of a value is well-known, you may avoid the cost and complexity of wrapping to a
 /// generic [`enum@crate::Variant`] and instead use this wrapper.
+///
+/// In formats other than D-Bus, such as JSON, this wrapper only checks the signature that comes
+/// with the value. `T` decides whether the value itself is valid. For example, a [`Signature`]
+/// accepts GVariant's types there if the program also uses zgvariant. Encoding such a value for
+/// D-Bus fails.
 ///
 /// ```
 /// # use zbus::{as_variant::{Deserialize, Serialize}, wire::{LE, serialized::Context, to_bytes}};
@@ -113,12 +121,14 @@ impl<'de, T: Type + serde::Deserialize<'de>> Visitor<'de> for DeserializeValueVi
     }
 }
 
-/// Check that the signature that came with a value is that of `T`.
+/// Check that the signature that came with a value is that of `T`, and has no type that is
+/// specific to GVariant.
 fn check_signature<T, E>(signature: &Signature) -> Result<(), E>
 where
     T: Type,
     E: serde::de::Error,
 {
+    reject_gvariant_types(signature)?;
     if signature == T::SIGNATURE {
         return Ok(());
     }

@@ -491,10 +491,6 @@ fn assert_same(bytes: &[u8]) {
             if quick_fields.unknown()
                 && (!is_valid(bytes)
                     || e == Error::MaxDepthExceeded(MaxDepthExceeded::Container)) => {}
-        // Where zbus_utils is built for GVariant as well, as building the whole workspace with all
-        // its features has it, the parser takes the maybe type of GVariant in the signature of the
-        // body, which decoding through serde rejects.
-        (Ok(_), Err(e)) if e == crate::wire::dbus::maybe_not_in_dbus() => (),
         (parsed, decoded) => panic!("{bytes:?}: parsed: {parsed:?}, decoded: {decoded:?}"),
     }
 }

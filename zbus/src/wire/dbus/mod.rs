@@ -15,28 +15,20 @@ use crate::{
     wire::signature::{self, Signature},
 };
 
-/// Reject a signature that carries a GVariant maybe type before it reaches the D-Bus codec.
+/// Reject a signature that carries a type specific to GVariant before it reaches the D-Bus codec.
 ///
-/// The maybe type has no D-Bus wire representation, so a signature containing one (whether given
-/// statically or read from a variant on the wire) is invalid input rather than an internal
-/// invariant. It becomes reachable when `zbus_utils/gvariant` is enabled — including
-/// transitively via a co-located `zgvariant` 2.0 — so this must return an error, not panic.
-pub(crate) fn reject_maybe(signature: &Signature) -> Result<()> {
-    if signature.contains_maybe() {
-        return Err(maybe_not_in_dbus());
-    }
+/// These types are the maybe (`m`) and the unit (`()`). They have no D-Bus wire representation, so
+/// a signature containing one (whether given statically or read from a variant on the wire) is
+/// invalid input rather than an internal invariant. It becomes reachable when
+/// `zbus_utils/gvariant` is enabled — including transitively via a co-located `zgvariant` — so this
+/// must return an error, not panic.
+pub(crate) fn reject_gvariant_types(signature: &Signature) -> Result<()> {
+    // On its own, the signature of the unit type is also that of `struct Foo();`. A value of such a
+    // type is the body of a message without arguments.
+    let is_unit = matches!(signature, Signature::Structure(fields) if fields.is_empty());
 
-    Ok(())
-}
-
-/// Reject a maybe type in a signature carried as a `g` or `v` value's string form.
-///
-/// This is the hot path (every variant on the wire), so it avoids re-parsing the string into a
-/// `Signature`: `m` is the maybe type constructor and appears nowhere else in the signature
-/// grammar, so its presence is an exact test for a maybe type.
-pub(crate) fn reject_maybe_in_signature_str(bytes: &[u8]) -> Result<()> {
-    if bytes.contains(&b'm') {
-        return Err(maybe_not_in_dbus());
+    if signature.contains_gvariant_type() && !is_unit {
+        return Err(gvariant_type_in_dbus());
     }
 
     Ok(())
@@ -45,8 +37,9 @@ pub(crate) fn reject_maybe_in_signature_str(bytes: &[u8]) -> Result<()> {
 /// Parse the signature of the value in a variant.
 ///
 /// The specification requires a single complete type. [`Signature::from_bytes`] is more lenient. It
-/// takes no type for the unit type, and several types for a structure.
+/// takes no type for [`Signature::Unit`], and several types for a structure.
 fn variant_signature(bytes: &[u8]) -> Result<Signature> {
+    reject_gvariant_types_in_str(bytes)?;
     let signature = Signature::from_bytes(bytes)?;
     let is_single_type = match &signature {
         Signature::Unit => false,
@@ -62,11 +55,23 @@ fn variant_signature(bytes: &[u8]) -> Result<Signature> {
     Ok(signature)
 }
 
-/// The error of finding a maybe type where a D-Bus type is expected.
-pub(crate) fn maybe_not_in_dbus() -> Error {
+/// Reject a type specific to GVariant in a signature carried as a `g` or `v` value's string form.
+///
+/// This is the hot path (every variant on the wire), so it avoids re-parsing the string into a
+/// `Signature`.
+fn reject_gvariant_types_in_str(bytes: &[u8]) -> Result<()> {
+    if signature::contains_gvariant_type(bytes) {
+        return Err(gvariant_type_in_dbus());
+    }
+
+    Ok(())
+}
+
+/// The error of finding a type specific to GVariant where a D-Bus type is expected.
+fn gvariant_type_in_dbus() -> Error {
     Error::Failure(
-        "GVariant `Maybe` types are not valid in the D-Bus format; use the `zgvariant` crate \
-         for GVariant serialization"
+        "GVariant's maybe (`m`) and unit (`()`) types are not valid in the D-Bus format; use the \
+         `zgvariant` crate for GVariant serialization"
             .to_owned(),
     )
 }

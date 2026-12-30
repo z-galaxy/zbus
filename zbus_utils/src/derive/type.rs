@@ -126,7 +126,7 @@ fn impl_unit_struct(
 
     Ok(quote! {
         impl #impl_generics #zv::Type for #name #ty_generics #where_clause {
-            const SIGNATURE: &'static #zv::Signature = &#zv::Signature::Unit;
+            const SIGNATURE: &'static #zv::Signature = <() as #zv::Type>::SIGNATURE;
         }
     })
 }

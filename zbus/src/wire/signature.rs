@@ -25,6 +25,15 @@ impl From<Signature> for crate::Variant<'static> {
     }
 }
 
+/// Whether a type specific to GVariant appears within the signature string `bytes`.
+///
+/// The result is the same whether or not the parser accepts these types.
+pub(crate) fn contains_gvariant_type(bytes: &[u8]) -> bool {
+    // `m` is the maybe type constructor and appears nowhere else in the signature grammar. The unit
+    // type is the only structure without fields.
+    bytes.contains(&b'm') || bytes.windows(2).any(|codes| codes == b"()")
+}
+
 /// The signature in `bytes`, with only the types that [`Signature`] has on the platform.
 ///
 /// Off Unix, it has no type for a file descriptor. This then puts the type `u32` in the place of

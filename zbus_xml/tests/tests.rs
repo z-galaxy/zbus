@@ -39,6 +39,39 @@ fn invalid_arg_type() {
     ));
 }
 
+/// GVariant has two types that D-Bus doesn't have: the maybe (`m`), and the unit (`()`). No feature
+/// makes them valid here.
+#[test]
+fn gvariant_types() -> Result<(), Box<dyn Error>> {
+    for ty in ["mi", "ami", "()", "a()"] {
+        let property = format!(
+            r#"<node>
+                <interface name="org.test.testinterface">
+                    <property name="Property" type="{ty}" access="read"/>
+                </interface>
+            </node>"#
+        );
+        assert!(
+            matches!(
+                Node::try_from(property.as_str()),
+                Err(zbus_xml::Error::Zbus(zbus::Error::SignatureParse(_)))
+            ),
+            "{ty}"
+        );
+
+        let definition = format!(
+            r#"<node xmlns:tp="http://telepathy.freedesktop.org/wiki/DbusSpec#extensions-v0">
+                <tp:simple-type name="Simple_Type" type="{ty}"/>
+            </node>"#
+        );
+        let (node, warnings) = Node::from_reader_with_warnings(definition.as_bytes())?;
+        assert_eq!(node.telepathy_types(), [], "{ty}");
+        assert_eq!(warnings.len(), 1, "{ty}");
+    }
+
+    Ok(())
+}
+
 #[test]
 fn multi_complete_arg_type() -> Result<(), Box<dyn Error>> {
     let input = r#"

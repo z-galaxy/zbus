@@ -54,13 +54,16 @@ use std::{
 pub enum Signature {
     // Basic types
     /// The signature for the unit type (`()`). This is not a valid D-Bus signature, but is used to
-    /// represnt "no data" (for example, a D-Bus method call without any arguments will have this
+    /// represent "no data" (for example, a D-Bus method call without any arguments will have this
     /// as its body signature).
+    ///
+    /// Its string form is empty. GVariant has a unit type of its own. The string form of that type
+    /// is `()`, and its signature is a [`Signature::Structure`] without fields.
     ///
     /// # Warning
     ///
     /// This variant only exists for convenience and must only be used as a top-level signature. If
-    /// used inside container signatures, it will cause errors and in somce cases, panics. It's
+    /// used inside container signatures, it will cause errors and in some cases, panics. It's
     /// best to not use it directly.
     #[default]
     Unit,
@@ -105,6 +108,9 @@ pub enum Signature {
         value: Child,
     },
     /// The signature for a structure.
+    ///
+    /// D-Bus forbids structures without fields. In GVariant, such a structure is the unit type,
+    /// `()`.
     Structure(Fields),
     /// The signature for a maybe type (gvariant-specific).
     ///
@@ -186,12 +192,17 @@ impl Signature {
     }
 
     /// Parse signature from a byte slice.
+    ///
+    /// Two types are specific to GVariant: the maybe type (`m`), and the unit type (`()`). They are
+    /// only accepted with the `gvariant` feature of `zbus_utils`.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         parser::parse(bytes)
     }
 
     /// Parse the signature of a D-Bus message body, as its signature header field holds it: a list
     /// of message arguments.
+    ///
+    /// Types that are specific to GVariant are an error, whatever the enabled features.
     ///
     /// An empty list becomes [`Signature::Unit`]. A single non-structure argument keeps its
     /// signature; otherwise, the result is a [`Signature::Structure`] with one field per argument.
@@ -273,16 +284,44 @@ impl Signature {
         Signature::Maybe(Child::Static { child })
     }
 
-    /// Whether a maybe (`m`) type appears anywhere within this signature.
+    /// Whether a type that is specific to GVariant appears within this signature.
     ///
-    /// The maybe type is GVariant-specific and has no representation in the D-Bus wire format, so
-    /// a signature bound for D-Bus must not contain one. This walks the whole signature tree,
-    /// since a maybe can be nested inside any container.
+    /// Unlike for [`Signature::contains_gvariant_type`], a signature that is `()` as a whole
+    /// doesn't count.
+    #[deprecated(since = "6.3.0", note = "use `contains_gvariant_type` instead")]
     pub fn contains_maybe(&self) -> bool {
+        // zbus up to 6.11 refuses a signature if this is true for it. But it sends a value of
+        // `struct Foo();` as the body of a message without arguments, and the signature of that
+        // type is `()`.
+        let is_unit = matches!(self, Signature::Structure(fields) if fields.is_empty());
+
+        self.contains_gvariant_type() && !is_unit
+    }
+
+    /// Whether a type that is specific to GVariant appears within this signature.
+    ///
+    /// GVariant has two types that D-Bus doesn't have: the maybe type (`m`), and the unit type
+    /// (`()`). The unit type is a structure without fields. A signature bound for D-Bus must not
+    /// contain either of the two. This walks the whole signature tree, since both can be nested
+    /// inside any container.
+    ///
+    /// The two types count only with the `gvariant` feature of `zbus_utils`. Without it,
+    /// [`Signature::from_bytes`] doesn't accept them either. For example, the signature of
+    /// `struct Foo();` is `()` in any build, but counts only with that feature.
+    pub fn contains_gvariant_type(&self) -> bool {
+        // Without the feature, neither of the types counts.
+        if !cfg!(feature = "gvariant") {
+            return false;
+        }
+
         match self {
-            Signature::Array(child) => child.contains_maybe(),
-            Signature::Dict { key, value } => key.contains_maybe() || value.contains_maybe(),
-            Signature::Structure(fields) => fields.iter().any(Signature::contains_maybe),
+            Signature::Array(child) => child.contains_gvariant_type(),
+            Signature::Dict { key, value } => {
+                key.contains_gvariant_type() || value.contains_gvariant_type()
+            }
+            Signature::Structure(fields) => {
+                fields.is_empty() || fields.iter().any(Signature::contains_gvariant_type)
+            }
             #[cfg(feature = "gvariant")]
             Signature::Maybe(_) => true,
             _ => false,
@@ -294,7 +333,7 @@ impl Signature {
     /// # Panics
     ///
     /// Panics on a maybe (`m`) type, which the D-Bus format cannot express. Reject such a
-    /// signature with [`Signature::contains_maybe`] before encoding it.
+    /// signature with [`Signature::contains_gvariant_type`] before encoding it.
     pub fn alignment_dbus(&self) -> usize {
         match self {
             Signature::U8 | Signature::Variant | Signature::Signature => 1,
@@ -452,6 +491,8 @@ impl TryFrom<&[u8]> for Signature {
 }
 
 /// Validate the given signature string.
+///
+/// This accepts the same signatures as [`Signature::from_bytes`].
 pub fn validate(bytes: &[u8]) -> Result<(), Error> {
     parser::validate(bytes)
 }

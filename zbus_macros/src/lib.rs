@@ -21,6 +21,9 @@ use syn::ItemTrait;
 use syn::parse_macro_input;
 #[cfg(any(feature = "proxy", feature = "service"))]
 use syn::{Meta, Token, punctuated::Punctuated};
+use zbus_utils::derive::{
+    expand_deserialize_dict_derive, expand_serialize_dict_derive, expand_type_derive,
+};
 
 #[cfg(feature = "comms")]
 mod error;
@@ -29,6 +32,7 @@ mod iface;
 #[cfg(feature = "proxy")]
 mod proxy;
 mod utils;
+mod wire;
 
 /// Attribute macro for defining D-Bus proxies (using [`zbus::Proxy`]).
 ///
@@ -629,8 +633,7 @@ pub fn derive_dbus_error(input: TokenStream) -> TokenStream {
 /// [serde_repr]: https://crates.io/crates/serde_repr
 #[proc_macro_derive(Type, attributes(zbus, zvariant))]
 pub fn type_macro_derive(input: TokenStream) -> TokenStream {
-    let ast: DeriveInput = syn::parse(input).unwrap();
-    zbus_utils::derive::expand_type_derive(ast, &utils::derive_config())
+    wire::expand_derive(input.into(), expand_type_derive)
         .unwrap_or_else(|err| err.to_compile_error())
         .into()
 }
@@ -732,8 +735,7 @@ pub fn type_macro_derive(input: TokenStream) -> TokenStream {
 /// [FAQ entry]: https://z-galaxy.github.io/zbus/faq.html#how-to-use-a-struct-as-a-dictionary
 #[proc_macro_derive(SerializeDict, attributes(zbus, zvariant))]
 pub fn serialize_dict_macro_derive(input: TokenStream) -> TokenStream {
-    let input: DeriveInput = syn::parse(input).unwrap();
-    zbus_utils::derive::expand_serialize_dict_derive(input, &utils::derive_config())
+    wire::expand_derive(input.into(), expand_serialize_dict_derive)
         .unwrap_or_else(|err| err.to_compile_error())
         .into()
 }
@@ -812,8 +814,7 @@ pub fn serialize_dict_macro_derive(input: TokenStream) -> TokenStream {
 /// [FAQ entry]: https://z-galaxy.github.io/zbus/faq.html#how-to-use-a-struct-as-a-dictionary
 #[proc_macro_derive(DeserializeDict, attributes(zbus, zvariant))]
 pub fn deserialize_dict_macro_derive(input: TokenStream) -> TokenStream {
-    let input: DeriveInput = syn::parse(input).unwrap();
-    zbus_utils::derive::expand_deserialize_dict_derive(input, &utils::derive_config())
+    wire::expand_derive(input.into(), expand_deserialize_dict_derive)
         .unwrap_or_else(|err| err.to_compile_error())
         .into()
 }
@@ -1123,7 +1124,7 @@ pub fn owned_variant_macro_derive(input: TokenStream) -> TokenStream {
 /// [`Signature`]: https://docs.rs/zbus/latest/zbus/enum.Signature.html
 #[proc_macro]
 pub fn signature(input: TokenStream) -> TokenStream {
-    zbus_utils::derive::expand_signature_macro(input.into(), &utils::wire_path())
+    wire::expand_signature(input.into())
         .unwrap_or_else(|err| err.to_compile_error())
         .into()
 }

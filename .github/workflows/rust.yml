@@ -314,11 +314,14 @@ jobs:
           # `gvariant` feature on, and Cargo unification hands zbus the extra signature and
           # format variants it must keep rejecting.
           cargo --locked test -p zbus --no-default-features --features zbus_utils/gvariant
-          # The same graph with the D-Bus API on: the body of a message whose header carries such
-          # a body signature must be rejected too.
+          # The same graph with the D-Bus API on: a message whose header carries such a body
+          # signature must be rejected too.
           dbus-run-session --config-file /tmp/dbus-session.conf -- \
             cargo --locked test -p zbus --no-default-features \
               --features zbus_utils/gvariant,default-rt -- --skip fdpass_systemd
+          # Cargo builds zbus_utils separately for macros, with the features that these need.
+          # zgvariant's macros turn the `gvariant` feature on there, for zbus's macros too.
+          cargo --locked test -p zbus_macros --lib --features zbus_utils/gvariant
 
   windows_test:
     runs-on: windows-latest
