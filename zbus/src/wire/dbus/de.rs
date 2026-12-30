@@ -209,40 +209,7 @@ impl<'de, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> de::Deserializer<'de>
     where
         V: Visitor<'de>,
     {
-        let len = match self.0.signature {
-            Signature::Signature | Signature::Variant => {
-                let len_slice = self.0.next_slice(1)?;
-
-                len_slice[0] as usize
-            }
-            Signature::Str | Signature::ObjectPath => {
-                let alignment = u32::alignment();
-                self.0.parse_padding(alignment)?;
-                let len_slice = self.0.next_slice(alignment)?;
-
-                self.0.ctxt.endian().read_u32(len_slice) as usize
-            }
-            _ => {
-                let expected = format!(
-                    "`{}`, `{}`, `{}` or `{}`",
-                    <&str>::SIGNATURE_STR,
-                    Signature::SIGNATURE_STR,
-                    ObjectPath::SIGNATURE_STR,
-                    VARIANT_SIGNATURE_CHAR,
-                );
-                return Err(Error::signature_mismatch(self.0.signature, &expected));
-            }
-        };
-        let slice = self.0.next_slice(len)?;
-        let s = string::from_bytes(slice).ok_or_else(|| Error::invalid_string(slice))?;
-        self.0.pos += 1; // skip trailing null byte
-
-        // A `g` or `v` value carries a signature. It must have types of D-Bus only.
-        if matches!(self.0.signature, Signature::Signature | Signature::Variant) {
-            super::reject_gvariant_types_in_str(slice)?;
-        }
-
-        visitor.visit_borrowed_str(s)
+        visitor.visit_borrowed_str(self.read_str()?)
     }
 
     fn deserialize_option<V>(self, #[allow(unused)] visitor: V) -> Result<V::Value>
@@ -429,6 +396,44 @@ impl<'de, 'sig, 'f, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> Deserializer<'de,
         self.0.container_depths = container_depths;
 
         v
+    }
+
+    /// Read the string of a value of type `s`, `o` or `g`, or the signature of a variant.
+    fn read_str(&mut self) -> Result<&'de str> {
+        let len = match self.0.signature {
+            Signature::Signature | Signature::Variant => {
+                let len_slice = self.0.next_slice(1)?;
+
+                len_slice[0] as usize
+            }
+            Signature::Str | Signature::ObjectPath => {
+                let alignment = u32::alignment();
+                self.0.parse_padding(alignment)?;
+                let len_slice = self.0.next_slice(alignment)?;
+
+                self.0.ctxt.endian().read_u32(len_slice) as usize
+            }
+            _ => {
+                let expected = format!(
+                    "`{}`, `{}`, `{}` or `{}`",
+                    <&str>::SIGNATURE_STR,
+                    Signature::SIGNATURE_STR,
+                    ObjectPath::SIGNATURE_STR,
+                    VARIANT_SIGNATURE_CHAR,
+                );
+                return Err(Error::signature_mismatch(self.0.signature, &expected));
+            }
+        };
+        let slice = self.0.next_slice(len)?;
+        let s = string::from_bytes(slice).ok_or_else(|| Error::invalid_string(slice))?;
+        self.0.pos += 1; // skip trailing null byte
+
+        // A `g` or `v` value carries a signature. It must have types of D-Bus only.
+        if matches!(self.0.signature, Signature::Signature | Signature::Variant) {
+            super::reject_gvariant_types_in_str(slice)?;
+        }
+
+        Ok(s)
     }
 }
 
