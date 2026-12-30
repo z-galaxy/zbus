@@ -141,7 +141,7 @@ impl Body {
     }
 
     /// The signature of the argument at `index`, if there is one.
-    pub(crate) fn arg_signature(&self, index: u8) -> Option<&Signature> {
+    fn arg_signature(&self, index: u8) -> Option<&Signature> {
         match self.signature() {
             Signature::Unit => None,
             Signature::Structure(signatures) => signatures.get(index.into()),

@@ -1,5 +1,5 @@
 use super::*;
-use crate::Variant;
+use crate::{Message, Variant};
 use test_log::test;
 
 #[test]
@@ -588,6 +588,8 @@ fn matches_an_arg0_namespace() {
         assert_no_match(&string(arg), namespace);
     }
     assert_matches(&string("org.zbus"), ["arg0namespace='org'"]);
+    // A unique name can be in a namespace too.
+    assert_matches(&string(":1.42"), ["arg0namespace=':1'"]);
 
     assert_matches(&signal().build(&("org.zbus.a", 1u8)).unwrap(), namespace);
     // Only a string can match, and only as the first argument.
@@ -604,7 +606,7 @@ fn matches_an_arg0_namespace() {
 }
 
 #[test]
-fn matches_reads_no_argument_after_those_of_the_rule() {
+fn matches_arguments_around_an_invalid_boolean() {
     let msg = Message::signal("/org/zbus", "org.zbus.Interface", "Event")
         .build(&("a", true, "b"))
         .unwrap();
@@ -614,9 +616,7 @@ fn matches_reads_no_argument_after_those_of_the_rule() {
     let mut bytes = msg.data().to_vec();
     let end = bytes.len() - 6;
     bytes[end - 4..end].fill(2);
-    let msg = message(bytes);
-    assert_matches(&msg, ["arg0='a'"]);
-    assert_no_match(&msg, ["arg2='b'"]);
+    assert_matches(&message(bytes), ["arg0='a'", "arg2='b'"]);
 }
 
 #[test]

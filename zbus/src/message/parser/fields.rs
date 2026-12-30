@@ -190,7 +190,7 @@ fn skip_variant(input: &mut Input<'_>, endian: Endian, depth: u8) -> PResult<()>
 /// Nothing reads the value. So this only checks its padding and what tells where it ends. An array
 /// is skipped as a whole, whatever the type of its elements. That type can have more nested arrays
 /// than the specification allows.
-fn skip_value<'s>(
+pub(super) fn skip_value<'s>(
     input: &mut Input<'_>,
     signature: &'s [u8],
     endian: Endian,
@@ -233,14 +233,14 @@ fn skip_value<'s>(
 
 /// A `u32` in the byte order `endian`.
 #[inline(always)]
-fn u32<'i>(endian: Endian) -> impl Parser<Input<'i>, u32, ParseError> {
+pub(super) fn u32<'i>(endian: Endian) -> impl Parser<Input<'i>, u32, ParseError> {
     take(4usize).map(move |bytes: &[u8]| endian.read_u32(bytes))
 }
 
 /// The padding up to the next multiple of `alignment` from the start of the message, all of whose
 /// bytes must be 0.
 #[inline(always)]
-fn padding<'i>(alignment: usize) -> impl Parser<Input<'i>, (), ParseError> {
+pub(super) fn padding<'i>(alignment: usize) -> impl Parser<Input<'i>, (), ParseError> {
     move |input: &mut Input<'i>| {
         let len = input.current_token_start().wrapping_neg() % alignment;
         take(len)
@@ -257,7 +257,10 @@ fn padding<'i>(alignment: usize) -> impl Parser<Input<'i>, (), ParseError> {
 /// The next `len` bytes, then the 0 that ends them, as it does a string or a signature: where the
 /// bytes lie in the message, and the bytes.
 #[inline(always)]
-fn nul_terminated<'i>(input: &mut Input<'i>, len: usize) -> PResult<(FieldPos, &'i [u8])> {
+pub(super) fn nul_terminated<'i>(
+    input: &mut Input<'i>,
+    len: usize,
+) -> PResult<(FieldPos, &'i [u8])> {
     // As `len` is less than the length of what's left, it's less than `usize::MAX`.
     if input.eof_offset() <= len {
         return Err(ParseError::Truncated);
