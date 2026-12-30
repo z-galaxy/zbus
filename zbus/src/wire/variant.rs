@@ -21,7 +21,7 @@ use crate::wire::{
     Array, Dict, DynamicType, ObjectPath, OwnedVariant, Signature, Str, Structure,
     StructureBuilder, Type, array_display_fmt, dict_display_fmt,
     shared_signature::{SharedSignature, SignatureRef},
-    signature::platform_signature,
+    signature::{self, platform_signature},
     structure_display_fmt,
 };
 
@@ -822,7 +822,11 @@ impl Visitor<'_> for ValueSignatureSeed {
     where
         E: Error,
     {
-        Signature::from_bytes(&platform_signature(signature.as_bytes())).map_err(Error::custom)
+        let signature = Signature::from_bytes(&platform_signature(signature.as_bytes()))
+            .map_err(Error::custom)?;
+        reject_gvariant_types(&signature)?;
+
+        Ok(signature)
     }
 }
 
@@ -1066,11 +1070,30 @@ where
             #[cfg(unix)]
             Signature::Fd => deserializer.deserialize_i32(self),
             Signature::Str => Str::deserialize(deserializer).map(Variant::Str),
-            Signature::Signature => Signature::deserialize(deserializer).map(Variant::Signature),
+            Signature::Signature => {
+                let signature = Signature::deserialize(deserializer)?;
+                reject_gvariant_types(&signature)?;
+
+                Ok(Variant::Signature(signature))
+            }
             Signature::ObjectPath => ObjectPath::deserialize(deserializer).map(Variant::ObjectPath),
             _ => deserializer.deserialize_any(self),
         }
     }
+}
+
+/// Reject a type specific to GVariant in the signature of a variant, or in its value of type `g`.
+///
+/// The D-Bus format rejects these types itself. Other formats, such as JSON, don't.
+pub(crate) fn reject_gvariant_types<E>(signature: &Signature) -> Result<(), E>
+where
+    E: Error,
+{
+    if signature.contains_gvariant_type() {
+        return Err(Error::custom(signature::Error::InvalidSignature));
+    }
+
+    Ok(())
 }
 
 impl Type for Variant<'_> {

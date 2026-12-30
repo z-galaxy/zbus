@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use zbus::{
-    Signature, Type, Variant,
+    Signature, Type, Variant, as_variant,
     wire::{
         Array, LE,
         serialized::{Context, Data},
@@ -89,6 +89,28 @@ fn dbus_accepts_types_without_fields() {
     let encoded = to_bytes(Context::new(LE, 0), &Empty()).unwrap();
     assert!(encoded.is_empty());
     assert_eq!(encoded.deserialize::<Empty>().unwrap().0, Empty());
+}
+
+// A variant comes with its signature in other formats too, such as JSON. To these, that signature
+// and a `g` value are strings like any other, so the variant must reject these types itself.
+#[test]
+fn json_rejects_variants() {
+    for s in SIGNATURES {
+        for json in [
+            format!(r#"{{"signature":"{s}","value":[]}}"#),
+            format!(r#"{{"signature":"g","value":"{s}"}}"#),
+        ] {
+            let err = serde_json::from_str::<Variant<'_>>(&json).unwrap_err();
+            assert!(
+                err.to_string().contains("Invalid signature"),
+                "{json}: {err}"
+            );
+        }
+    }
+
+    // `as_variant::Deserialize` checks the signature that comes with the value too.
+    let json = serde_json::to_string(&as_variant::Serialize(&vec![Empty()])).unwrap();
+    assert!(serde_json::from_str::<as_variant::Deserialize<'_, Vec<Empty>>>(&json).is_err());
 }
 
 // The builder writes the signature of the body into the header, as a `g` value.
