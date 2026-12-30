@@ -129,8 +129,6 @@ impl<'m> Builder<'m> {
 
     /// Set the destination.
     ///
-    /// The rule then doesn't match messages without a destination, such as broadcast signals.
-    ///
     /// An invalid destination is reported by [`Builder::build`].
     pub fn destination<B>(mut self, destination: B) -> Self
     where
