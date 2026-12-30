@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 6.2.2 - 2026-12-30
+
+### 🐛 Fixed
+- Order signatures by their types, and then by the types of their children. Previously, `Ord` took
+  signatures of different types as equal, such as `y` and `s`. So an ordered map with signatures as
+  its keys lost entries.
+- Compare a `Signature` with a string that isn't ASCII without a panic. Also tell `(ii)` from
+  `xiiy`, and `a(ii)` from `aii`.
+
+### 🔒️ Security
+- Limit a signature that has GVariant's maybes to 64 nested containers. Previously, a signature of
+  very many nested maybes overflowed the stack, which aborts the process. This only concerns the
+  `gvariant` feature, which zgvariant enables.
+
 ## 6.2.1 - 2026-12-29
 
 ### 🔒️ Security

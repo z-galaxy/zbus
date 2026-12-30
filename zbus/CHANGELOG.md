@@ -5,6 +5,74 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 6.11.1 - 2026-12-30
+
+### 📦 Dependencies
+- Update zbus_utils to 6.2.2.
+
+### 🐛 Fixed
+- Serve the method calls that a bus sends without a destination again. The IBus daemon calls input
+  method engines this way, so none of them worked on zbus 6.11.0. As in 6.10, a match rule with a
+  `destination` matches any message without a destination again. So a `MessageStream` for such a
+  rule also yields broadcast signals again. #2291
+- Send no error for a method call with `message::Flags::NO_REPLY_EXPECTED` if the `ObjectServer`
+  can't run the method, for example because it doesn't exist.
+- Return an I/O error of kind `NotConnected` if an interface is registered, looked up or
+  unregistered with an `ObjectServer` whose connection is gone. Previously, this caused a panic.
+  Without the `object-manager` feature, only a lookup did.
+- Serialize and deserialize enum variants that hold a struct, such as `Add(Item)`, or another enum
+  with data, and arrays of two or more variants that hold data. Previously, serializing these
+  usually failed or caused a panic, and in rare cases gave a wrong encoding. Deserializing such
+  arrays failed.
+- Refuse to serialize an enum variant that holds a `String` with the signature `(u(s))`, if a
+  program writes that by hand. zbus couldn't deserialize it. Such a variant has the signature
+  `(us)`. If a peer needs `(u(s))`, have the variant hold a `(String,)` instead.
+- Align a unit variant as a structure if its enum also has variants that hold data. Such an enum
+  needs a signature written by hand, such as `(ut)`. Previously, zbus couldn't deserialize an array
+  of these unit variants that it had serialized itself. Their encoding only changes where they don't
+  start at a multiple of 8 bytes.
+- Count nested containers as the D-Bus specification does. All structures of an enum variant now
+  count, so zbus no longer accepts values that are nested too deep. In `message::Builder::build` and
+  `message::Body::deserialize_ignore_signature`, the list of the arguments no longer counts as a
+  structure, so these accept arguments that are nested up to the limits.
+- Return `Error::ExcessData` for a signature of more than 255 bytes, or a string of 4 GiB or more.
+  Previously, serializing one caused a panic.
+- Refuse a variant whose signature isn't a single type, as the D-Bus specification requires.
+  Previously, zbus read the signature `yy` as `(yy)`, and `wire::as_variant::Serialize` serialized
+  `()` as a variant without a type.
+- Return an error if a value doesn't fit the signature that it's serialized with. Previously, a
+  struct with fields as `y`, a tuple as a dict, and an `Option` without the `option-as-array`
+  feature caused a panic. A file descriptor as `(h)` was serialized as its number in the process,
+  and a unit variant as `(s)` as its index.
+- Deserialize a `Vec` of a type that reads a fixed number of array elements, such as
+  `struct Address([u8; 4])` with the signature `ay`. Previously, this failed. If an array has more
+  elements than such a type reads, zbus now skips the rest of them. Previously, it read what follows
+  the array at the wrong offset.
+- Deserialize a variant as a type that skips its signature by reading it as `()`. Previously, zbus
+  read what follows the variant from the wrong place, or panicked.
+- Write byte arrays in full in `wire::to_writer`. Previously, bytes could be missing without an
+  error if the writer took fewer of them than it got. This concerned types that serialize their
+  bytes in one go, such as `FilePath` and those of serde_bytes.
+- Keep a structure that holds a single variant as it is in a `Variant`. Previously, `Variant::new`
+  and the conversions of containers into a `Variant` took its signature, `(v)`, for `v`.
+- Keep all entries of a dictionary with signatures as its keys in a `Dict` or a `Variant`.
+  Previously, most of them were lost.
+- Compare a `Signature` with a string that isn't ASCII without a panic. Also tell `(ii)` from
+  `xiiy`, and `a(ii)` from `aii`.
+- Deserialize an `OwnedVariant` with `serde_json::from_value` and `serde_json::from_reader`. Also
+  deserialize a `Variant` from packed CBOR, and from UTF-8 bytes in place of a string or an object
+  path. Previously, these failed.
+- Go by the names of the two fields when deserializing a `Variant` from a format such as JSON.
+  Previously, zbus took the first one for the signature and the second one for the value. A value
+  that comes before its signature is now an error. Other fields are ignored.
+- Check the signature in `wire::as_variant::Deserialize` as soon as it's read. So if it comes before
+  the value, the error for a value of another type now names the signature. The two fields can still
+  come in either order. Also take the fields from packed CBOR, and by the names that zvariant gave
+  them up to 4.2.
+- Return an error if a `Variant` in such a format has no value, a `None` or a `Some` of RON as its
+  value, or a structure with too few fields. Previously, the first two could cause a panic, and the
+  last one gave a structure that didn't match its signature.
+
 ## 6.11.0 - 2026-12-29
 
 ### ✨ Added
