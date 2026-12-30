@@ -41,9 +41,7 @@ pub(super) fn fields<O: ByteOrder>(input: &mut Input<'_>) -> PResult<QuickFields
 #[cfg(feature = "comms")]
 pub(super) fn invalid_fields(input: &mut Input<'_>, endian: Endian) -> PResult<QuickFields> {
     let number = |input: &mut Input<'_>| match variant_signature(input)? {
-        b'u' => take(4usize)
-            .map(|bytes: &[u8]| endian.read_u32(bytes))
-            .parse_next(input),
+        b'u' => u32(endian).parse_next(input),
         _ => Err(ParseError::Field),
     };
     let skipped = |input: &mut Input<'_>| skip_variant(input, endian, 2);
@@ -204,7 +202,7 @@ fn skip_value<'s>(
     }
     let (&code, mut rest) = signature.split_first().ok_or(ParseError::Field)?;
     padding(alignment(code)).parse_next(input)?;
-    let len = take(4usize).map(|bytes: &[u8]| endian.read_u32(bytes));
+    let len = u32(endian);
 
     match code {
         // The length of a string, or of a signature, doesn't count the 0 that ends it.
@@ -231,6 +229,12 @@ fn skip_value<'s>(
     }
 
     Ok(rest)
+}
+
+/// A `u32` in the byte order `endian`.
+#[inline(always)]
+fn u32<'i>(endian: Endian) -> impl Parser<Input<'i>, u32, ParseError> {
+    take(4usize).map(move |bytes: &[u8]| endian.read_u32(bytes))
 }
 
 /// The padding up to the next multiple of `alignment` from the start of the message, all of whose
