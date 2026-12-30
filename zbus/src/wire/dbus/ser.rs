@@ -89,6 +89,11 @@ where
                     .write_u32(self.0.ctxt.endian(), idx)
                     .map_err(|e| Error::InputOutput(e.into()))
             }
+            // An FD is no structure. Its number in this process must not end up in the data.
+            #[cfg(unix)]
+            Signature::Structure(fields) if matches!(fields.get(0), Some(Signature::Fd)) => {
+                Err(Error::signature_mismatch(self.0.signature, "`h`"))
+            }
             _ => {
                 self.0.prep_serialize_basic::<i32>()?;
                 self.0
@@ -226,10 +231,13 @@ where
         variant_index: u32,
         variant: &'static str,
     ) -> Result<()> {
-        if matches!(self.0.signature, Signature::Str) {
-            variant.serialize(self)
-        } else {
-            variant_index.serialize(self)
+        match self.0.signature {
+            Signature::Str => variant.serialize(self),
+            // A unit variant is no structure. Its index must not take the place of a string.
+            Signature::Structure(fields) if matches!(fields.get(0), Some(Signature::Str)) => {
+                Err(Error::signature_mismatch(self.0.signature, "`s` or `u`"))
+            }
+            _ => variant_index.serialize(self),
         }
     }
 
