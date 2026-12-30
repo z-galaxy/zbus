@@ -702,7 +702,7 @@ impl<'de, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> SeqAccess<'de>
             ValueParseStage::Value => {
                 self.stage = ValueParseStage::Done;
 
-                let sig_len = self.de.0.bytes[self.sig_start] as usize;
+                let sig_len = *subslice(self.de.0.bytes, self.sig_start)? as usize;
                 // skip length byte
                 let sig_start = self.sig_start + 1;
                 let sig_end = sig_start + sig_len;
@@ -727,7 +727,8 @@ impl<'de, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> SeqAccess<'de>
                 });
 
                 let v = seed.deserialize(&mut de).map(Some);
-                self.de.0.pos += de.0.pos;
+                // The type may have skipped the signature, so `pos` is not always at the value.
+                self.de.0.pos = value_start + de.0.pos;
 
                 v
             }
