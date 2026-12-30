@@ -30,7 +30,9 @@
 //!
 //! Encoding and decoding enforce the limits of the D-Bus specification. They return
 //! [`Error::MaxDepthExceeded`] if containers nest deeper than it allows, and [`Error::ExcessData`]
-//! if the elements of an array take more than 64 MiB.
+//! if the elements of an array take more than 64 MiB. Encoding also returns [`Error::ExcessData`]
+//! if it has to write a signature of more than 255 bytes, such as that of the value in a
+//! [`Variant`].
 //!
 //! # Example
 //!

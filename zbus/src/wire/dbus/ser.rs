@@ -4,6 +4,7 @@ use serde::{
 };
 use std::{
     io::{Seek, Write},
+    num::TryFromIntError,
     str::{self, FromStr},
 };
 
@@ -122,27 +123,22 @@ where
         self.0.add_padding(self.0.signature.alignment_dbus())?;
 
         let signature = self.0.signature;
-        // A `g` or `v` value carries a signature; a maybe type in it is not valid D-Bus.
-        match signature {
-            Signature::Variant => {
-                super::reject_maybe_in_signature_str(v.as_bytes())?;
-                self.0.value_sign = Some(Signature::from_str(v)?);
-            }
-            Signature::Signature => {
-                super::reject_maybe_in_signature_str(v.as_bytes())?;
-            }
-            _ => {}
-        }
-
         match signature {
             Signature::ObjectPath | Signature::Str => {
+                let len = u32::try_from(v.len()).map_err(too_long)?;
                 self.0
-                    .write_u32(self.0.ctxt.endian(), usize_to_u32(v.len()))
+                    .write_u32(self.0.ctxt.endian(), len)
                     .map_err(|e| Error::InputOutput(e.into()))?;
             }
             Signature::Signature | Signature::Variant => {
+                let len = u8::try_from(v.len()).map_err(too_long)?;
+                // A `g` or `v` value carries a signature; a maybe type in it is not valid D-Bus.
+                super::reject_maybe_in_signature_str(v.as_bytes())?;
+                if matches!(signature, Signature::Variant) {
+                    self.0.value_sign = Some(Signature::from_str(v)?);
+                }
                 self.0
-                    .write_u8(self.0.ctxt.endian(), usize_to_u8(v.len()))
+                    .write_u8(self.0.ctxt.endian(), len)
                     .map_err(|e| Error::InputOutput(e.into()))?;
             }
             _ => {
@@ -734,4 +730,13 @@ fn checked_array_len(len: usize) -> Result<u32> {
         Ok(len) if len <= MAX_ARRAY_LEN => Ok(len),
         _ => Err(Error::ExcessData),
     }
+}
+
+/// The error of a string or a signature that is too long for the format.
+///
+/// `#[cold]` tells the compiler that this is unlikely. Without it, the compiler may not inline the
+/// writes that follow the check.
+#[cold]
+fn too_long(_: TryFromIntError) -> Error {
+    Error::ExcessData
 }

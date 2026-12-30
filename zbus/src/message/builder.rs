@@ -195,8 +195,9 @@ impl<'a> Builder<'a> {
     /// # Errors
     ///
     /// Returns the first error recorded by a setter, or an error from serializing the body or the
-    /// header. Returns [`Error::ExcessData`] if the message exceeds 128 MiB, or if any array,
-    /// including the header fields, exceeds 64 MiB.
+    /// header. Returns [`Error::ExcessData`] if the message exceeds 128 MiB, if any array,
+    /// including the header fields, exceeds 64 MiB, or if any signature, including that of the
+    /// body, exceeds 255 bytes.
     pub fn build<B>(mut self, body: &B) -> Result<Message>
     where
         B: serde::ser::Serialize + DynamicType,
