@@ -565,6 +565,15 @@ impl Message {
         }
     }
 
+    /// The bytes of the string, path or signature in the header field whose code is `code`, if the
+    /// message has that field.
+    ///
+    /// [`Message::header`] makes values of all the fields. This makes none, so it takes less time.
+    #[inline]
+    pub(crate) fn field(&self, code: FieldCode) -> Option<&[u8]> {
+        self.quick_fields().field(code, self.inner.bytes.bytes())
+    }
+
     /// The argument at `index`, if a match rule can ask for it.
     ///
     /// The first call finds all such arguments. The message keeps where they lie.

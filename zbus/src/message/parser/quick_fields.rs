@@ -121,7 +121,34 @@ impl QuickFields {
     /// The signature of the body as it lies in `bytes`, which must be those that `self` was parsed
     /// from.
     pub(in crate::message) fn signature_bytes<'m>(&self, bytes: &'m [u8]) -> &'m [u8] {
-        self.signature_pos.map_or(&[], |pos| &bytes[pos.range()])
+        self.field(FieldCode::Signature, bytes).unwrap_or_default()
+    }
+
+    /// The bytes of the string, path or signature in the field whose code is `code`, if the message
+    /// has that field.
+    ///
+    /// `bytes` must be those that `self` was parsed from.
+    #[inline]
+    pub(in crate::message) fn field<'m>(
+        &self,
+        code: FieldCode,
+        bytes: &'m [u8],
+    ) -> Option<&'m [u8]> {
+        let pos = match code {
+            FieldCode::Path => self.path,
+            FieldCode::Interface => self.interface,
+            FieldCode::Member => self.member,
+            FieldCode::ErrorName => self.error_name,
+            FieldCode::Destination => self.destination,
+            FieldCode::Sender => self.sender,
+            FieldCode::Signature => self.signature_pos,
+            FieldCode::ReplySerial
+            | FieldCode::UnixFDs
+            | FieldCode::Invalid
+            | FieldCode::Unknown => None,
+        };
+
+        pos.map(|pos| &bytes[pos.range()])
     }
 
     /// Where the name in the sender field lies, if the message has one.

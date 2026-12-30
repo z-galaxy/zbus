@@ -12,7 +12,7 @@ use zbus_utils::names::validate_bus_name;
 
 use crate::{
     Error, ObjectPath, Result, Str, Type as VariantType,
-    message::{Arg, Type},
+    message::{Arg, FieldCode, Type},
     names::{BusName, InterfaceName, MemberName, UniqueName},
 };
 
@@ -264,8 +264,6 @@ impl<'m> MatchRule<'m> {
     /// This doesn't check that the body of `msg` is valid.
     /// [`Body::validate`](crate::message::Body::validate) does.
     pub fn matches(&self, msg: &zbus::message::Message) -> Result<bool> {
-        let hdr = msg.header();
-
         // Start with message type.
         if let Some(msg_type) = self.msg_type()
             && msg_type != msg.message_type()
@@ -273,54 +271,42 @@ impl<'m> MatchRule<'m> {
             return Ok(false);
         }
 
-        // Then check sender.
-        if let Some(sender) = self.sender() {
-            match sender {
-                BusName::Unique(name) if Some(name) != hdr.sender() => {
-                    return Ok(false);
-                }
-                BusName::Unique(_) => (),
-                // We can't match against a well-known name.
-                BusName::WellKnown(_) => (),
-            }
+        // Then check sender. We can't match against a well-known name.
+        if let Some(BusName::Unique(sender)) = self.sender()
+            && msg.field(FieldCode::Sender) != Some(sender.as_bytes())
+        {
+            return Ok(false);
         }
 
         // The interface.
-        if let Some(interface) = self.interface() {
-            match hdr.interface() {
-                Some(msg_interface) if interface != msg_interface => return Ok(false),
-                Some(_) => (),
-                None => return Ok(false),
-            }
+        if let Some(interface) = self.interface()
+            && msg.field(FieldCode::Interface) != Some(interface.as_bytes())
+        {
+            return Ok(false);
         }
 
         // The member.
-        if let Some(member) = self.member() {
-            match hdr.member() {
-                Some(msg_member) if member != msg_member => return Ok(false),
-                Some(_) => (),
-                None => return Ok(false),
-            }
+        if let Some(member) = self.member()
+            && msg.field(FieldCode::Member) != Some(member.as_bytes())
+        {
+            return Ok(false);
         }
 
-        // The destination.
-        if let Some(destination) = self.destination() {
-            match hdr.destination() {
-                Some(BusName::Unique(name)) if destination != name => {
-                    return Ok(false);
-                }
-                Some(BusName::Unique(_)) | None => (),
-                // We can't match against a well-known name.
-                Some(BusName::WellKnown(_)) => (),
-            };
+        // The destination. We can't match against a well-known name.
+        if let Some(destination) = self.destination()
+            && let Some(BusName::Unique(name)) = msg.header().destination()
+            && destination != name
+        {
+            return Ok(false);
         }
 
         // The path.
-        if let Some(path_spec) = self.path_spec() {
-            match hdr.path() {
-                Some(path) if path_spec.matches(path) => (),
-                _ => return Ok(false),
-            }
+        if let Some(path_spec) = self.path_spec()
+            && !msg
+                .field(FieldCode::Path)
+                .is_some_and(|path| path_spec.matches(path))
+        {
+            return Ok(false);
         }
 
         // The arg0 namespace.
@@ -761,14 +747,12 @@ impl PathSpec<'_> {
     }
 
     /// Whether `path` is the path of `self`, or in its namespace.
-    fn matches(&self, path: &ObjectPath<'_>) -> bool {
+    fn matches(&self, path: &[u8]) -> bool {
         match self {
-            PathSpec::Path(expected) => path == expected,
+            PathSpec::Path(expected) => path == expected.as_bytes(),
             // Every path is in the namespace of the root. No other path ends with a `/`, so the
             // root needs a check of its own.
-            PathSpec::PathNamespace(ns) => {
-                ns == "/" || is_in_namespace(path.as_bytes(), ns.as_bytes(), b'/')
-            }
+            PathSpec::PathNamespace(ns) => ns == "/" || is_in_namespace(path, ns.as_bytes(), b'/'),
         }
     }
 }

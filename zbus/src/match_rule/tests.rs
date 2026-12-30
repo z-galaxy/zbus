@@ -440,6 +440,47 @@ fn matches_ignores_eavesdrop() {
 }
 
 #[test]
+fn matches_the_names_in_the_header() {
+    let signal = || Message::signal("/org/zbus", "org.zbus.Interface", "Event");
+    let msg = signal()
+        .sender(":1.42")
+        .destination(":1.43")
+        .build(&())
+        .unwrap();
+    assert_matches(
+        &msg,
+        [
+            "sender=':1.42'",
+            "interface='org.zbus.Interface'",
+            "member='Event'",
+            "destination=':1.43'",
+        ],
+    );
+    assert_no_match(
+        &msg,
+        [
+            "sender=':1.4'",
+            "interface='org.zbus.Interface2'",
+            "member='Other'",
+            "destination=':1.42'",
+        ],
+    );
+
+    // Only the bus knows who owns a well-known name.
+    assert_matches(&msg, ["sender='org.zbus.Owned'"]);
+    let msg = signal().destination("org.zbus.Owned").build(&()).unwrap();
+    assert_matches(&msg, ["destination=':1.43'"]);
+    // A message without a destination can be for any client.
+    assert_matches(&signal().build(&()).unwrap(), ["destination=':1.43'"]);
+
+    // A message without the field that a rule asks for.
+    let call = Message::method_call("/", "Call").build(&()).unwrap();
+    assert_no_match(&call, ["sender=':1.42'", "interface='org.zbus.Interface'"]);
+    let reply = Message::method_return(&call.header()).build(&()).unwrap();
+    assert_no_match(&reply, ["member='Call'"]);
+}
+
+#[test]
 fn matches_a_path_or_a_path_namespace() {
     let signal = |path| {
         Message::signal(path, "org.zbus.Interface", "Event")
