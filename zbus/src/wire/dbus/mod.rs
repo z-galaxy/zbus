@@ -68,7 +68,7 @@ fn reject_gvariant_types_in_str(bytes: &[u8]) -> Result<()> {
 }
 
 /// The error of finding a type specific to GVariant where a D-Bus type is expected.
-pub(crate) fn gvariant_type_in_dbus() -> Error {
+fn gvariant_type_in_dbus() -> Error {
     Error::Failure(
         "GVariant's maybe (`m`) and unit (`()`) types are not valid in the D-Bus format; use the \
          `zgvariant` crate for GVariant serialization"

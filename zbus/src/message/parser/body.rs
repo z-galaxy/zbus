@@ -29,7 +29,10 @@ use super::{
 use crate::{
     Error, MaxDepthExceeded, Result,
     message::EndianSig,
-    wire::{MAX_ARRAY_LEN, signature::platform_signature},
+    wire::{
+        MAX_ARRAY_LEN,
+        signature::{contains_gvariant_type, platform_signature},
+    },
 };
 
 /// Check that `body`, from its first byte to its last, holds values of the types of `signature` in
@@ -342,6 +345,10 @@ fn signature_value<'i>(input: &mut Input<'i>) -> Check<&'i [u8]> {
 
 /// Check `signature`, of a `g` or a `v`, which isn't of a basic type, nor of an array of one.
 fn complex_signature(signature: &[u8]) -> Check<()> {
+    if contains_gvariant_type(signature) {
+        return Err(Invalid::Signature);
+    }
+
     // No type has 0 for its code, so the parser rejects a signature with a 0 in it.
     signature::validate(&platform_signature(signature)).map_err(|_| Invalid::Signature)
 }
@@ -599,10 +606,7 @@ mod tests {
 
     #[test]
     fn changed_bytes() {
-        // Bodies that are still valid with a byte changed can be deserialized, but where
-        // zbus_utils is built for GVariant as well, as building the whole workspace with all its
-        // features has it, and so takes the maybe type of GVariant in the signature of a `g` or a
-        // `v`, which deserializing rejects.
+        // Bodies that are still valid with a byte changed can be deserialized.
         for msg in messages() {
             let body = msg.body();
             let signature = body.signature().to_string();
@@ -616,10 +620,8 @@ mod tests {
                     if validate(&bytes, signature.as_bytes(), endian_sig, fds).is_err() {
                         continue;
                     }
-                    match deserialize(&bytes, &body) {
-                        Ok(()) => (),
-                        Err(e) if e == crate::wire::dbus::gvariant_type_in_dbus() => (),
-                        Err(e) => panic!("{bytes:?} of `{signature}`: {e}"),
+                    if let Err(e) = deserialize(&bytes, &body) {
+                        panic!("{bytes:?} of `{signature}`: {e}");
                     }
                 }
                 bytes[i] = byte;
@@ -697,6 +699,24 @@ mod tests {
             let deserialized = data.deserialize_for_dynamic_signature::<_, Variant<'_>>("v");
             assert_eq!(checked.is_ok(), deserialized.is_ok(), "{checked:?}");
             assert_eq!(checked.is_ok(), depth == 64, "{checked:?}");
+        }
+    }
+
+    #[test]
+    fn gvariant_types() {
+        // The parser of signatures accepts these types where zbus_utils is built for GVariant as
+        // well.
+        for signature in ["mi", "ami", "a{ymi}", "()", "a()", "a{y()}", "a(())"] {
+            let mut bytes = vec![signature.len() as u8];
+            bytes.extend(signature.as_bytes());
+            bytes.push(0);
+            let checked = check(b"g", &bytes);
+            assert!(matches!(checked, Err(Error::SignatureParse(_))));
+
+            // Zeros for the value, whatever its type.
+            bytes.extend([0; 16]);
+            let checked = check(b"v", &bytes);
+            assert!(matches!(checked, Err(Error::SignatureParse(_))));
         }
     }
 
