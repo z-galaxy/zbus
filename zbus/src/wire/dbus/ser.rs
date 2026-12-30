@@ -11,7 +11,7 @@ use crate::{
     Error, Result,
     wire::{
         Basic, ObjectPath, Signature, WriteBytes, container_depths::ContainerDepths,
-        serialized::Context, utils::*,
+        serialized::Context, signature::static_signature, utils::*,
     },
 };
 
@@ -138,7 +138,11 @@ where
                 let len = u8::try_from(v.len()).map_err(too_long)?;
                 // A `g` or `v` value carries a signature. It must have types of D-Bus only.
                 if matches!(signature, Signature::Variant) {
-                    self.0.value_sign = Some(super::variant_signature(v.as_bytes())?);
+                    let signature = match static_signature(v.as_bytes()) {
+                        Some(signature) => signature.clone(),
+                        None => super::variant_signature(v.as_bytes())?,
+                    };
+                    self.0.value_sign = Some(signature);
                 } else {
                     super::reject_gvariant_types_in_str(v.as_bytes())?;
                 }

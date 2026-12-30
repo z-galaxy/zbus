@@ -25,9 +25,6 @@ pub(crate) struct SharedSignature {
 
 impl SharedSignature {
     pub(crate) fn new(signature: Signature) -> Self {
-        if let Some(signature) = basic(&signature) {
-            return Self::from_static(signature);
-        }
         let whole = Arc::new(signature);
         let part = NonNull::from(&*whole);
 
@@ -178,32 +175,6 @@ impl Deref for SignatureRef<'_> {
     fn deref(&self) -> &Self::Target {
         self.part
     }
-}
-
-/// `signature` as a static one, if it isn't that of a container. Sharing a static signature takes
-/// no allocation.
-fn basic(signature: &Signature) -> Option<&'static Signature> {
-    let basic = match signature {
-        Signature::Unit => &Signature::Unit,
-        Signature::U8 => &Signature::U8,
-        Signature::Bool => &Signature::Bool,
-        Signature::I16 => &Signature::I16,
-        Signature::U16 => &Signature::U16,
-        Signature::I32 => &Signature::I32,
-        Signature::U32 => &Signature::U32,
-        Signature::I64 => &Signature::I64,
-        Signature::U64 => &Signature::U64,
-        Signature::F64 => &Signature::F64,
-        Signature::Str => &Signature::Str,
-        Signature::Signature => &Signature::Signature,
-        Signature::ObjectPath => &Signature::ObjectPath,
-        Signature::Variant => &Signature::Variant,
-        #[cfg(unix)]
-        Signature::Fd => &Signature::Fd,
-        _ => return None,
-    };
-
-    Some(basic)
 }
 
 #[cfg(test)]

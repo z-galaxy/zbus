@@ -14,7 +14,7 @@ use crate::{
         container_depths::ContainerDepths,
         de::{DeserializerCommon, ValueParseStage},
         serialized::Context,
-        signature::platform_signature,
+        signature::{platform_signature, static_signature},
         utils::*,
     },
 };
@@ -724,8 +724,16 @@ impl<'de, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> SeqAccess<'de>
                 // Skip trailing nul byte
                 let value_start = sig_end + 1;
 
-                let slice = subslice(self.de.0.bytes, sig_start..sig_end)?;
-                let signature = super::variant_signature(&platform_signature(slice))?;
+                let bytes = platform_signature(subslice(self.de.0.bytes, sig_start..sig_end)?);
+                let parsed;
+                let signature = match static_signature(&bytes) {
+                    Some(signature) => signature,
+                    None => {
+                        parsed = super::variant_signature(&bytes)?;
+
+                        &parsed
+                    }
+                };
 
                 let ctxt = Context::new(
                     self.de.0.ctxt.endian(),
@@ -733,11 +741,11 @@ impl<'de, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> SeqAccess<'de>
                 );
                 let mut de = Deserializer::<F>(DeserializerCommon {
                     ctxt,
-                    signature: &signature,
+                    signature,
                     bytes: subslice(self.de.0.bytes, value_start..)?,
                     fds: self.de.0.fds,
                     pos: 0,
-                    container_depths: self.de.0.container_depths.inc_variant(&signature)?,
+                    container_depths: self.de.0.container_depths.inc_variant(signature)?,
                 });
 
                 let v = seed.deserialize(&mut de).map(Some);
