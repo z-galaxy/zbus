@@ -273,21 +273,29 @@ impl Signature {
         Signature::Maybe(Child::Static { child })
     }
 
-    /// Whether a maybe (`m`) type appears anywhere within this signature.
-    ///
-    /// The maybe type is GVariant-specific and has no representation in the D-Bus wire format, so
-    /// a signature bound for D-Bus must not contain one. This walks the whole signature tree,
-    /// since a maybe can be nested inside any container.
+    /// Whether a type that is specific to GVariant appears within this signature.
+    #[deprecated(since = "6.3.0", note = "use `contains_gvariant_type` instead")]
     pub fn contains_maybe(&self) -> bool {
+        self.contains_gvariant_type()
+    }
+
+    /// Whether a type that is specific to GVariant appears within this signature.
+    ///
+    /// The maybe type (`m`) has no representation in the D-Bus wire format, so a signature bound
+    /// for D-Bus must not contain one. This walks the whole signature tree, since a maybe can be
+    /// nested inside any container.
+    pub fn contains_gvariant_type(&self) -> bool {
         // Without the feature, there's nothing to look for.
         if !cfg!(feature = "gvariant") {
             return false;
         }
 
         match self {
-            Signature::Array(child) => child.contains_maybe(),
-            Signature::Dict { key, value } => key.contains_maybe() || value.contains_maybe(),
-            Signature::Structure(fields) => fields.iter().any(Signature::contains_maybe),
+            Signature::Array(child) => child.contains_gvariant_type(),
+            Signature::Dict { key, value } => {
+                key.contains_gvariant_type() || value.contains_gvariant_type()
+            }
+            Signature::Structure(fields) => fields.iter().any(Signature::contains_gvariant_type),
             #[cfg(feature = "gvariant")]
             Signature::Maybe(_) => true,
             _ => false,
@@ -299,7 +307,7 @@ impl Signature {
     /// # Panics
     ///
     /// Panics on a maybe (`m`) type, which the D-Bus format cannot express. Reject such a
-    /// signature with [`Signature::contains_maybe`] before encoding it.
+    /// signature with [`Signature::contains_gvariant_type`] before encoding it.
     pub fn alignment_dbus(&self) -> usize {
         match self {
             Signature::U8 | Signature::Variant | Signature::Signature => 1,

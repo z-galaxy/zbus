@@ -22,7 +22,7 @@ use crate::{
 /// invariant. It becomes reachable when `zbus_utils/gvariant` is enabled — including
 /// transitively via a co-located `zgvariant` 2.0 — so this must return an error, not panic.
 pub(crate) fn reject_maybe(signature: &Signature) -> Result<()> {
-    if signature.contains_maybe() {
+    if signature.contains_gvariant_type() {
         return Err(maybe_not_in_dbus());
     }
 

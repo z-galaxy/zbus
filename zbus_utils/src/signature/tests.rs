@@ -199,6 +199,32 @@ fn body_strings() {
 }
 
 #[test]
+fn gvariant_types() {
+    let cases = [
+        #[cfg(feature = "gvariant")]
+        (Signature::maybe(Signature::I32), true),
+        #[cfg(feature = "gvariant")]
+        (Signature::array(Signature::maybe(Signature::I32)), true),
+        #[cfg(feature = "gvariant")]
+        (
+            Signature::dict(Signature::Str, Signature::maybe(Signature::I32)),
+            true,
+        ),
+        #[cfg(feature = "gvariant")]
+        (
+            Signature::structure([Signature::maybe(Signature::I32)]),
+            true,
+        ),
+        (Signature::Unit, false),
+        (Signature::from_str("(sa{sv}aay)").unwrap(), false),
+    ];
+
+    for (signature, expected) in cases {
+        assert_eq!(signature.contains_gvariant_type(), expected, "{signature}");
+    }
+}
+
+#[test]
 fn recursion_limits() {
     // Deeply nested structs or arrays are rejected rather than overflowing the stack — the
     // parser fails as soon as the limit is passed, without recursing through the whole string.
