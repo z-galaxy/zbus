@@ -876,13 +876,17 @@ impl SignatureSeed<'_> {
         };
 
         let mut builder = StructureBuilder::with_capacity(fields.len());
-        for field_signature in (0..fields.len()).filter_map(|i| self.signature.field(i)) {
-            if let Some(field) = visitor.next_element_seed(ValueSeed::<Variant<'_>> {
-                signature: field_signature,
-                phantom: PhantomData,
-            })? {
-                builder = builder.append_field(field);
-            }
+        for (i, field_signature) in (0..).map_while(|i| self.signature.field(i)).enumerate() {
+            let field = visitor
+                .next_element_seed(ValueSeed::<Variant<'_>> {
+                    signature: field_signature,
+                    phantom: PhantomData,
+                })?
+                .ok_or_else(|| {
+                    let expected = format!("a value of signature `{}`", *self.signature);
+                    Error::invalid_length(i, &expected.as_str())
+                })?;
+            builder = builder.append_field(field);
         }
         Ok(builder.build_with_signature(self.signature))
     }
@@ -1306,6 +1310,21 @@ mod tests {
         ] {
             let actual = serde_json::from_str::<Variant<'_>>(json).unwrap_err();
             assert!(actual.to_string().starts_with(error), "{actual}");
+        }
+    }
+
+    #[test]
+    fn a_structure_with_too_few_fields_is_refused() {
+        for (json, error) in [
+            (r#"{"signature":"(ii)","value":[1]}"#, "invalid length 1"),
+            (
+                r#"{"signature":"a(ii)","value":[[1,2],[]]}"#,
+                "invalid length 0",
+            ),
+        ] {
+            let error = format!("{error}, expected a value of signature `(ii)`");
+            let actual = serde_json::from_str::<Variant<'_>>(json).unwrap_err();
+            assert!(actual.to_string().starts_with(&error), "{actual}");
         }
     }
 
