@@ -319,6 +319,9 @@ jobs:
           dbus-run-session --config-file /tmp/dbus-session.conf -- \
             cargo --locked test -p zbus --no-default-features \
               --features zbus_utils/gvariant,default-rt -- --skip fdpass_systemd
+          # Cargo builds zbus_utils separately for macros, with the features that these need.
+          # zgvariant's macros turn the `gvariant` feature on there, for zbus's macros too.
+          cargo --locked test -p zbus_macros --lib --features zbus_utils/gvariant
 
   windows_test:
     runs-on: windows-latest
