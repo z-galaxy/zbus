@@ -699,25 +699,100 @@ impl<'de> Visitor<'de> for ValueVisitor {
             .ok_or_else(|| Error::invalid_value(Unexpected::Other("nothing"), &"a Variant value"))
     }
 
-    fn visit_map<V>(self, mut visitor: V) -> Result<Variant<'de>, V::Error>
+    fn visit_map<V>(self, mut map: V) -> Result<Variant<'de>, V::Error>
     where
         V: MapAccess<'de>,
     {
-        let (_, signature) = visitor
-            .next_entry_seed(PhantomData::<IgnoredAny>, ValueSignatureSeed)?
-            .ok_or_else(|| {
-                Error::invalid_value(Unexpected::Other("nothing"), &"a Variant signature")
-            })?;
-        visitor
-            .next_key::<IgnoredAny>()?
-            .ok_or_else(|| Error::missing_field("value"))?;
+        let mut signature = None;
+        let mut value = None;
 
-        let signature = SharedSignature::new(signature);
-        let seed = ValueSeed::<Variant<'_>> {
-            signature: signature.as_ref(),
-            phantom: PhantomData,
-        };
-        visitor.next_value_seed(seed)
+        while let Some(field) = map.next_key()? {
+            match field {
+                Field::Signature => {
+                    if signature.is_some() {
+                        return Err(Error::duplicate_field("signature"));
+                    }
+                    let new = map.next_value_seed(ValueSignatureSeed)?;
+                    signature = Some(SharedSignature::new(new));
+                }
+                Field::Value => {
+                    if value.is_some() {
+                        return Err(Error::duplicate_field("value"));
+                    }
+                    // The signature tells the type of the value, so it has to be known by now.
+                    let Some(signature) = &signature else {
+                        return Err(Error::custom(
+                            "the `signature` of a Variant has to come before its `value`",
+                        ));
+                    };
+                    let seed = ValueSeed::<Variant<'_>> {
+                        signature: signature.as_ref(),
+                        phantom: PhantomData,
+                    };
+                    value = Some(map.next_value_seed(seed)?);
+                }
+                Field::Unknown => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+
+        if signature.is_none() {
+            return Err(Error::missing_field("signature"));
+        }
+        value.ok_or_else(|| Error::missing_field("value"))
+    }
+}
+
+/// The fields of a variant, in the formats that name them.
+pub(crate) enum Field {
+    Signature,
+    Value,
+    Unknown,
+}
+
+impl<'de> Deserialize<'de> for Field {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        // Not `deserialize_identifier`, which fails on the keys of a map in RON.
+        deserializer.deserialize_any(FieldVisitor)
+    }
+}
+
+struct FieldVisitor;
+
+impl Visitor<'_> for FieldVisitor {
+    type Value = Field;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a field of a Variant")
+    }
+
+    fn visit_str<E>(self, name: &str) -> Result<Field, E>
+    where
+        E: Error,
+    {
+        self.visit_bytes(name.as_bytes())
+    }
+
+    // The names are bytes in Bencode. Up to 4.2.0, zvariant wrote them with a path.
+    fn visit_bytes<E>(self, name: &[u8]) -> Result<Field, E> {
+        Ok(match name {
+            b"signature" | b"zvariant::Value::Signature" => Field::Signature,
+            b"value" | b"zvariant::Value::Value" => Field::Value,
+            _ => Field::Unknown,
+        })
+    }
+
+    // Packed CBOR has the index of each field instead of its name.
+    fn visit_u64<E>(self, index: u64) -> Result<Field, E> {
+        Ok(match index {
+            0 => Field::Signature,
+            1 => Field::Value,
+            _ => Field::Unknown,
+        })
     }
 }
 
@@ -1090,6 +1165,8 @@ impl Clone for Variant<'_> {
 mod tests {
     use std::collections::HashMap;
 
+    use serde::de::value::{self, MapDeserializer};
+
     use super::*;
     use crate::wire::{LE, as_variant::deserialize_for_property, serialized::Context, to_bytes};
 
@@ -1173,6 +1250,63 @@ mod tests {
         let dict = Variant::from(HashMap::from([("key", signature.try_clone().unwrap())]));
         let map = deserialize_for_property::<HashMap<String, OwnedVariant>>(&dict).unwrap();
         assert_eq!(*map["key"], signature);
+    }
+
+    #[test]
+    fn the_fields_are_told_apart_by_their_names() {
+        for json in [
+            r#"{"signature":"g","value":"s"}"#,
+            r#"{"x":[1],"signature":"g","y":null,"value":"s","z":{"signature":"o"}}"#,
+            r#"{"zvariant::Value::Signature":"g","zvariant::Value::Value":"s"}"#,
+        ] {
+            let value: Variant<'_> = serde_json::from_str(json).unwrap();
+            assert_eq!(value, Variant::from(Signature::Str), "{json}");
+        }
+
+        // RON has them as identifiers in a structure, but as strings in a map.
+        for ron in [
+            r#"(signature:"g",value:"s")"#,
+            r#"{"signature":"g","value":"s"}"#,
+        ] {
+            let value: Variant<'_> = ron::from_str(ron).unwrap();
+            assert_eq!(value, Variant::from(Signature::Str), "{ron}");
+        }
+
+        // Packed CBOR has their indices.
+        let packed = MapDeserializer::<_, value::Error>::new([(0_u8, "g"), (1, "s")].into_iter());
+        assert_eq!(
+            Variant::deserialize(packed).unwrap(),
+            Variant::from(Signature::Str)
+        );
+
+        // The names are bytes in Bencode.
+        let bytes = [(&b"signature"[..], "g"), (b"value", "s")].into_iter();
+        let bencode = MapDeserializer::<_, value::Error>::new(bytes);
+        assert_eq!(
+            Variant::deserialize(bencode).unwrap(),
+            Variant::from(Signature::Str)
+        );
+
+        for (json, error) in [
+            (
+                r#"{"value":"g","signature":"s"}"#,
+                "the `signature` of a Variant has to come before its `value`",
+            ),
+            (r#"{"signature":"s"}"#, "missing field `value`"),
+            (r#"{"x":"s"}"#, "missing field `signature`"),
+            // A field that comes twice is refused before it's read again.
+            (
+                r#"{"signature":"s","signature":7,"value":"s"}"#,
+                "duplicate field `signature`",
+            ),
+            (
+                r#"{"signature":"s","value":"a","value":7}"#,
+                "duplicate field `value`",
+            ),
+        ] {
+            let actual = serde_json::from_str::<Variant<'_>>(json).unwrap_err();
+            assert!(actual.to_string().starts_with(error), "{actual}");
+        }
     }
 
     #[test]
