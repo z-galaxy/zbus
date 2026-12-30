@@ -4,7 +4,7 @@ use serde::{
 };
 use std::{
     io::{Seek, Write},
-    str::{self, FromStr},
+    num::TryFromIntError,
 };
 
 use crate::{
@@ -122,27 +122,22 @@ where
         self.0.add_padding(self.0.signature.alignment_dbus())?;
 
         let signature = self.0.signature;
-        // A `g` or `v` value carries a signature; a maybe type in it is not valid D-Bus.
-        match signature {
-            Signature::Variant => {
-                super::reject_maybe_in_signature_str(v.as_bytes())?;
-                self.0.value_sign = Some(Signature::from_str(v)?);
-            }
-            Signature::Signature => {
-                super::reject_maybe_in_signature_str(v.as_bytes())?;
-            }
-            _ => {}
-        }
-
         match signature {
             Signature::ObjectPath | Signature::Str => {
+                let len = u32::try_from(v.len()).map_err(too_long)?;
                 self.0
-                    .write_u32(self.0.ctxt.endian(), usize_to_u32(v.len()))
+                    .write_u32(self.0.ctxt.endian(), len)
                     .map_err(|e| Error::InputOutput(e.into()))?;
             }
             Signature::Signature | Signature::Variant => {
+                let len = u8::try_from(v.len()).map_err(too_long)?;
+                // A `g` or `v` value carries a signature; a maybe type in it is not valid D-Bus.
+                super::reject_maybe_in_signature_str(v.as_bytes())?;
+                if matches!(signature, Signature::Variant) {
+                    self.0.value_sign = Some(super::variant_signature(v.as_bytes())?);
+                }
                 self.0
-                    .write_u8(self.0.ctxt.endian(), usize_to_u8(v.len()))
+                    .write_u8(self.0.ctxt.endian(), len)
                     .map_err(|e| Error::InputOutput(e.into()))?;
             }
             _ => {
@@ -177,8 +172,7 @@ where
             .write_u32(self.0.ctxt.endian(), len)
             .map_err(|e| Error::InputOutput(e.into()))?;
         self.0
-            .write(v)
-            .map(|_| ())
+            .write_all(v)
             .map_err(|e| Error::InputOutput(e.into()))
     }
 
@@ -190,9 +184,9 @@ where
         }
 
         #[cfg(not(feature = "option-as-array"))]
-        unreachable!(
+        Err(ser::Error::custom(
             "Can only encode Option<T> in D-Bus format if `option-as-array` feature is enabled",
-        );
+        ))
     }
 
     fn serialize_some<T>(self, #[allow(unused)] value: &T) -> Result<()>
@@ -207,9 +201,9 @@ where
         }
 
         #[cfg(not(feature = "option-as-array"))]
-        unreachable!(
+        Err(ser::Error::custom(
             "Can only encode Option<T> in D-Bus format if `option-as-array` feature is enabled",
-        );
+        ))
     }
 
     fn serialize_unit(self) -> Result<()> {
@@ -287,9 +281,9 @@ where
         };
 
         // In case of an array, we'll only be serializing the array's child elements from now on and
-        // in case of a dict, we'll swap key and value signatures during serlization of each entry,
-        // so let's assume the element signature for array and key signature for dict, from now on.
-        // We restore the original signature at the end of serialization.
+        // in case of a dict, we'll swap key and value signatures during serialization of each
+        // entry, so let's assume the element signature for array and key signature for dict, from
+        // now on. We restore the original signature at the end of serialization.
         let array_signature = self.0.signature;
         self.0.signature = child_signature;
         let first_padding = self.0.add_padding(alignment)?;
@@ -541,7 +535,13 @@ where
 
                 signature
             }
-            _ => unreachable!("Incorrect signature for struct"),
+            // `y` is the signature of a struct without fields.
+            _ => {
+                return Err(Error::signature_mismatch(
+                    self.ser.0.signature,
+                    "a struct with fields",
+                ));
+            }
         };
         let bytes_written = self.ser.0.bytes_written;
         let mut ser = Serializer(crate::wire::SerializerCommon::<W> {
@@ -613,7 +613,7 @@ macro_rules! serialize_struct_anon_fields {
                 match self {
                     StructSeqSerializer::Struct(ser) => ser.$method(value),
                     StructSeqSerializer::Seq(ser) => ser.serialize_element(value),
-                    StructSeqSerializer::Map(_) => unreachable!(),
+                    StructSeqSerializer::Map(ser) => Err(ser.tuple_error()),
                 }
             }
 
@@ -621,7 +621,7 @@ macro_rules! serialize_struct_anon_fields {
                 match self {
                     StructSeqSerializer::Struct(ser) => ser.end_struct(),
                     StructSeqSerializer::Seq(ser) => ser.end_seq(),
-                    StructSeqSerializer::Map(_) => unreachable!(),
+                    StructSeqSerializer::Map(ser) => Err(ser.tuple_error()),
                 }
             }
         }
@@ -638,6 +638,16 @@ pub struct MapSerializer<'ser, 'b, W> {
     seq: SeqSerializer<'ser, 'b, W>,
     key_signature: &'ser Signature,
     value_signature: &'ser Signature,
+}
+
+impl<W> MapSerializer<'_, '_, W> {
+    /// The error of a tuple with the signature of a dict. A tuple has no names to use as keys.
+    fn tuple_error(&self) -> Error {
+        Error::signature_mismatch(
+            self.seq.array_signature,
+            "a signature for unnamed fields, such as that of a struct or an array",
+        )
+    }
 }
 
 impl<W> SerializeMap for MapSerializer<'_, '_, W>
@@ -735,4 +745,13 @@ fn checked_array_len(len: usize) -> Result<u32> {
         Ok(len) if len <= MAX_ARRAY_LEN => Ok(len),
         _ => Err(Error::ExcessData),
     }
+}
+
+/// The error of a string or a signature that is too long for the format.
+///
+/// `#[cold]` tells the compiler that this is unlikely. Without it, the compiler may not inline the
+/// writes that follow the check.
+#[cold]
+fn too_long(_: TryFromIntError) -> Error {
+    Error::ExcessData
 }

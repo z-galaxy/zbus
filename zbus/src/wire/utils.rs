@@ -56,18 +56,6 @@ pub fn padding_for_n_bytes(value: usize, align: usize) -> usize {
     len_rounded_up.wrapping_sub(value)
 }
 
-pub(crate) fn usize_to_u32(value: usize) -> u32 {
-    assert!(value <= (u32::MAX as usize), "{value} too large for `u32`",);
-
-    value as u32
-}
-
-pub(crate) fn usize_to_u8(value: usize) -> u8 {
-    assert!(value <= (u8::MAX as usize), "{value} too large for `u8`",);
-
-    value as u8
-}
-
 /// Slice the given slice of bytes safely and return an error if the slice is too small.
 pub(crate) fn subslice<I, T>(input: &[T], index: I) -> Result<&I::Output>
 where

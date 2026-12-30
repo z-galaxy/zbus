@@ -256,20 +256,19 @@ impl<'de, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> de::Deserializer<'de>
         #[cfg(feature = "option-as-array")]
         {
             // This takes care of parsing all the padding and getting the byte length.
-            let mut ad = ArrayDeserializer::new(self)?;
+            self.read_array(|ad| {
+                let v = if ad.len == 0 {
+                    visitor.visit_none()
+                } else {
+                    visitor.visit_some(&mut *ad.de)
+                }?;
+                // The value has to take up the whole array.
+                if !ad.done() {
+                    return Err(Error::ExcessData);
+                }
 
-            let v = if ad.len == 0 {
-                visitor.visit_none()
-            } else {
-                visitor.visit_some(&mut *ad.de)
-            }?;
-            // The value has to take up the whole array.
-            if !ad.done() {
-                return Err(Error::ExcessData);
-            }
-            ad.end();
-
-            Ok(v)
+                Ok(v)
+            })
         }
 
         #[cfg(not(feature = "option-as-array"))]
@@ -313,10 +312,15 @@ impl<'de, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> de::Deserializer<'de>
                 visitor.visit_seq(value_de)
             }
             Signature::Array(_) => {
-                let array_de = ArrayDeserializer::new(self)?;
-                visitor.visit_seq(ArraySeqDeserializer(array_de))
+                self.read_array(|ad| visitor.visit_seq(ArraySeqDeserializer(ad)))
             }
-            Signature::Dict { .. } => visitor.visit_map(ArrayMapDeserializer::new(self)?),
+            Signature::Dict { key, value } => self.read_array(|ad| {
+                visitor.visit_map(ArrayMapDeserializer {
+                    ad,
+                    key_signature: key.signature(),
+                    value_signature: value.signature(),
+                })
+            }),
             Signature::Structure(_) => visitor.visit_seq(StructureDeserializer::new(self)?),
             Signature::U8 => {
                 // Empty struct: encoded as a `0u8`.
@@ -397,15 +401,37 @@ impl<'de, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> de::Deserializer<'de>
     }
 }
 
+impl<'de, 'sig, 'f, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> Deserializer<'de, 'sig, 'f, F> {
+    /// Read an array or a dict with `read`, and go past it.
+    ///
+    /// `read` can stop before the last element. It can also ask for more elements after it got
+    /// `None`.
+    fn read_array<T, R>(&mut self, read: R) -> Result<T>
+    where
+        R: FnOnce(ArrayDeserializer<'_, 'de, 'sig, 'f, F>) -> Result<T>,
+    {
+        let signature = self.0.signature;
+        let container_depths = self.0.container_depths;
+
+        let ad = ArrayDeserializer::new(self)?;
+        let end = ad.end;
+        let v = read(ad);
+
+        self.0.pos = end;
+        self.0.signature = signature;
+        self.0.container_depths = container_depths;
+
+        v
+    }
+}
+
 struct ArrayDeserializer<'d, 'de, 'sig, 'f, F> {
     de: &'d mut Deserializer<'de, 'sig, 'f, F>,
     len: usize,
-    start: usize,
+    // The position after the last element.
+    end: usize,
     // alignment of element
     element_alignment: usize,
-    array_signature: &'sig Signature,
-    // The container depths of the array itself. We restore to that at the end.
-    container_depths: ContainerDepths,
 }
 
 impl<'d, 'de, 'sig, 'f, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F>
@@ -448,23 +474,29 @@ impl<'d, 'de, 'sig, 'f, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F>
         // D-Bus expects us to add padding for the first element even when there is no first
         // element (i-e empty array) so we parse padding already.
         de.0.parse_padding(element_alignment)?;
+        // The declared length has to fit in the data, even if the type reads only some elements.
+        // `next_slice` has the same check, but a call to it makes short arrays slower to decode.
+        let end = de.0.pos + len;
+        if end > de.0.bytes.len() {
+            return Err(de::Error::invalid_length(
+                de.0.bytes.len(),
+                &format!(">= {end}").as_str(),
+            ));
+        }
 
-        // In case of an array, we'll only be serializing the array's child elements from now on and
-        // in case of a dict, we'll swap key and value signatures during serlization of each entry,
-        // so let's assume the element signature for array and key signature for dict, from now on.
-        // We restore the original signature at the end of deserialization.
-        let array_signature = de.0.signature;
+        // In case of an array, we'll only be deserializing the array's child elements from now on
+        // and in case of a dict, we'll swap key and value signatures during deserialization of each
+        // entry, so let's assume the element signature for array and key signature for dict, from
+        // now on.
+        // `Deserializer::read_array` restores the original signature at the end.
         de.0.signature = child_signature;
         de.0.container_depths = element_depths;
-        let start = de.0.pos;
 
         Ok(Self {
             de,
             len,
-            start,
+            end,
             element_alignment,
-            array_signature,
-            container_depths,
         })
     }
 
@@ -474,10 +506,11 @@ impl<'d, 'de, 'sig, 'f, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F>
     {
         let v = seed.deserialize(&mut *self.de);
 
-        if self.de.0.pos > self.start + self.len {
+        if self.de.0.pos > self.end {
+            let start = self.end - self.len;
             return Err(serde::de::Error::invalid_length(
                 self.len,
-                &format!(">= {}", self.de.0.pos - self.start).as_str(),
+                &format!(">= {}", self.de.0.pos - start).as_str(),
             ));
         }
 
@@ -489,8 +522,6 @@ impl<'d, 'de, 'sig, 'f, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F>
         T: DeserializeSeed<'de>,
     {
         if self.done() {
-            self.end();
-
             return Ok(None);
         }
         // Redundant for normal arrays but dict requires each entry to be padded by 8 bytes.
@@ -500,12 +531,7 @@ impl<'d, 'de, 'sig, 'f, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F>
     }
 
     fn done(&self) -> bool {
-        self.de.0.pos == self.start + self.len
-    }
-
-    fn end(&mut self) {
-        self.de.0.container_depths = self.container_depths;
-        self.de.0.signature = self.array_signature;
+        self.de.0.pos == self.end
     }
 }
 
@@ -516,11 +542,7 @@ fn deserialize_ay<'de, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F>(
         return Err(de::Error::invalid_type(de::Unexpected::Seq, &"ay"));
     }
 
-    let mut ad = ArrayDeserializer::new(de)?;
-    let len = ad.len;
-    ad.end();
-
-    de.0.next_slice(len)
+    de.read_array(|ad| ad.de.0.next_slice(ad.len))
 }
 
 struct ArraySeqDeserializer<'d, 'de, 'sig, 'f, F>(ArrayDeserializer<'d, 'de, 'sig, 'f, F>);
@@ -542,25 +564,6 @@ struct ArrayMapDeserializer<'d, 'de, 'sig, 'f, F> {
     ad: ArrayDeserializer<'d, 'de, 'sig, 'f, F>,
     key_signature: &'sig Signature,
     value_signature: &'sig Signature,
-}
-impl<'d, 'de, 'sig, 'f, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F>
-    ArrayMapDeserializer<'d, 'de, 'sig, 'f, F>
-{
-    fn new(de: &'d mut Deserializer<'de, 'sig, 'f, F>) -> Result<Self> {
-        let (key_signature, value_signature) = match de.0.signature {
-            Signature::Dict { key, value } => (key.signature(), value.signature()),
-            _ => {
-                return Err(Error::signature_mismatch(de.0.signature, "a dict"));
-            }
-        };
-        let ad = ArrayDeserializer::new(de)?;
-
-        Ok(Self {
-            ad,
-            key_signature,
-            value_signature,
-        })
-    }
 }
 
 impl<'de, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> MapAccess<'de>
@@ -590,7 +593,7 @@ impl<'de, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> MapAccess<'de>
 #[derive(Debug)]
 struct StructureDeserializer<'d, 'de, 'sig, 'f, F> {
     de: &'d mut Deserializer<'de, 'sig, 'f, F>,
-    /// Index of the next field to serialize.
+    /// Index of the next field to deserialize.
     field_idx: usize,
     /// The number of fields in the structure.
     num_fields: usize,
@@ -702,7 +705,7 @@ impl<'de, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> SeqAccess<'de>
             ValueParseStage::Value => {
                 self.stage = ValueParseStage::Done;
 
-                let sig_len = self.de.0.bytes[self.sig_start] as usize;
+                let sig_len = *subslice(self.de.0.bytes, self.sig_start)? as usize;
                 // skip length byte
                 let sig_start = self.sig_start + 1;
                 let sig_end = sig_start + sig_len;
@@ -710,7 +713,7 @@ impl<'de, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> SeqAccess<'de>
                 let value_start = sig_end + 1;
 
                 let slice = subslice(self.de.0.bytes, sig_start..sig_end)?;
-                let signature = Signature::from_bytes(&platform_signature(slice))?;
+                let signature = super::variant_signature(&platform_signature(slice))?;
                 super::reject_maybe(&signature)?;
 
                 let ctxt = Context::new(
@@ -727,7 +730,8 @@ impl<'de, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> SeqAccess<'de>
                 });
 
                 let v = seed.deserialize(&mut de).map(Some);
-                self.de.0.pos += de.0.pos;
+                // The type may have skipped the signature, so `pos` is not always at the value.
+                self.de.0.pos = value_start + de.0.pos;
 
                 v
             }

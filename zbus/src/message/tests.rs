@@ -8,8 +8,8 @@ use test_log::test;
 
 use super::{MAX_MESSAGE_SIZE, Message, Received, Sequence, Type, parser};
 use crate::{
-    Error,
-    wire::{Endian, serialized::Data},
+    Error, Structure,
+    wire::{Endian, StructureBuilder, serialized::Data},
 };
 
 #[test]
@@ -423,6 +423,26 @@ fn from_parts() {
             assert_eq!(error, expected);
         }
     }
+}
+
+/// The specification limits the signature of a body to 255 bytes. So a body has 255 values at most.
+#[test]
+fn body_with_a_signature_longer_than_the_specification_allows() {
+    let build = |num_values| {
+        let body = (0..num_values)
+            .fold(StructureBuilder::new(), |builder, _| builder.add_field(0u8))
+            .build()
+            .unwrap();
+        Message::method_call("/", "Test").build(&body)
+    };
+
+    let msg = build(255).unwrap();
+    let body = msg.body();
+    assert_eq!(body.signature().to_string_no_parens(), "y".repeat(255));
+    let values: Structure<'_> = body.deserialize().unwrap();
+    assert_eq!(values.fields().len(), 255);
+
+    assert_eq!(build(256).unwrap_err(), Error::ExcessData);
 }
 
 /// Making a message of its bytes fails if they exceed the 128 MiB that the specification allows

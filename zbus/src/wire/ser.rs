@@ -291,6 +291,13 @@ where
         })
     }
 
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.writer.write_all(buf)?;
+        self.bytes_written += buf.len();
+
+        Ok(())
+    }
+
     fn flush(&mut self) -> std::io::Result<()> {
         self.writer.flush()
     }
