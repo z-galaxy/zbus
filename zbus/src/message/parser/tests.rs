@@ -80,10 +80,8 @@ fn decoding_fields_of_another_type() {
 
 #[test]
 fn decoding_fields_in_a_self_describing_format() {
-    // In a self-describing format, such as JSON, a variant is a map of its signature and its value.
-    // A header goes through one and back, and the value of each field is read as the type that its
-    // code calls for there too: a path field that holds an array of bytes, the last of which isn't
-    // one, is refused as the array starts, rather than for that element.
+    // Round-trip the header through JSON. With `signature` first, the path field rejects `ay`
+    // before reading the invalid byte in its value.
     let msg = Message::method_call("/org/zbus/Test", "Ping")
         .interface("org.zbus.Test")
         .build(&(42u32, "Testtest"))
@@ -103,7 +101,7 @@ fn decoding_fields_in_a_self_describing_format() {
     assert!(
         error
             .to_string()
-            .starts_with("invalid type: sequence, expected a string"),
+            .starts_with("invalid value: string \"ay\", expected a value of signature `o`"),
         "{error}"
     );
 }

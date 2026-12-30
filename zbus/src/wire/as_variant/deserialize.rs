@@ -68,13 +68,7 @@ impl<'de, T: Type + serde::Deserialize<'de>> Visitor<'de> for DeserializeValueVi
         let sig: Signature = seq
             .next_element()?
             .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
-        if T::SIGNATURE != &sig {
-            let expected = format!("a value of signature `{}`", T::SIGNATURE);
-            return Err(serde::de::Error::invalid_value(
-                serde::de::Unexpected::Str(&sig.to_string()),
-                &expected.as_str(),
-            ));
-        }
+        check_signature::<T, _>(&sig)?;
 
         seq.next_element()?
             .ok_or_else(|| serde::de::Error::invalid_length(1, &self))
@@ -88,20 +82,23 @@ impl<'de, T: Type + serde::Deserialize<'de>> Visitor<'de> for DeserializeValueVi
     where
         V: MapAccess<'de>,
     {
-        let mut signature: Option<Signature> = None;
+        let mut seen_signature = false;
         let mut value: Option<T> = None;
 
         while let Some(field) = map.next_key()? {
             match field {
                 Field::Signature => {
-                    if signature.replace(map.next_value()?).is_some() {
+                    if seen_signature {
                         return Err(serde::de::Error::duplicate_field(SIGNATURE));
                     }
+                    check_signature::<T, _>(&map.next_value()?)?;
+                    seen_signature = true;
                 }
                 Field::Value => {
-                    if value.replace(map.next_value()?).is_some() {
+                    if value.is_some() {
                         return Err(serde::de::Error::duplicate_field(VALUE));
                     }
+                    value = Some(map.next_value()?);
                 }
                 Field::Unknown => {
                     map.next_value::<IgnoredAny>()?;
@@ -109,17 +106,27 @@ impl<'de, T: Type + serde::Deserialize<'de>> Visitor<'de> for DeserializeValueVi
             }
         }
 
-        let signature = signature.ok_or_else(|| serde::de::Error::missing_field(SIGNATURE))?;
-        if T::SIGNATURE != &signature {
-            let expected = format!("a value of signature `{}`", T::SIGNATURE);
-            return Err(serde::de::Error::invalid_value(
-                serde::de::Unexpected::Str(&signature.to_string()),
-                &expected.as_str(),
-            ));
+        if !seen_signature {
+            return Err(serde::de::Error::missing_field(SIGNATURE));
         }
-
         value.ok_or_else(|| serde::de::Error::missing_field(VALUE))
     }
+}
+
+/// Check that the signature that came with a value is that of `T`.
+fn check_signature<T, E>(signature: &Signature) -> Result<(), E>
+where
+    T: Type,
+    E: serde::de::Error,
+{
+    if signature == T::SIGNATURE {
+        return Ok(());
+    }
+
+    Err(E::invalid_value(
+        serde::de::Unexpected::Str(&signature.to_string()),
+        &format!("a value of signature `{}`", T::SIGNATURE).as_str(),
+    ))
 }
 
 impl<'de, T: Type + serde::Deserialize<'de>> Type for Deserialize<'de, T> {
@@ -180,10 +187,16 @@ mod tests {
 
     #[test]
     fn still_checks_the_signature_from_a_map() {
-        let err = serde_json::from_str::<Deserialize<'_, u32>>(r#"{"signature":"s","value":42}"#)
-            .err()
-            .expect("a signature that is not `u` should be refused");
-        assert!(err.to_string().contains("signature `u`"), "{err}");
+        // The signature is checked before the value, unless that comes first.
+        for json in [
+            r#"{"signature":"s","value":"a"}"#,
+            r#"{"value":42,"signature":"s"}"#,
+        ] {
+            let err = serde_json::from_str::<Deserialize<'_, u32>>(json)
+                .err()
+                .expect("a signature that is not `u` should be refused");
+            assert!(err.to_string().contains("signature `u`"), "{err}");
+        }
 
         let err = serde_json::from_str::<Deserialize<'_, u32>>(r#"{"value":42}"#)
             .err()
@@ -192,5 +205,19 @@ mod tests {
             err.to_string().contains("missing field `signature`"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn refuses_a_field_that_comes_twice_before_reading_it_again() {
+        for (json, field) in [
+            (r#"{"signature":"u","signature":"s","value":42}"#, SIGNATURE),
+            (r#"{"signature":"u","value":42,"value":"a"}"#, VALUE),
+        ] {
+            let err = serde_json::from_str::<Deserialize<'_, u32>>(json)
+                .err()
+                .expect("a field that comes twice should be refused");
+            let expected = format!("duplicate field `{field}`");
+            assert!(err.to_string().contains(&expected), "{err}");
+        }
     }
 }
