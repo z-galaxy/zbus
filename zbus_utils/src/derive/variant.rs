@@ -41,6 +41,10 @@ pub fn expand_variant_derive(
     };
     match &ast.data {
         Data::Struct(ds) => match &ds.fields {
+            Fields::Unnamed(fields) if fields.unnamed.is_empty() => Err(Error::new(
+                ast.span(),
+                "Tuple structures without fields not supported",
+            )),
             Fields::Named(_) | Fields::Unnamed(_) => impl_struct(
                 variant_type,
                 ast.ident,
@@ -511,6 +515,25 @@ mod tests {
             err.to_string().contains("duplicate"),
             "unexpected error: {err}",
         );
+    }
+
+    #[test]
+    fn structs_without_fields() {
+        let expand = |ast| expand_variant_derive(ast, VariantType::Variant, &config());
+
+        expand(parse_quote! { struct Braces {} }).unwrap();
+        for (ast, error) in [
+            (
+                parse_quote! { struct Tuple(); },
+                "Tuple structures without fields not supported",
+            ),
+            (
+                parse_quote! { struct Unit; },
+                "Unit structures not supported",
+            ),
+        ] {
+            assert_eq!(expand(ast).unwrap_err().to_string(), error);
+        }
     }
 
     #[test]
