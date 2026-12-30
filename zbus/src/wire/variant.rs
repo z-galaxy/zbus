@@ -967,15 +967,6 @@ where
             .visit_map(visitor)
             .map(|v| Variant::Variant(Box::new(v)))
     }
-
-    /// Report a string where the signature requires another type.
-    #[inline]
-    fn unexpected_string<E>(&self, value: &str) -> E
-    where
-        E: Error,
-    {
-        E::invalid_type(Unexpected::Str(value), &ValueOf(&self.signature))
-    }
 }
 
 impl<'de, T> Visitor<'de> for ValueSeed<'_, T>
@@ -1003,46 +994,6 @@ where
         let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(value) };
 
         Ok(Fd::Borrowed(fd).into())
-    }
-
-    #[inline]
-    fn visit_str<E>(self, value: &str) -> Result<Variant<'de>, E>
-    where
-        E: serde::de::Error,
-    {
-        self.visit_string(String::from(value))
-    }
-
-    fn visit_string<E>(self, value: String) -> Result<Variant<'de>, E>
-    where
-        E: Error,
-    {
-        match *self.signature {
-            Signature::Str => Ok(Variant::Str(Str::from(value))),
-            Signature::Signature => Signature::try_from(value.as_str())
-                .map(Variant::Signature)
-                .map_err(Error::custom),
-            Signature::ObjectPath => ObjectPath::try_from(value)
-                .map(Variant::ObjectPath)
-                .map_err(Error::custom),
-            _ => Err(self.unexpected_string(&value)),
-        }
-    }
-
-    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E>
-    where
-        E: Error,
-    {
-        match *self.signature {
-            Signature::Str => Ok(Variant::Str(Str::from(v))),
-            Signature::Signature => Signature::try_from(v)
-                .map(Variant::Signature)
-                .map_err(Error::custom),
-            Signature::ObjectPath => ObjectPath::try_from(v)
-                .map(Variant::ObjectPath)
-                .map_err(Error::custom),
-            _ => Err(self.unexpected_string(v)),
-        }
     }
 
     fn visit_seq<V>(self, visitor: V) -> Result<Variant<'de>, V::Error>
@@ -1088,17 +1039,6 @@ where
     }
 }
 
-/// A visitor that takes no value, for the errors of the values that aren't of `self.0`.
-struct ValueOf<'s>(&'s Signature);
-
-impl<'de> Visitor<'de> for ValueOf<'_> {
-    type Value = Variant<'de>;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "a value of signature `{}`", self.0)
-    }
-}
-
 impl<'de, T> DeserializeSeed<'de> for ValueSeed<'_, T>
 where
     T: Deserialize<'de>,
@@ -1125,9 +1065,9 @@ where
             Signature::F64 => f64::deserialize(deserializer).map(Variant::F64),
             #[cfg(unix)]
             Signature::Fd => deserializer.deserialize_i32(self),
-            Signature::Str | Signature::Signature | Signature::ObjectPath => {
-                deserializer.deserialize_str(self)
-            }
+            Signature::Str => Str::deserialize(deserializer).map(Variant::Str),
+            Signature::Signature => Signature::deserialize(deserializer).map(Variant::Signature),
+            Signature::ObjectPath => ObjectPath::deserialize(deserializer).map(Variant::ObjectPath),
             _ => deserializer.deserialize_any(self),
         }
     }
