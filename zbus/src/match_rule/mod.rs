@@ -7,19 +7,18 @@ use std::{
     str::FromStr,
 };
 
-use serde::{
-    Deserialize, Serialize,
-    de::{self, IgnoredAny},
-};
+use serde::{Deserialize, Serialize, de};
+use zbus_utils::names::validate_bus_name;
 
 use crate::{
-    Error, ObjectPath, Result, Signature, Str, Type as VariantType,
-    message::{Message, Type},
+    Error, ObjectPath, Result, Str, Type as VariantType,
+    message::{Arg, FieldCode, Type},
     names::{BusName, InterfaceName, MemberName, UniqueName},
 };
 
 mod builder;
 pub use builder::Builder;
+pub(crate) use builder::MAX_ARGS;
 
 /// A bus match rule for subscribing to specific messages.
 ///
@@ -261,9 +260,10 @@ impl<'m> MatchRule<'m> {
     ///
     /// Whether the rule has [`eavesdrop`](MatchRule::eavesdrop) makes no difference, as it is the
     /// bus that decides which messages a connection gets.
+    ///
+    /// This doesn't check that the body of `msg` is valid.
+    /// [`Body::validate`](crate::message::Body::validate) does.
     pub fn matches(&self, msg: &zbus::message::Message) -> Result<bool> {
-        let hdr = msg.header();
-
         // Start with message type.
         if let Some(msg_type) = self.msg_type()
             && msg_type != msg.message_type()
@@ -271,126 +271,56 @@ impl<'m> MatchRule<'m> {
             return Ok(false);
         }
 
-        // Then check sender.
-        if let Some(sender) = self.sender() {
-            match sender {
-                BusName::Unique(name) if Some(name) != hdr.sender() => {
-                    return Ok(false);
-                }
-                BusName::Unique(_) => (),
-                // We can't match against a well-known name.
-                BusName::WellKnown(_) => (),
-            }
+        // Then check sender. We can't match against a well-known name.
+        if let Some(BusName::Unique(sender)) = self.sender()
+            && msg.field(FieldCode::Sender) != Some(sender.as_bytes())
+        {
+            return Ok(false);
         }
 
         // The interface.
-        if let Some(interface) = self.interface() {
-            match hdr.interface() {
-                Some(msg_interface) if interface != msg_interface => return Ok(false),
-                Some(_) => (),
-                None => return Ok(false),
-            }
+        if let Some(interface) = self.interface()
+            && msg.field(FieldCode::Interface) != Some(interface.as_bytes())
+        {
+            return Ok(false);
         }
 
         // The member.
-        if let Some(member) = self.member() {
-            match hdr.member() {
-                Some(msg_member) if member != msg_member => return Ok(false),
-                Some(_) => (),
-                None => return Ok(false),
-            }
+        if let Some(member) = self.member()
+            && msg.field(FieldCode::Member) != Some(member.as_bytes())
+        {
+            return Ok(false);
         }
 
-        // The destination.
-        if let Some(destination) = self.destination() {
-            match hdr.destination() {
-                Some(BusName::Unique(name)) if destination != name => {
-                    return Ok(false);
-                }
-                Some(BusName::Unique(_)) | None => (),
-                // We can't match against a well-known name.
-                Some(BusName::WellKnown(_)) => (),
-            };
+        // The destination. We can't match against a well-known name.
+        if let Some(destination) = self.destination()
+            && let Some(BusName::Unique(name)) = msg.header().destination()
+            && destination != name
+        {
+            return Ok(false);
         }
 
         // The path.
-        if let Some(path_spec) = self.path_spec() {
-            match hdr.path() {
-                Some(path) if path_spec.matches(path) => (),
-                _ => return Ok(false),
-            }
+        if let Some(path_spec) = self.path_spec()
+            && !msg
+                .field(FieldCode::Path)
+                .is_some_and(|path| path_spec.matches(path))
+        {
+            return Ok(false);
         }
 
         // The arg0 namespace.
-        if let Some(arg0_ns) = self.arg0ns() {
-            let body = msg.body();
-            // An argument of another type can hold the bytes of a string too.
-            let Some(Signature::Str) = body.arg_signature(0) else {
-                return Ok(false);
-            };
-            match body.deserialize_ignore_signature::<BusName<'_>>() {
-                Ok(arg0) if is_in_namespace(&arg0, arg0_ns, '.') => (),
-                _ => return Ok(false),
-            }
+        if let Some(arg0_ns) = self.arg0ns()
+            && !matches_arg0_ns(msg.arg(0), arg0_ns)
+        {
+            return Ok(false);
         }
 
-        // Args
-        if self.args().is_empty() && self.path_args().is_empty() {
-            return Ok(true);
-        }
+        // The arguments.
+        let has_arg = |(i, value): &(u8, Str<'_>)| msg.arg(*i) == Some(Arg::Str(value.as_bytes()));
+        let has_path_arg = |(i, path): &(u8, Str<'_>)| matches_path_arg(msg.arg(*i), path);
 
-        Ok(self.matches_args(msg))
-    }
-
-    /// Whether `msg` has all the arguments of this rule.
-    ///
-    /// This reads the arguments of `msg` one by one, up to the last one that the rule has. It skips
-    /// those that the rule doesn't have, without making values of them.
-    fn matches_args(&self, msg: &Message) -> bool {
-        // Both are in the order of the indices.
-        let args = self.args().iter().map(|(i, arg)| (*i, arg.as_str()));
-        let paths = self.path_args().iter().map(|(i, path)| (*i, path.as_str()));
-        let (mut args, mut paths) = (args.peekable(), paths.peekable());
-        let body = msg.body();
-        let (mut index, mut start) = (0, 0);
-
-        while args.peek().is_some() || paths.peek().is_some() {
-            // `msg` has no such argument.
-            let Some(signature) = body.arg_signature(index) else {
-                return false;
-            };
-            let arg = args.next_if(|(i, _)| *i == index).map(|(_, arg)| arg);
-            let path = paths.next_if(|(i, _)| *i == index).map(|(_, path)| path);
-            let data = body.data().slice(start..);
-            let len = match (signature, arg, path) {
-                (_, None, None) => match data.deserialize_for_signature(signature) {
-                    Ok((IgnoredAny, len)) => len,
-                    Err(_) => return false,
-                },
-                // Unlike `argN`, `argNpath` can match an object path.
-                (Signature::Str, arg, path) | (Signature::ObjectPath, arg @ None, path) => {
-                    let Ok((value, len)) = data.deserialize_for_signature::<_, &str>(signature)
-                    else {
-                        return false;
-                    };
-                    if arg.is_some_and(|arg| value != arg)
-                        || path.is_some_and(|path| !matches_arg_path(value, path))
-                    {
-                        return false;
-                    }
-
-                    len
-                }
-                // The argument is of another type.
-                _ => return false,
-            };
-            // If the 0 that ends a string is missing, the end of the string is past that of the
-            // body.
-            start = body.len().min(start + len);
-            index += 1;
-        }
-
-        true
+        Ok(self.args().iter().all(has_arg) && self.path_args().iter().all(has_path_arg))
     }
 
     #[cfg(feature = "comms")]
@@ -407,13 +337,31 @@ impl<'m> MatchRule<'m> {
     }
 }
 
-/// Whether `value`, an argument of a message, matches `path`, the value of an `argNpath` key.
+/// Whether `arg0`, the first argument of a message, matches `namespace`, the value of an
+/// `arg0namespace` key.
+///
+/// It does if it's a string, and a name in the namespace.
+fn matches_arg0_ns(arg0: Option<Arg<&[u8]>>, namespace: &str) -> bool {
+    let Some(Arg::Str(name)) = arg0 else {
+        return false;
+    };
+
+    is_in_namespace(name, namespace.as_bytes(), b'.') && validate_bus_name(name).is_ok()
+}
+
+/// Whether `arg`, an argument of a message, matches `path`, the value of an `argNpath` key.
 ///
 /// It does if the two are equal, or if one of them ends with a `/` and is a prefix of the other.
-fn matches_arg_path(value: &str, path: &str) -> bool {
+/// Unlike with an `argN` key, `arg` can be an object path.
+fn matches_path_arg(arg: Option<Arg<&[u8]>>, path: &str) -> bool {
+    let Some(Arg::Str(value) | Arg::ObjectPath(value)) = arg else {
+        return false;
+    };
+    let path = path.as_bytes();
+
     value == path
-        || (path.ends_with('/') && value.starts_with(path))
-        || (value.ends_with('/') && path.starts_with(value))
+        || (path.ends_with(b"/") && value.starts_with(path))
+        || (value.ends_with(b"/") && path.starts_with(value))
 }
 
 /// The match rule string, which [`MatchRule::try_from`] parses back to an equal rule.
@@ -799,20 +747,20 @@ impl PathSpec<'_> {
     }
 
     /// Whether `path` is the path of `self`, or in its namespace.
-    fn matches(&self, path: &ObjectPath<'_>) -> bool {
+    fn matches(&self, path: &[u8]) -> bool {
         match self {
-            PathSpec::Path(expected) => path == expected,
+            PathSpec::Path(expected) => path == expected.as_bytes(),
             // Every path is in the namespace of the root. No other path ends with a `/`, so the
             // root needs a check of its own.
-            PathSpec::PathNamespace(ns) => ns == "/" || is_in_namespace(path, ns, '/'),
+            PathSpec::PathNamespace(ns) => ns == "/" || is_in_namespace(path, ns.as_bytes(), b'/'),
         }
     }
 }
 
 /// Whether `name` is `namespace`, or `namespace` followed by a `separator` and more elements.
-fn is_in_namespace(name: &str, namespace: &str, separator: char) -> bool {
+fn is_in_namespace(name: &[u8], namespace: &[u8], separator: u8) -> bool {
     name.strip_prefix(namespace)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with(separator))
+        .is_some_and(|rest| rest.first().is_none_or(|first| *first == separator))
 }
 
 /// Owned sibling of [`MatchRule`].

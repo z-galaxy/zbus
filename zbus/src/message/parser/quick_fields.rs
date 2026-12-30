@@ -121,7 +121,34 @@ impl QuickFields {
     /// The signature of the body as it lies in `bytes`, which must be those that `self` was parsed
     /// from.
     pub(in crate::message) fn signature_bytes<'m>(&self, bytes: &'m [u8]) -> &'m [u8] {
-        self.signature_pos.map_or(&[], |pos| &bytes[pos.range()])
+        self.field(FieldCode::Signature, bytes).unwrap_or_default()
+    }
+
+    /// The bytes of the string, path or signature in the field whose code is `code`, if the message
+    /// has that field.
+    ///
+    /// `bytes` must be those that `self` was parsed from.
+    #[inline]
+    pub(in crate::message) fn field<'m>(
+        &self,
+        code: FieldCode,
+        bytes: &'m [u8],
+    ) -> Option<&'m [u8]> {
+        let pos = match code {
+            FieldCode::Path => self.path,
+            FieldCode::Interface => self.interface,
+            FieldCode::Member => self.member,
+            FieldCode::ErrorName => self.error_name,
+            FieldCode::Destination => self.destination,
+            FieldCode::Sender => self.sender,
+            FieldCode::Signature => self.signature_pos,
+            FieldCode::ReplySerial
+            | FieldCode::UnixFDs
+            | FieldCode::Invalid
+            | FieldCode::Unknown => None,
+        };
+
+        pos.map(|pos| &bytes[pos.range()])
     }
 
     /// Where the name in the sender field lies, if the message has one.
@@ -240,19 +267,20 @@ impl Field {
     }
 }
 
-/// The byte range of a string field in the bytes of its message.
+/// The byte range of a string in its message, such as a name in a header field or an argument.
 ///
-/// A field comes after the primary header, so it never starts at 0, which leaves room in a
+/// The string comes after the primary header, so it never starts at 0. This leaves room in a
 /// `FieldPos` for `None`: an `Option<FieldPos>` takes no more bytes than a `FieldPos` does.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct FieldPos {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FieldPos {
     start: NonZeroU32,
     end: u32,
 }
 
 impl FieldPos {
-    /// The field at `start..end` in the bytes of the message, which the length of the fields
-    /// ensured fits in a `u32`, and which comes after the primary header.
+    /// The string at `start..end` in the bytes of its message, after the primary header.
+    ///
+    /// A message has 128 MiB at most, so both fit in a `u32`.
     pub(super) fn new(start: usize, end: usize) -> Self {
         debug_assert!(start >= PRIMARY_HEADER_SIZE);
 
@@ -263,8 +291,8 @@ impl FieldPos {
         }
     }
 
-    /// The byte range of the field.
-    fn range(self) -> Range<usize> {
+    /// The byte range of the string.
+    pub(in crate::message) fn range(self) -> Range<usize> {
         self.start.get() as usize..self.end as usize
     }
 }

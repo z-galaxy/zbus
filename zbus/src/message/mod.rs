@@ -40,7 +40,8 @@ use header::{MAX_MESSAGE_SIZE, PROTOCOL_VERSION};
 use header::{MIN_MESSAGE_SIZE, message_len};
 
 pub(crate) mod parser;
-use parser::QuickFields;
+pub(crate) use parser::Arg;
+use parser::{FieldPos, QuickFields};
 
 /// A position in the stream of [`Message`] objects received by a single `zbus::Connection` (which
 /// requires the `comms` feature).
@@ -88,6 +89,8 @@ pub(super) struct Inner {
     pub(crate) primary_header: PrimaryHeader,
     /// The fields of the header, as found in `bytes`, once they've been looked for.
     quick_fields: std::sync::OnceLock<QuickFields>,
+    /// Where the arguments that match rules can ask for lie in `bytes`, once a rule asked for one.
+    args: std::sync::OnceLock<Vec<Option<Arg<FieldPos>>>>,
     pub(crate) bytes: serialized::Data<'static, 'static>,
     pub(crate) body_offset: usize,
     pub(crate) recv_seq: Sequence,
@@ -551,6 +554,7 @@ impl Message {
                 inner: Arc::new(Inner {
                     primary_header: self.inner.primary_header.clone(),
                     quick_fields: quick_fields.with_sender(name).into(),
+                    args: std::sync::OnceLock::new(),
                     bytes: new,
                     body_offset,
                     recv_seq: self.inner.recv_seq,
@@ -558,6 +562,33 @@ impl Message {
             }),
             // The fields after the sender field that the message had moved.
             Some(_) => Self::from_raw_parts(new, self.inner.recv_seq.recv_seq),
+        }
+    }
+
+    /// The bytes of the string, path or signature in the header field whose code is `code`, if the
+    /// message has that field.
+    ///
+    /// [`Message::header`] makes values of all the fields. This makes none, so it takes less time.
+    #[inline]
+    pub(crate) fn field(&self, code: FieldCode) -> Option<&[u8]> {
+        self.quick_fields().field(code, self.inner.bytes.bytes())
+    }
+
+    /// The argument at `index`, if a match rule can ask for it.
+    ///
+    /// The first call finds all such arguments. The message keeps where they lie.
+    pub(crate) fn arg(&self, index: u8) -> Option<Arg<&[u8]>> {
+        let bytes = self.inner.bytes.bytes();
+        let args = self.inner.args.get_or_init(|| {
+            let signature = self.quick_fields().signature_bytes(bytes);
+            let endian = self.inner.primary_header.endian_sig().into();
+
+            parser::args(bytes, self.inner.body_offset, signature, endian)
+        });
+
+        match args.get(usize::from(index)).copied()?? {
+            Arg::Str(pos) => Some(Arg::Str(&bytes[pos.range()])),
+            Arg::ObjectPath(pos) => Some(Arg::ObjectPath(&bytes[pos.range()])),
         }
     }
 
@@ -700,6 +731,7 @@ impl Received {
             inner: Arc::new(Inner {
                 primary_header: self.primary_header?,
                 quick_fields: self.quick_fields.into(),
+                args: std::sync::OnceLock::new(),
                 bytes,
                 body_offset: self.body_offset,
                 recv_seq: Sequence { recv_seq },

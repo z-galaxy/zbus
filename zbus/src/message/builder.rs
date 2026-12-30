@@ -321,6 +321,7 @@ impl<'a> Builder<'a> {
             inner: Arc::new(super::Inner {
                 primary_header,
                 quick_fields: std::sync::OnceLock::new(),
+                args: std::sync::OnceLock::new(),
                 bytes,
                 body_offset,
                 recv_seq: Sequence::default(),

@@ -5,8 +5,6 @@ use crate::{
     names::{BusName, InterfaceName, MemberName, UniqueName},
 };
 
-const MAX_ARGS: u8 = 64;
-
 /// Builder for [`MatchRule`].
 ///
 /// This is created by [`MatchRule::builder`]. Each setter takes the value it is given, whether
@@ -346,8 +344,8 @@ impl<'m> Builder<'m> {
                 member: None,
                 path_spec: None,
                 destination: None,
-                args: Vec::with_capacity(MAX_ARGS as usize),
-                path_args: Vec::with_capacity(MAX_ARGS as usize),
+                args: Vec::new(),
+                path_args: Vec::new(),
                 arg_paths: Vec::new(),
                 arg0ns: None,
                 eavesdrop: false,
@@ -363,6 +361,10 @@ impl<'m> Builder<'m> {
         }
     }
 }
+
+/// How many arguments of a message a match rule can ask for, from the first one on. The D-Bus
+/// specification sets this limit.
+pub(crate) const MAX_ARGS: u8 = 64;
 
 /// The index after the last one of `entries`, which are in the order of their indices.
 fn next_index<T>(entries: &[(u8, T)]) -> u8 {

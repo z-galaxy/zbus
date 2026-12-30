@@ -157,8 +157,11 @@ fn with_sender() {
                 .unwrap(),
         ];
         for msg in messages {
+            // A match rule finds the arguments of the new message, although they lie elsewhere.
+            let args = [0, 1].map(|index| msg.arg(index));
             #[allow(deprecated)]
             let new = msg.with_sender(&sender).unwrap();
+            assert_eq!([0, 1].map(|index| new.arg(index)), args);
             assert_eq!(new.header().sender(), Some(&sender));
             assert_eq!(new.body().data().bytes(), msg.body().data().bytes());
             assert_eq!(new.recv_position(), msg.recv_position());

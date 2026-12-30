@@ -33,6 +33,7 @@
 //! at once: winnow's parsers of integers build them a byte at a time, which takes more
 //! instructions.
 
+mod args;
 mod body;
 mod byte_order;
 mod error;
@@ -42,8 +43,9 @@ mod quick_fields;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use args::{Arg, args};
 pub(crate) use body::validate as validate_body;
-pub(crate) use quick_fields::QuickFields;
+pub(crate) use quick_fields::{FieldPos, QuickFields};
 
 #[cfg(feature = "comms")]
 use winnow::stream::Stream;

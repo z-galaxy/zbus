@@ -2,13 +2,13 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
     hint::black_box,
-    vec,
+    iter, vec,
 };
 use zbus::Message;
 
-use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Bencher, Criterion, criterion_group, criterion_main};
 
-use zbus::{Type, Variant};
+use zbus::{OwnedMatchRule, Type, Variant};
 
 fn msg_ser(c: &mut Criterion) {
     let mut g = c.benchmark_group("message-ser");
@@ -170,6 +170,76 @@ fn msg_with_sender(c: &mut Criterion) {
     });
 }
 
+/// Checking signals against the match rules of 100 clients. A bus does this to find the clients
+/// that each signal goes to.
+fn match_rules(c: &mut Criterion) {
+    let mut g = c.benchmark_group("match-rules");
+
+    // Each client watches the owner of another name.
+    let bus = "org.freedesktop.DBus";
+    let signal = Message::signal("/org/freedesktop/DBus", bus, "NameOwnerChanged")
+        .sender(bus)
+        .build(&("org.zbus.Service42", "", ":1.42"))
+        .unwrap();
+    g.bench_function("arg0", |b| {
+        check_rules(b, &signal, |client| {
+            format!(
+                "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',\
+                 interface='org.freedesktop.DBus',member='NameOwnerChanged',\
+                 arg0='org.zbus.Service{client}'"
+            )
+        })
+    });
+
+    // Each client watches the properties of another object.
+    let properties = "org.freedesktop.DBus.Properties";
+    let signal = Message::signal("/org/zbus/Object42", properties, "PropertiesChanged")
+        .sender(":1.42")
+        .build(&(
+            "org.zbus.Interface",
+            HashMap::from([("Name", Variant::from("value"))]),
+            Vec::<&str>::new(),
+        ))
+        .unwrap();
+    g.bench_function("path", |b| {
+        check_rules(b, &signal, |client| {
+            format!(
+                "type='signal',sender=':1.42',path='/org/zbus/Object{client}',\
+                 interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',\
+                 arg0='org.zbus.Interface'"
+            )
+        })
+    });
+}
+
+/// Check 100 messages, all like `msg`, against the match rules of 100 clients. `rule` makes the
+/// rule of each client from the client's number.
+fn check_rules<F>(b: &mut Bencher<'_>, msg: &Message, rule: F)
+where
+    F: Fn(u32) -> String,
+{
+    let rules: Vec<OwnedMatchRule> = (0..100).map(|i| rule(i).parse().unwrap()).collect();
+    let received = || {
+        Message::from_parts(
+            msg.data().to_vec(),
+            #[cfg(unix)]
+            &mut vec![],
+        )
+        .unwrap()
+    };
+
+    b.iter_batched_ref(
+        || iter::repeat_with(received).take(100).collect::<Vec<_>>(),
+        |messages| {
+            messages
+                .iter()
+                .flat_map(|msg| rules.iter().filter(|rule| rule.matches(msg).unwrap()))
+                .count()
+        },
+        BatchSize::SmallInput,
+    )
+}
+
 fn empty_message() -> Message {
     Message::method_call("/org/freedesktop/DBus/Something", "Ping")
         .destination("org.freedesktop.DBus.Something")
@@ -229,22 +299,35 @@ fn address_parse(c: &mut Criterion) {
     const TCP_ADDRESS: &str = "tcp:host=some.looong.name.so.we.must.keep.going.on.and.on.\
         on,port=1234,family=ipv4,guid=0123456789ABCDEF0123456789ABCDEF";
 
-    let mut group = c.benchmark_group("parse_dbus_address");
+    // CodSpeed simulates a single run, with empty CPU caches. Loading the code and the address into
+    // them takes longer than parsing one address, and depends on where the linker puts them.
+    let mut group = c.benchmark_group("parse_dbus_address_100_times");
     group.bench_function("unix", |b| {
         b.iter(|| {
-            zbus::Address::try_from(black_box(UNIX_ADDRESS)).unwrap();
+            for _ in 0..100 {
+                zbus::Address::try_from(black_box(UNIX_ADDRESS)).unwrap();
+            }
         })
     });
 
     group.bench_function("tcp", |b| {
         b.iter(|| {
-            zbus::Address::try_from(black_box(TCP_ADDRESS)).unwrap();
+            for _ in 0..100 {
+                zbus::Address::try_from(black_box(TCP_ADDRESS)).unwrap();
+            }
         })
     });
 }
 
 #[cfg(not(feature = "bus-impl"))]
-criterion_group!(benches, msg_ser, msg_de, msg_validate, address_parse);
+criterion_group!(
+    benches,
+    msg_ser,
+    msg_de,
+    msg_validate,
+    match_rules,
+    address_parse
+);
 #[cfg(feature = "bus-impl")]
 criterion_group!(
     benches,
@@ -252,6 +335,7 @@ criterion_group!(
     msg_de,
     msg_validate,
     msg_with_sender,
+    match_rules,
     address_parse
 );
 criterion_main!(benches);

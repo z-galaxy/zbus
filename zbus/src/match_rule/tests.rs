@@ -1,5 +1,5 @@
 use super::*;
-use crate::Variant;
+use crate::{Message, Variant};
 use test_log::test;
 
 #[test]
@@ -440,6 +440,47 @@ fn matches_ignores_eavesdrop() {
 }
 
 #[test]
+fn matches_the_names_in_the_header() {
+    let signal = || Message::signal("/org/zbus", "org.zbus.Interface", "Event");
+    let msg = signal()
+        .sender(":1.42")
+        .destination(":1.43")
+        .build(&())
+        .unwrap();
+    assert_matches(
+        &msg,
+        [
+            "sender=':1.42'",
+            "interface='org.zbus.Interface'",
+            "member='Event'",
+            "destination=':1.43'",
+        ],
+    );
+    assert_no_match(
+        &msg,
+        [
+            "sender=':1.4'",
+            "interface='org.zbus.Interface2'",
+            "member='Other'",
+            "destination=':1.42'",
+        ],
+    );
+
+    // Only the bus knows who owns a well-known name.
+    assert_matches(&msg, ["sender='org.zbus.Owned'"]);
+    let msg = signal().destination("org.zbus.Owned").build(&()).unwrap();
+    assert_matches(&msg, ["destination=':1.43'"]);
+    // A message without a destination can be for any client.
+    assert_matches(&signal().build(&()).unwrap(), ["destination=':1.43'"]);
+
+    // A message without the field that a rule asks for.
+    let call = Message::method_call("/", "Call").build(&()).unwrap();
+    assert_no_match(&call, ["sender=':1.42'", "interface='org.zbus.Interface'"]);
+    let reply = Message::method_return(&call.header()).build(&()).unwrap();
+    assert_no_match(&reply, ["member='Call'"]);
+}
+
+#[test]
 fn matches_a_path_or_a_path_namespace() {
     let signal = |path| {
         Message::signal(path, "org.zbus.Interface", "Event")
@@ -588,6 +629,8 @@ fn matches_an_arg0_namespace() {
         assert_no_match(&string(arg), namespace);
     }
     assert_matches(&string("org.zbus"), ["arg0namespace='org'"]);
+    // A unique name can be in a namespace too.
+    assert_matches(&string(":1.42"), ["arg0namespace=':1'"]);
 
     assert_matches(&signal().build(&("org.zbus.a", 1u8)).unwrap(), namespace);
     // Only a string can match, and only as the first argument.
@@ -604,7 +647,7 @@ fn matches_an_arg0_namespace() {
 }
 
 #[test]
-fn matches_reads_no_argument_after_those_of_the_rule() {
+fn matches_arguments_around_an_invalid_boolean() {
     let msg = Message::signal("/org/zbus", "org.zbus.Interface", "Event")
         .build(&("a", true, "b"))
         .unwrap();
@@ -614,9 +657,7 @@ fn matches_reads_no_argument_after_those_of_the_rule() {
     let mut bytes = msg.data().to_vec();
     let end = bytes.len() - 6;
     bytes[end - 4..end].fill(2);
-    let msg = message(bytes);
-    assert_matches(&msg, ["arg0='a'"]);
-    assert_no_match(&msg, ["arg2='b'"]);
+    assert_matches(&message(bytes), ["arg0='a'", "arg2='b'"]);
 }
 
 #[test]
