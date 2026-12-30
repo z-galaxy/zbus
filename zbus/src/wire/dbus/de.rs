@@ -347,7 +347,12 @@ impl<'de, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> de::Deserializer<'de>
         V: Visitor<'de>,
     {
         let signature = self.0.signature;
+        let container_depths = self.0.container_depths;
         self.0.parse_padding(signature.alignment_dbus())?;
+        // A variant that holds data is a structure of its index and its data.
+        if matches!(signature, Signature::Structure(_)) {
+            self.0.container_depths = container_depths.inc_structure()?;
+        }
 
         let v = visitor.visit_enum(crate::wire::de::Enum {
             de: &mut *self,
@@ -357,6 +362,7 @@ impl<'de, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> de::Deserializer<'de>
         // `deserialize_identifier` left the signature of the data behind. The next element of an
         // array needs that of the enum again.
         self.0.signature = signature;
+        self.0.container_depths = container_depths;
 
         Ok(v)
     }

@@ -398,6 +398,8 @@ where
         if matches!(first_field, Some(Signature::Str)) {
             return Err(Error::signature_mismatch(self.0.signature, "`s` or `u`"));
         }
+        // The deserializer counts the structure before it reads the index, so count it here too.
+        self.0.container_depths.inc_structure()?;
         self.0.add_padding(STRUCT_ALIGNMENT_DBUS)?;
 
         Ok(())
@@ -528,6 +530,7 @@ where
             && let Some(data @ Signature::Structure(_)) = fields.get(1)
         {
             struct_ser.signature = data;
+            struct_ser.container_depths = struct_ser.container_depths.inc_structure()?;
             struct_ser.field_idx = 0;
         }
 

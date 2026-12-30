@@ -785,6 +785,28 @@ fn deepest_variants_ignoring_the_signature() {
     check::<((String, V),)>("((ov))", path, &[], 62);
 }
 
+/// An enum variant with named fields is in two structures: that of its index and its data, and that
+/// of its fields. So such a field can contain at most 62 nested variants.
+#[test]
+fn deepest_variants_in_an_enum() {
+    #[derive(serde::Serialize, serde::Deserialize, crate::Type)]
+    enum Op {
+        Set { value: crate::OwnedVariant },
+    }
+
+    for (variants, valid) in [(62, true), (63, false)] {
+        let value = in_variants(variants).try_into().unwrap();
+        let built = Message::method_call("/", "m").build(&(Op::Set { value },));
+        assert_eq!(built.is_ok(), valid, "{variants}: {built:?}");
+
+        if let Ok(msg) = built {
+            msg.body().validate().unwrap();
+            msg.body().deserialize::<(Op,)>().unwrap();
+            msg.body().deserialize_ignore_signature::<(Op,)>().unwrap();
+        }
+    }
+}
+
 /// The bytes of `start`, and then of the number 7 in `n` variants, each of which holds the one
 /// inside it.
 fn variants_after(start: &[u8], n: usize) -> Vec<u8> {
