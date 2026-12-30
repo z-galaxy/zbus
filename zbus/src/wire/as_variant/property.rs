@@ -1013,6 +1013,12 @@ mod tests {
             Second { y: u8, value: OwnedVariant },
         }
 
+        #[derive(Debug, PartialEq, serde::Deserialize, serde::Serialize, crate::Type)]
+        enum WithStruct {
+            First(WithValue),
+            Second(WithValue),
+        }
+
         let value = WithValue(7, OwnedVariant::from(42_u32));
         let serialized = Variant::from(super::super::to_owned_variant(&value).unwrap());
         assert_eq!(convert_property_value::<WithValue>(&serialized), value);
@@ -1027,6 +1033,10 @@ mod tests {
         };
         let serialized = Variant::from(super::super::to_owned_variant(&value).unwrap());
         assert_eq!(convert_property_value::<Fields>(&serialized), value);
+
+        let value = WithStruct::Second(WithValue(7, OwnedVariant::from(42_u32)));
+        let serialized = Variant::from(super::super::to_owned_variant(&value).unwrap());
+        assert_eq!(convert_property_value::<WithStruct>(&serialized), value);
     }
 
     #[test]

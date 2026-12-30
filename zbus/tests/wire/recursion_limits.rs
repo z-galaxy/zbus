@@ -1,6 +1,8 @@
+use std::{collections::BTreeMap, fmt::Debug};
+
 use serde::{
-    Serialize, Serializer,
-    de::IgnoredAny,
+    Deserialize, Serialize, Serializer,
+    de::{DeserializeOwned, IgnoredAny},
     ser::{SerializeMap, SerializeTuple},
 };
 use zbus::{
@@ -219,6 +221,91 @@ fn bytes() {
     }
 }
 
+// Check both sides of the limit of 32 nested structures. Each newtype variant adds one structure,
+// and each struct variant adds two. The unit variant next to them adds one, even though it is only
+// its index.
+#[test]
+fn enum_variants() {
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    enum NewType {
+        Unit,
+        Number(u64),
+        Nested(Box<NewType>),
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    enum Fields {
+        Unit,
+        Number { value: u64 },
+        Nested { value: Box<Fields> },
+    }
+
+    let unit_bytes: &[u8] = &[0, 0, 0, 0];
+    let number_bytes: &[u8] = &[1, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0];
+    // The index of `Nested`, with the padding after it.
+    let nested_bytes = [2, 0, 0, 0, 0, 0, 0, 0];
+
+    for (num_variants, exceeded) in [(32, None), (33, Some(MaxDepthExceeded::Structure))] {
+        let signature = (0..num_variants).fold(Signature::U64, |data, _| {
+            Signature::structure([Signature::U32, data])
+        });
+        for (innermost, bytes) in [
+            (NewType::Unit, unit_bytes),
+            (NewType::Number(7), number_bytes),
+        ] {
+            let value =
+                (1..num_variants).fold(innermost, |value, _| NewType::Nested(Box::new(value)));
+            let bytes = [&nested_bytes.repeat(num_variants - 1), bytes].concat();
+            assert_nesting(&value, &signature, &bytes, exceeded);
+        }
+    }
+    for (num_variants, exceeded) in [(16, None), (17, Some(MaxDepthExceeded::Structure))] {
+        let signature = (0..num_variants).fold(Signature::U64, |field, _| {
+            Signature::structure([Signature::U32, Signature::structure([field])])
+        });
+        for (innermost, bytes) in [
+            (Fields::Unit, unit_bytes),
+            (Fields::Number { value: 7 }, number_bytes),
+        ] {
+            let value = (1..num_variants).fold(innermost, |value, _| Fields::Nested {
+                value: Box::new(value),
+            });
+            let bytes = [&nested_bytes.repeat(num_variants - 1), bytes].concat();
+            assert_nesting(&value, &signature, &bytes, exceeded);
+        }
+    }
+}
+
+// Check both sides of the limit of 64 nested containers. Each variant that holds a dictionary adds
+// three: its own structure, the array of the dictionary, and the entry in that array. The unit
+// variant in 21 of them is the 64th container.
+#[test]
+fn unit_variant_in_dicts() {
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    enum Nested {
+        Unit,
+        Dict(BTreeMap<u8, Nested>),
+    }
+
+    let mut value = Nested::Unit;
+    let mut signature = Signature::structure([Signature::U32, Signature::U8]);
+    let mut bytes = vec![0, 0, 0, 0];
+    for _ in 0..21 {
+        value = Nested::Dict([(7, value)].into());
+        signature =
+            Signature::structure([Signature::U32, Signature::dict(Signature::U8, signature)]);
+        let entry = [&[7, 0, 0, 0, 0, 0, 0, 0], &bytes[..]].concat();
+        let len = u32::try_from(entry.len()).unwrap().to_le_bytes();
+        bytes = [&[1, 0, 0, 0], &len[..], &entry].concat();
+    }
+    assert_nesting(&value, &signature, &bytes, None);
+
+    // One more structure around all of them.
+    let signature = Signature::structure([signature]);
+    let exceeded = Some(MaxDepthExceeded::Container);
+    assert_nesting(&(value,), &signature, &bytes, exceeded);
+}
+
 /// `value` in `n` arrays, each of which has the one inside it as its only element.
 fn in_arrays(value: Variant<'static>, n: usize) -> Variant<'static> {
     (0..n).fold(value, |element, _| {
@@ -286,6 +373,35 @@ fn assert_too_deep(result: zbus::Result<Data<'static, 'static>>, case: &str) {
         ),
         "{case}: {result:?}"
     );
+}
+
+/// Assert that `value` serializes to `bytes`, and that these deserialize to `value`. If the value
+/// is nested too deep, `exceeded` is the limit that it exceeds. Assert that both fail then.
+fn assert_nesting<T>(
+    value: &T,
+    signature: &Signature,
+    bytes: &[u8],
+    exceeded: Option<MaxDepthExceeded>,
+) where
+    T: Debug + PartialEq + Serialize + DeserializeOwned,
+{
+    let ctxt = Context::new(LE, 0);
+    let encoded = to_bytes_for_signature(ctxt, signature, value);
+    let data = Data::new(bytes, ctxt);
+    let decoded = data.deserialize_for_signature::<_, T>(signature);
+
+    if let Some(exceeded) = exceeded {
+        let error = Error::MaxDepthExceeded(exceeded);
+        assert_eq!(encoded.unwrap_err(), error);
+        assert_eq!(decoded.unwrap_err(), error);
+
+        return;
+    }
+
+    assert_eq!(encoded.unwrap().bytes(), bytes);
+    let (decoded, len) = decoded.unwrap();
+    assert_eq!(&decoded, value);
+    assert_eq!(len, bytes.len());
 }
 
 /// Empty bytes, in `structures` single-field tuples, in `dicts` single-entry maps of the key `k`,

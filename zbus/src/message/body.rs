@@ -1,3 +1,5 @@
+use std::marker::PhantomData;
+
 use crate::{
     Message, Result, Signature, Type,
     wire::{
@@ -63,11 +65,26 @@ impl Body {
     ///
     /// Deserialization still fails with an error if the encoded bytes do not match what `B`
     /// expects, so this is not an unsafe or unchecked operation.
+    ///
+    /// The signature of the body still matters for the limits of the D-Bus specification on nested
+    /// containers. A structure among the arguments is a container, but the list of the arguments
+    /// isn't. The signature of the body tells which of the two `B` is.
     pub fn deserialize_ignore_signature<'d, 'm: 'd, B>(&'m self) -> Result<B>
     where
         B: serde::de::Deserialize<'d> + Type,
     {
-        self.data.deserialize().map(|b| b.0)
+        let container_depths = match self.arg_signature(0) {
+            // `B` is this structure, and not the list of the arguments. So it's a container on the
+            // wire.
+            Some(Signature::Structure(_)) if !nests_like(B::SIGNATURE, self.signature()) => {
+                ContainerDepths::default()
+            }
+            _ => ContainerDepths::arguments(),
+        };
+
+        self.data
+            .deserialize_with_seed_in(PhantomData::<B>, container_depths)
+            .map(|b| b.0)
     }
 
     /// Check that the body holds values of the types of its signature, as the D-Bus format lays
@@ -131,5 +148,22 @@ impl Body {
             // The only argument.
             signature => (index == 0).then_some(signature),
         }
+    }
+}
+
+/// Whether `signature` has its structures where `other` has them.
+///
+/// The types of the other fields can differ, and a structure of `signature` can have fewer fields.
+fn nests_like(signature: &Signature, other: &Signature) -> bool {
+    match (signature, other) {
+        (Signature::Structure(fields), Signature::Structure(others)) => {
+            fields.len() <= others.len()
+                && fields
+                    .iter()
+                    .zip(others.iter())
+                    .all(|(field, other)| nests_like(field, other))
+        }
+        (Signature::Structure(_), _) | (_, Signature::Structure(_)) => false,
+        _ => true,
     }
 }
