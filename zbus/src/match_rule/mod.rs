@@ -256,6 +256,8 @@ impl<'m> MatchRule<'m> {
     ///   always a unique name.
     /// * `destination` in the rule when `destination` on the `msg` is a well-known name. The
     ///   `destination` on a match rule is always a unique name.
+    /// * `destination` in the rule when `msg` has no `destination`. Such a message can be a
+    ///   broadcast signal, or it can be only for the client that receives it.
     ///
     /// Whether the rule has [`eavesdrop`](MatchRule::eavesdrop) makes no difference, as it is the
     /// bus that decides which messages a connection gets.
