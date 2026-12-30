@@ -254,6 +254,19 @@ fn impl_struct(
                         },
                     )
                 }
+                // The signature of a struct with braces but no fields is that of a byte, `y`.
+                Some(_) | None if fields.is_empty() => (
+                    quote! {
+                        <u8 as ::std::convert::TryFrom<#value_type>>::try_from(value)?;
+
+                        ::std::result::Result::Ok(Self {})
+                    },
+                    quote! {
+                        let #name {} = s;
+
+                        <#value_type>::#into_value_method(0u8) #into_value_error_transform
+                    },
+                ),
                 Some(_) | None => (
                     quote! {
                         let mut fields =
