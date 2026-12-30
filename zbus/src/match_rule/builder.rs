@@ -129,7 +129,9 @@ impl<'m> Builder<'m> {
 
     /// Set the destination.
     ///
-    /// The rule then doesn't match messages without a destination, such as broadcast signals.
+    /// The rule also matches messages without a destination. Most of them are broadcast signals.
+    /// Others are only for the client that receives them. For example, the IBus daemon sets no
+    /// destination when it calls an input method engine.
     ///
     /// An invalid destination is reported by [`Builder::build`].
     pub fn destination<B>(mut self, destination: B) -> Self

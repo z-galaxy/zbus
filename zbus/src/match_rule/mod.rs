@@ -256,6 +256,8 @@ impl<'m> MatchRule<'m> {
     ///   always a unique name.
     /// * `destination` in the rule when `destination` on the `msg` is a well-known name. The
     ///   `destination` on a match rule is always a unique name.
+    /// * `destination` in the rule when `msg` has no `destination`. Such a message can be a
+    ///   broadcast signal, or it can be only for the client that receives it.
     ///
     /// Whether the rule has [`eavesdrop`](MatchRule::eavesdrop) makes no difference, as it is the
     /// bus that decides which messages a connection gets.
@@ -302,11 +304,13 @@ impl<'m> MatchRule<'m> {
         // The destination.
         if let Some(destination) = self.destination() {
             match hdr.destination() {
-                Some(BusName::Unique(name)) if destination == name => (),
+                Some(BusName::Unique(name)) if destination != name => {
+                    return Ok(false);
+                }
+                Some(BusName::Unique(_)) | None => (),
                 // We can't match against a well-known name.
                 Some(BusName::WellKnown(_)) => (),
-                _ => return Ok(false),
-            }
+            };
         }
 
         // The path.

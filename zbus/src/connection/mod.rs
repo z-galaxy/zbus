@@ -991,7 +991,7 @@ impl Connection {
                     let stream = match weak_conn.upgrade() {
                         Some(conn) => {
                             let mut builder = MatchRule::builder().msg_type(Type::MethodCall);
-                            // Without a bus, a call can come without a destination. The loop below
+                            // Without a bus, the unique name can still be set later. The loop below
                             // then checks the destination of each call.
                             if conn.is_bus()
                                 && let Some(unique_name) = conn.unique_name()
