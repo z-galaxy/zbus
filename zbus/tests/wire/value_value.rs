@@ -85,3 +85,22 @@ fn value_value() {
     let data_again: Data = serde_json::from_str(&as_json.to_string()).unwrap();
     assert_eq!(data, data_again);
 }
+
+/// A structure that holds a single variant isn't a variant itself.
+#[test]
+fn structures_of_a_single_variant() {
+    let ctxt = Context::new(LE, 0);
+    let structure = || (Variant::U32(1),);
+
+    for (value, signature) in [
+        (Variant::new(structure()), "(v)"),
+        (Variant::from((7_u8, structure())), "(y(v))"),
+        (Variant::from(vec![structure()]), "a(v)"),
+        // While `Variant::new` wraps a variant in another one.
+        (Variant::new(Variant::U32(1)), "v"),
+    ] {
+        assert_eq!(value.value_signature().to_string(), signature);
+        let encoded = to_bytes(ctxt, &value).unwrap();
+        assert_eq!(encoded.deserialize::<Variant<'_>>().unwrap().0, value);
+    }
+}

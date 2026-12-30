@@ -23,7 +23,6 @@ use crate::wire::{
     shared_signature::{SharedSignature, SignatureRef},
     signature::platform_signature,
     structure_display_fmt,
-    utils::*,
 };
 
 #[cfg(unix)]
@@ -237,7 +236,7 @@ impl<'a> Variant<'a> {
         T: Into<Self> + DynamicType,
     {
         // With specialization, we wouldn't have this
-        if value.signature() == VARIANT_SIGNATURE_STR {
+        if value.signature() == Signature::Variant {
             Self::Variant(Box::new(value.into()))
         } else {
             value.into()
