@@ -299,16 +299,22 @@ fn address_parse(c: &mut Criterion) {
     const TCP_ADDRESS: &str = "tcp:host=some.looong.name.so.we.must.keep.going.on.and.on.\
         on,port=1234,family=ipv4,guid=0123456789ABCDEF0123456789ABCDEF";
 
-    let mut group = c.benchmark_group("parse_dbus_address");
+    // CodSpeed simulates a single run, with empty CPU caches. Loading the code and the address into
+    // them takes longer than parsing one address, and depends on where the linker puts them.
+    let mut group = c.benchmark_group("parse_dbus_address_100_times");
     group.bench_function("unix", |b| {
         b.iter(|| {
-            zbus::Address::try_from(black_box(UNIX_ADDRESS)).unwrap();
+            for _ in 0..100 {
+                zbus::Address::try_from(black_box(UNIX_ADDRESS)).unwrap();
+            }
         })
     });
 
     group.bench_function("tcp", |b| {
         b.iter(|| {
-            zbus::Address::try_from(black_box(TCP_ADDRESS)).unwrap();
+            for _ in 0..100 {
+                zbus::Address::try_from(black_box(TCP_ADDRESS)).unwrap();
+            }
         })
     });
 }
