@@ -95,6 +95,40 @@ fn unit_variant_with_signature_of_structure() {
     assert_mismatch("(s)", &Unit::First);
 }
 
+// With a signature written by hand, an enum can have unit variants next to those that hold data.
+// The encoding of a unit variant is its index alone. That isn't what the signature says, but zbus
+// decodes it. The index has the alignment of the structure in the signature.
+#[test]
+fn unit_variant_next_to_data() {
+    #[derive(Debug, PartialEq, Serialize, Deserialize, Type)]
+    #[zbus(signature = "(ut)")]
+    enum Limit {
+        None,
+        Bytes(u64),
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize, Type)]
+    enum Op {
+        Set(Limit),
+    }
+
+    let ctxt = Context::new(LE, 0);
+    let encoded = to_bytes(ctxt, &Limit::None).unwrap();
+    assert_eq!(encoded.bytes(), [0, 0, 0, 0]);
+    let (decoded, len) = encoded.deserialize::<Limit>().unwrap();
+    assert_eq!((decoded, len), (Limit::None, 4));
+
+    let value = (
+        (7u8, Limit::None),
+        vec![Limit::None, Limit::None, Limit::Bytes(5), Limit::None],
+        Op::Set(Limit::None),
+    );
+    let encoded = to_bytes(ctxt, &value).unwrap();
+    let (decoded, len) = encoded.deserialize().unwrap();
+    assert_eq!(value, decoded);
+    assert_eq!(len, encoded.len());
+}
+
 // Each variant is a structure. No more than 32 structures can be nested, but an array or a dict can
 // hold more variants than that.
 #[test]
