@@ -189,7 +189,12 @@ fn body_strings() {
             "{string:?}"
         );
     }
-    for string in ["(su", "su)", "()", "z", "a"] {
+    let invalid = ["(su", "su)", "z", "a"];
+    // D-Bus doesn't have these types, so no feature makes them valid.
+    let gvariant = [
+        "mi", "smi", "(mi)", "a{smi}", "()", "()()", "s()", "a()", "a{s()}",
+    ];
+    for string in invalid.iter().chain(&gvariant) {
         assert_eq!(
             Signature::from_message_body_bytes(string.as_bytes()),
             Err(Error::InvalidSignature),

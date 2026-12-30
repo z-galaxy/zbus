@@ -22,9 +22,10 @@ pub(super) fn parse(mut bytes: &[u8]) -> Result<Signature, Error> {
         .map_err(|()| Error::InvalidSignature)
 }
 
-/// Parse the signature string of a message body.
+/// Parse the signature string of a message body. GVariant's types are an error.
 pub(super) fn parse_body(mut bytes: &[u8]) -> Result<Signature, Error> {
-    body.parse_next(&mut bytes)
+    body.verify(|signature: &Signature| !signature.contains_gvariant_type())
+        .parse_next(&mut bytes)
         .map_err(|()| Error::InvalidSignature)
 }
 

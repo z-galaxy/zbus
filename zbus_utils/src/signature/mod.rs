@@ -193,6 +193,8 @@ impl Signature {
     /// Parse the signature of a D-Bus message body, as its signature header field holds it: a list
     /// of message arguments.
     ///
+    /// Types that are specific to GVariant are an error, whatever the enabled features.
+    ///
     /// An empty list becomes [`Signature::Unit`]. A single non-structure argument keeps its
     /// signature; otherwise, the result is a [`Signature::Structure`] with one field per argument.
     /// In particular, `(su)` is wrapped in an additional structure, unlike with
