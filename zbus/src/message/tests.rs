@@ -728,11 +728,7 @@ fn deepest_structures_in_a_body() {
 #[test]
 fn deepest_variants_in_a_body_of_one_structure() {
     for (variants, valid) in [(63, true), (64, false)] {
-        let mut body = [1, b'v', 0].repeat(variants - 1);
-        body.extend([1, b'u', 0]);
-        body.resize(body.len().next_multiple_of(4), 0);
-        body.extend(7u32.to_le_bytes());
-        let msg = received(b"(v)", &body);
+        let msg = received(b"(v)", &variants_after(&[], variants));
         let body = msg.body();
 
         assert_eq!(body.validate().is_ok(), valid, "{variants}");
@@ -741,6 +737,52 @@ fn deepest_variants_in_a_body_of_one_structure() {
         let structure = body.deserialize::<crate::Structure<'_>>();
         assert_eq!(structure.is_ok(), valid, "{variants}: {structure:?}");
     }
+}
+
+/// Ignoring the signature of a body, its values are in as many containers as [`Body::validate`]
+/// counts, too. That goes for the type of the arguments and for the type of a structure that comes
+/// first, even if either reads an object path as a string.
+#[test]
+fn deepest_variants_ignoring_the_signature() {
+    /// Check that `B` reads `deepest` nested variants between `start` and `end`, but no more.
+    fn check<B>(signature: &str, start: &[u8], end: &[u8], deepest: usize)
+    where
+        B: crate::Type + serde::de::DeserializeOwned + std::fmt::Debug,
+    {
+        for (variants, valid) in [(deepest, true), (deepest + 1, false)] {
+            let body = [&variants_after(start, variants), end].concat();
+            let msg = received(signature.as_bytes(), &body);
+            let body = msg.body();
+
+            assert_eq!(body.validate().is_ok(), valid, "{signature}: {variants}");
+            let value = body.deserialize_ignore_signature::<B>();
+            assert_eq!(value.is_ok(), valid, "{signature}: {variants}: {value:?}");
+        }
+    }
+    type V = crate::OwnedVariant;
+    let path = &[1, 0, 0, 0, b'/', 0];
+
+    // The arguments.
+    check::<(V,)>("v", &[], &[], 64);
+    check::<((V,),)>("(v)", &[], &[], 63);
+    check::<(String, V)>("ov", path, &[], 64);
+    check::<((String, V),)>("(ov)", path, &[], 63);
+    check::<(((String, V),),)>("((ov))", path, &[], 62);
+    // The structure that comes first.
+    check::<(V,)>("(v)", &[], &[], 63);
+    check::<(String, V)>("(ov)", path, &[], 63);
+    check::<(String, V)>("(ov)y", path, &[7], 63);
+    check::<((String, V),)>("((ov))", path, &[], 62);
+}
+
+/// The bytes of `start`, and then of the number 7 in `n` variants, each of which holds the one
+/// inside it.
+fn variants_after(start: &[u8], n: usize) -> Vec<u8> {
+    let mut bytes = [start, &[1, b'v', 0].repeat(n - 1), &[1, b'u', 0]].concat();
+    bytes.resize(bytes.len().next_multiple_of(4), 0);
+    bytes.extend(7u32.to_le_bytes());
+
+    bytes
 }
 
 /// Two fields, as the body of a message or as a structure in it.
