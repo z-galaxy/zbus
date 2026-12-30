@@ -43,6 +43,7 @@ fn check(msg: &Message, signature: &zbus::Signature) {
         zbus::Signature::Structure(_) => Ok(signature.clone()),
         _ => zbus::Signature::try_from(format!("({signature})").as_str()),
     };
+    let accepts_any_string = structure.is_err();
     let deserialized = match structure {
         Ok(structure) => data
             .deserialize_for_dynamic_signature::<_, Structure<'_>>(&structure)
@@ -62,6 +63,8 @@ fn check(msg: &Message, signature: &zbus::Signature) {
             Err(e) => panic!("a valid body of `{signature}` doesn't deserialize: {e}"),
         },
         (Ok(()), Err(e)) => panic!("a valid body of `{signature}` doesn't deserialize: {e}"),
+        // `values` accepts any string as an object path.
+        (Err(zbus::Error::InvalidObjectPath), Ok(_)) if accepts_any_string => (),
         (Err(e), Ok(_)) if lax(&e) => (),
         (Err(e), Ok(len)) if len == data.len() => {
             panic!("a body of `{signature}` that deserializes is invalid: {e}")
@@ -86,12 +89,10 @@ fn values(data: &Data<'_, '_>, signature: &zbus::Signature) -> zbus::Result<usiz
     })
 }
 
-/// Whether `e` is of what the deserializer doesn't check: an object path in a `Variant`, the byte
-/// that ends a string, and whether the signature of a variant is that of a single complete type,
-/// or, for values that it deserializes each on its own, whether a signature is a valid one at all.
+/// Whether `e` is of what the deserializer doesn't check: the byte that ends a string, and whether
+/// the signature of a variant is that of a single complete type, or, for values that it
+/// deserializes each on its own, whether a signature is a valid one at all.
 fn lax(e: &zbus::Error) -> bool {
-    matches!(
-        e,
-        zbus::Error::InvalidObjectPath | zbus::Error::SignatureParse(_)
-    ) || e.to_string().ends_with("expected the 0 that ends a string")
+    matches!(e, zbus::Error::SignatureParse(_))
+        || e.to_string().ends_with("expected the 0 that ends a string")
 }
