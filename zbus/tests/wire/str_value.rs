@@ -1,5 +1,5 @@
 use zbus::{
-    Variant,
+    Error, Variant,
     wire::{
         LE,
         serialized::{Context, Data},
@@ -47,4 +47,23 @@ fn string_longer_than_the_data() {
         let data = Data::new(bytes, Context::new(LE, 0));
         data.deserialize::<&str>().unwrap_err();
     }
+}
+
+#[test]
+fn bytes_that_are_no_string() {
+    let decode = |bytes: &[u8]| {
+        let len = u32::try_from(bytes.len()).unwrap().to_le_bytes();
+        let data = Data::new([&len, bytes, &[0]].concat(), Context::new(LE, 0));
+        data.deserialize::<String>().map(|(string, _)| string)
+    };
+
+    assert_eq!(decode("höher".as_bytes()).unwrap(), "höher");
+    for with_nul in [&b"\0"[..], b"a\0b", "ö\0".as_bytes()] {
+        let error = decode(with_nul).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid value: null byte, expected a string without null bytes"
+        );
+    }
+    assert!(matches!(decode(b"a\xff").unwrap_err(), Error::Utf8(_)));
 }

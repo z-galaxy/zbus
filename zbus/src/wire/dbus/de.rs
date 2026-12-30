@@ -1,9 +1,11 @@
 use serde::de::{self, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, Visitor};
 
-use std::{marker::PhantomData, str};
+use std::marker::PhantomData;
 
 #[cfg(unix)]
 use std::os::fd::AsFd;
+
+use zbus_utils::string;
 
 use crate::{
     Error, Result,
@@ -232,14 +234,8 @@ impl<'de, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> de::Deserializer<'de>
             }
         };
         let slice = self.0.next_slice(len)?;
-        if slice.contains(&0) {
-            return Err(serde::de::Error::invalid_value(
-                serde::de::Unexpected::Char('\0'),
-                &"D-Bus string type must not contain interior null bytes",
-            ));
-        }
+        let s = string::from_bytes(slice).ok_or_else(|| Error::invalid_string(slice))?;
         self.0.pos += 1; // skip trailing null byte
-        let s = str::from_utf8(slice).map_err(Error::Utf8)?;
 
         // A `g` or `v` value carries a signature; a maybe type in it is not valid D-Bus.
         if matches!(self.0.signature, Signature::Signature | Signature::Variant) {

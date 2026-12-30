@@ -18,8 +18,6 @@
 //! checked wherever it is, without a call of a function of its own, as is each entry of a dict, and
 //! the bytes of a string are checked 8 at a time for ASCII, as most strings are.
 
-use std::str;
-
 use serde::de::{Error as _, Unexpected};
 use winnow::stream::{Location, Stream};
 use zbus_utils::{object_path, signature};
@@ -140,7 +138,7 @@ fn basic<O: ByteOrder>(input: &mut Input<'_>, code: u8, fds: u32) -> Check<()> {
         b'x' | b't' | b'd' => fixed(input, 8),
         b's' => {
             let string = string::<O>(input)?;
-            if is_ascii_without_nul(string) || is_str(string) {
+            if zbus_utils::string::from_bytes(string).is_some() {
                 return Ok(());
             }
             // Its bytes are followed by the 0 that ends it. A message is 128 MiB long at most.
@@ -417,51 +415,6 @@ fn bytes<'i>(input: &mut Input<'i>, len: usize) -> Check<&'i [u8]> {
     Ok(input.next_slice(len))
 }
 
-/// Whether `bytes` are all ASCII but 0, as those of most strings are, which makes them UTF-8
-/// without a 0 in it.
-#[inline(always)]
-fn is_ascii_without_nul(bytes: &[u8]) -> bool {
-    // The bytes are looked at 8 at a time, in a `u64`. A word holds a byte that is 0, or above
-    // 0x7f, if and only if a top bit of a byte is set in the word, or in the word less 1 in each
-    // byte: a byte above 0x7f has its own set, and the lowest byte that is 0 turns into 0xff, as
-    // the bytes below it, of 1 to 0x7f, don't borrow from it. With bytes of 1 to 0x7f only, none
-    // borrows.
-    const ONES: u64 = u64::from_ne_bytes([0x01; 8]);
-    const TOPS: u64 = u64::from_ne_bytes([0x80; 8]);
-    let tops_of = |word: u64| word.wrapping_sub(ONES) | word;
-    let len = bytes.len();
-    let u32_at = |i: usize| u64::from(u32::from_ne_bytes(bytes[i..i + 4].try_into().unwrap()));
-    let tops = match len {
-        0 => return true,
-        // The bytes, some of them twice, in a word whose other bytes are 1.
-        1..=3 => tops_of(
-            u64::from(bytes[0])
-                | u64::from(bytes[len / 2]) << 8
-                | u64::from(bytes[len - 1]) << 16
-                | ONES << 24,
-        ),
-        // The first 4 bytes and the last 4, which overlap unless there are 8.
-        4..=8 => tops_of(u32_at(0) | u32_at(len - 4) << 32),
-        // The words, and the last 8 bytes, which overlap the last word unless it ends the bytes.
-        _ => {
-            let (words, _) = bytes.as_chunks::<8>();
-            let last = bytes.last_chunk::<8>().expect("more than 8 bytes");
-            words
-                .iter()
-                .fold(tops_of(u64::from_ne_bytes(*last)), |tops, word| {
-                    tops | tops_of(u64::from_ne_bytes(*word))
-                })
-        }
-    };
-
-    tops & TOPS == 0
-}
-
-/// Whether `string` is UTF-8, without a 0 in it.
-fn is_str(string: &[u8]) -> bool {
-    !string.contains(&0) && str::from_utf8(string).is_ok()
-}
-
 /// How many levels deep the values of the first complete type of `signature` go, and its length.
 ///
 /// A basic type and a variant go 1 level deep, and a container 1 more than its deepest child.
@@ -595,12 +548,8 @@ impl Invalid {
                     EndianSig::Little => LittleEndian::u32_from_bytes(len),
                     EndianSig::Big => BigEndian::u32_from_bytes(len),
                 };
-                match str::from_utf8(&body[start..start + len as usize]) {
-                    Ok(_) => {
-                        Error::invalid_value(Unexpected::Char('\0'), &"a string without a 0 in it")
-                    }
-                    Err(e) => Error::Utf8(e),
-                }
+
+                Error::invalid_string(&body[start..start + len as usize])
             }
             Self::ObjectPath => Error::InvalidObjectPath,
             Self::Signature => Error::SignatureParse(signature::Error::InvalidSignature),
@@ -629,7 +578,7 @@ mod tests {
     use serde::de::IgnoredAny;
     use test_log::test;
 
-    use super::{is_ascii_without_nul, validate};
+    use super::validate;
     #[cfg(unix)]
     use crate::Fd;
     use crate::{
@@ -698,10 +647,11 @@ mod tests {
             Err(Error::Utf8(_))
         ));
         // A 0 in the string, and a string that doesn't end with one.
-        assert!(matches!(
-            check(b"s", &[2, 0, 0, 0, b'h', 0, 0]),
-            Err(Error::Failure(_))
-        ));
+        let error = check(b"s", &[2, 0, 0, 0, b'h', 0, 0]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid value: null byte, expected a string without null bytes"
+        );
         assert!(matches!(
             check(b"s", &[2, 0, 0, 0, b'h', b'i', 1]),
             Err(Error::Failure(_))
@@ -723,29 +673,6 @@ mod tests {
             check(b"g", &[2, b'a', b'{', 0]),
             Err(Error::SignatureParse(_))
         ));
-    }
-
-    #[test]
-    fn ascii() {
-        // Every length up to a few words, with each byte in turn changed to one of the edges.
-        for len in 0..=33 {
-            let mut bytes = vec![b'a'; len];
-            assert!(is_ascii_without_nul(&bytes));
-            for i in 0..len {
-                for byte in [0, 1, 0x7f, 0x80, 0xff] {
-                    bytes[i] = byte;
-                    let ascii = byte != 0 && byte.is_ascii();
-                    assert_eq!(is_ascii_without_nul(&bytes), ascii, "{bytes:?}");
-                    // With a 0 below a byte that is 1, which it borrows from.
-                    if i > 0 {
-                        bytes[i - 1] = 0;
-                        assert!(!is_ascii_without_nul(&bytes), "{bytes:?}");
-                        bytes[i - 1] = b'a';
-                    }
-                }
-                bytes[i] = b'a';
-            }
-        }
     }
 
     #[test]

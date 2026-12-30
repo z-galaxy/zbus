@@ -1,4 +1,4 @@
-use std::{convert::Infallible, error, fmt, io, sync::Arc};
+use std::{convert::Infallible, error, fmt, io, str, sync::Arc};
 
 use serde::{de, ser};
 
@@ -293,6 +293,20 @@ impl Error {
     #[cold]
     pub(crate) fn signature_mismatch(signature: &Signature, expected: &str) -> Self {
         Self::SignatureMismatch(signature.clone(), expected.to_string())
+    }
+
+    /// The error for `bytes` that `zbus_utils::string::from_bytes` refused.
+    ///
+    /// If they are UTF-8, they have a null byte.
+    #[cold]
+    pub(crate) fn invalid_string(bytes: &[u8]) -> Self {
+        match str::from_utf8(bytes) {
+            Ok(_) => de::Error::invalid_value(
+                de::Unexpected::Other("null byte"),
+                &"a string without null bytes",
+            ),
+            Err(e) => Self::Utf8(e),
+        }
     }
 
     /// A description of the error.

@@ -19,7 +19,7 @@ The project is divided into the following subcrates:
   and the wire-format derives. `zbus` re-exports all of them, so you rarely depend on it directly.
 * [`zbus_xml`]: API to handle D-Bus introspection description XML.
 * [`zbus_xmlgen`]: A developer tool to generate Rust code from D-Bus interface description XML.
-* [`zbus_utils`]: The D-Bus signature parser, name validators and derive-macro plumbing
+* [`zbus_utils`]: The D-Bus signature parser, name and string validators and derive-macro plumbing
   shared by `zbus` and `zbus_macros`.
 
 [zgvariant] is a sibling project. It implements [GVariant], the format zbus itself dropped in
