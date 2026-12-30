@@ -12,6 +12,7 @@ pub mod macros;
 pub mod names;
 pub mod object_path;
 pub mod signature;
+pub mod string;
 
 #[cfg(test)]
 mod test_strings;

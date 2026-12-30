@@ -2,9 +2,9 @@
 
 [![](https://docs.rs/zbus_utils/badge.svg)](https://docs.rs/zbus_utils/) [![](https://img.shields.io/crates/v/zbus_utils)](https://crates.io/crates/zbus_utils)
 
-This crate provides the D-Bus signature parser, the D-Bus name validators and the derive-macro
-plumbing shared by [`zbus`] and [`zbus_macros`]. [`zgvariant`] shares it too, from its 2.0
-release; zgvariant 1.x depends on `zvariant_utils` 4.x, this crate under its old name.
+This crate provides the D-Bus signature parser, the D-Bus name and string validators and the
+derive-macro plumbing shared by [`zbus`] and [`zbus_macros`]. [`zgvariant`] shares it too, from its
+2.0 release; zgvariant 1.x depends on `zvariant_utils` 4.x, this crate under its old name.
 
 ## Stability
 
