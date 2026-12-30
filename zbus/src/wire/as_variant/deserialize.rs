@@ -3,7 +3,7 @@ use std::marker::PhantomData;
 
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
-use crate::wire::{Signature, Type};
+use crate::wire::{Signature, Type, variant::Field};
 
 /// A wrapper to deserialize a value to `T: Type + serde::Deserialize`.
 ///
@@ -91,19 +91,19 @@ impl<'de, T: Type + serde::Deserialize<'de>> Visitor<'de> for DeserializeValueVi
         let mut signature: Option<Signature> = None;
         let mut value: Option<T> = None;
 
-        while let Some(field) = map.next_key::<String>()? {
-            match field.as_str() {
-                SIGNATURE => {
+        while let Some(field) = map.next_key()? {
+            match field {
+                Field::Signature => {
                     if signature.replace(map.next_value()?).is_some() {
                         return Err(serde::de::Error::duplicate_field(SIGNATURE));
                     }
                 }
-                VALUE => {
+                Field::Value => {
                     if value.replace(map.next_value()?).is_some() {
                         return Err(serde::de::Error::duplicate_field(VALUE));
                     }
                 }
-                _ => {
+                Field::Unknown => {
                     map.next_value::<IgnoredAny>()?;
                 }
             }
@@ -168,6 +168,13 @@ mod tests {
         let Deserialize(value, _) =
             serde_json::from_str::<Deserialize<'_, u32>>(r#"{"value":42,"signature":"u"}"#)
                 .unwrap();
+        assert_eq!(value, 42);
+    }
+
+    #[test]
+    fn reads_the_names_that_zvariant_4_wrote() {
+        let json = r#"{"zvariant::Value::Signature":"u","zvariant::Value::Value":42}"#;
+        let Deserialize(value, _) = serde_json::from_str::<Deserialize<'_, u32>>(json).unwrap();
         assert_eq!(value, 42);
     }
 
