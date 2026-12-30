@@ -177,8 +177,7 @@ where
             .write_u32(self.0.ctxt.endian(), len)
             .map_err(|e| Error::InputOutput(e.into()))?;
         self.0
-            .write(v)
-            .map(|_| ())
+            .write_all(v)
             .map_err(|e| Error::InputOutput(e.into()))
     }
 

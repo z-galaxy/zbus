@@ -25,6 +25,7 @@ mod struct_byte_array;
 mod struct_ref;
 mod struct_value;
 mod struct_with_hashmap;
+mod to_writer;
 mod unit;
 mod unit_fds;
 mod value_value;
