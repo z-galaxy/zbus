@@ -122,6 +122,20 @@ fn validate_strings() {
     );
     #[cfg(unix)]
     validate!("h" => Signature::Fd);
+    #[cfg(feature = "gvariant")]
+    validate!(
+        "()" => Signature::structure([]),
+        "()()" => Signature::structure([Signature::structure([]), Signature::structure([])]),
+        "(())" => Signature::structure([Signature::structure([])]),
+        "(y()y)" => Signature::structure([
+            Signature::U8,
+            Signature::structure([]),
+            Signature::U8,
+        ]),
+        "a()" => Signature::array(Signature::structure([])),
+        "a{y()}" => Signature::dict(Signature::U8, Signature::structure([])),
+        "m()" => Signature::maybe(Signature::structure([]))
+    );
 }
 
 macro_rules! invalidate {
@@ -142,9 +156,13 @@ fn invalid_strings() {
         "a{y}a{y}",
         "a{y}a{y}a{y}",
         "z",
-        "()",
+        "(",
+        ")",
+        "(()",
+        "())",
+        "()z",
+        "a{()y}",
         "(x",
-        "(x())",
         "(xa()",
         "(xa(s)",
         "(xs",
@@ -161,6 +179,8 @@ fn invalid_strings() {
         "a{(y)s}",
         "a{a{ys}s}"
     );
+    #[cfg(not(feature = "gvariant"))]
+    invalidate!("()", "a()", "a{y()}", "(())", "()()", "(x())", "y()");
 }
 
 #[test]
@@ -205,6 +225,8 @@ fn body_strings() {
 
 #[test]
 fn gvariant_types() {
+    let unit = cfg!(feature = "gvariant");
+    let empty = || Signature::structure([]);
     let cases = [
         #[cfg(feature = "gvariant")]
         (Signature::maybe(Signature::I32), true),
@@ -220,12 +242,22 @@ fn gvariant_types() {
             Signature::structure([Signature::maybe(Signature::I32)]),
             true,
         ),
+        (empty(), unit),
+        (Signature::array(empty()), unit),
+        (Signature::array(Signature::structure([empty()])), unit),
+        (Signature::dict(Signature::Str, empty()), unit),
+        (Signature::structure([Signature::U32, empty()]), unit),
         (Signature::Unit, false),
         (Signature::from_str("(sa{sv}aay)").unwrap(), false),
     ];
 
+    #[allow(deprecated)]
+    let contains_maybe = Signature::contains_maybe;
     for (signature, expected) in cases {
         assert_eq!(signature.contains_gvariant_type(), expected, "{signature}");
+        // zbus up to 6.11 calls this, and needs `()` as a whole not to count.
+        let expected = expected && signature != empty();
+        assert_eq!(contains_maybe(&signature), expected, "{signature}");
     }
 }
 
@@ -260,6 +292,13 @@ fn recursion_limits() {
         assert!(validate(format!("{}i", "m".repeat(65)).as_bytes()).is_err());
         assert!(validate(format!("{}i", "am".repeat(32)).as_bytes()).is_ok());
         assert!(validate(format!("{}mi", "am".repeat(32)).as_bytes()).is_err());
+    }
+    // A structure without fields counts as any other does.
+    #[cfg(feature = "gvariant")]
+    for (depth, valid) in [(32, true), (33, false), (20_000, false)] {
+        let nested = format!("{}{}", "(".repeat(depth), ")".repeat(depth));
+        assert_eq!(validate(nested.as_bytes()).is_ok(), valid, "{depth}");
+        assert_eq!(Signature::from_str(&nested).is_ok(), valid, "{depth}");
     }
 
     // A long but shallow signature (many fields, little nesting) is fine — there is no length
@@ -384,6 +423,8 @@ fn order() {
         "a{ss}",
         "a{sv}",
         "a{gy}",
+        #[cfg(feature = "gvariant")]
+        "()",
         "(y)",
         "(yy)",
         "(ys)",
@@ -769,6 +810,11 @@ mod reference {
             );
 
             #[cfg(feature = "gvariant")]
+            let empty_structure = (b'(', b')')
+                .verify(|_| !struct_depth.exceeded())
+                .map(|_| Signature::structure([]));
+
+            #[cfg(feature = "gvariant")]
             let maybe_depth = depth.inc_maybe();
             #[cfg(feature = "gvariant")]
             let maybe = (b'm', move |s: &mut _| {
@@ -786,6 +832,8 @@ mod reference {
                 simple_type,
                 dict,
                 array,
+                #[cfg(feature = "gvariant")]
+                empty_structure,
                 structure,
                 #[cfg(feature = "gvariant")]
                 maybe,

@@ -154,4 +154,18 @@ mod tests {
             tokens
         );
     }
+
+    #[cfg(feature = "gvariant")]
+    #[test]
+    fn unit_type() {
+        let tokens = expand_signature_macro(quote! { "a()" }, &quote! { ::zgvariant }).unwrap();
+        let expected = quote! {
+            ::zgvariant::Signature::Array(::zgvariant::signature::Child::Static {
+                child: &::zgvariant::Signature::Structure(::zgvariant::signature::Fields::Static {
+                    fields: &[],
+                }),
+            })
+        };
+        assert_eq!(tokens.to_string(), expected.to_string());
+    }
 }
