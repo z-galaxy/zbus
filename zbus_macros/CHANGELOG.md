@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 6.12.0 - 2026-12-31
+
+### 📦 Dependencies
+- Update zbus_utils to 6.3.0.
+
+### 📝 Documentation
+- Document that the `PropertiesChanged` signal only follows a property setter that succeeds, and not
+  if the interface was unregistered or replaced meanwhile.
+
+### 🐛 Fixed
+- Convert a struct with braces but no fields, such as `struct Foo {}`, to a zero byte, and from any
+  byte, in the code that the `Variant` and `OwnedVariant` derive macros generate. Previously, the
+  conversion to a `Variant` panicked.
+- Report an error for a tuple struct without fields, such as `struct Foo();`, in these macros.
+  Previously, they panicked.
+- Refuse GVariant's maybe type (`m`) in the `signature` macro, and in the `signature` attribute of
+  the `Type`, `SerializeDict` and `DeserializeDict` derive macros, even if the program also uses the
+  macros of zgvariant. Previously, these macros accepted the type in such a program.
+
 ## 6.11.1 - 2026-12-30
 
 ### 🐛 Fixed
