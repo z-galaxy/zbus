@@ -332,7 +332,7 @@ where
         _variant: &'static str,
         _len: usize,
     ) -> Result<Self::SerializeTupleVariant> {
-        StructSerializer::enum_variant(self, variant_index).map(StructSeqSerializer::Struct)
+        StructSerializer::enum_variant_fields(self, variant_index).map(StructSeqSerializer::Struct)
     }
 
     fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap> {
@@ -376,7 +376,7 @@ where
         _variant: &'static str,
         _len: usize,
     ) -> Result<Self::SerializeStructVariant> {
-        StructSerializer::enum_variant(self, variant_index).map(StructSeqSerializer::Struct)
+        StructSerializer::enum_variant_fields(self, variant_index).map(StructSeqSerializer::Struct)
     }
 
     fn is_human_readable(&self) -> bool {
@@ -497,24 +497,39 @@ where
         })
     }
 
+    /// A serializer of the fields of a tuple or struct variant of an enum.
+    ///
+    /// The data of such a variant is a structure of these fields. If its signature has no such
+    /// structure, the fields come right after the index.
+    fn enum_variant_fields(ser: &'b mut Serializer<'ser, W>, variant_index: u32) -> Result<Self> {
+        let mut struct_ser = Self::enum_variant(ser, variant_index)?;
+
+        if let Signature::Structure(fields) = struct_ser.signature
+            && let Some(data @ Signature::Structure(_)) = fields.get(1)
+        {
+            struct_ser.signature = data;
+            struct_ser.field_idx = 0;
+        }
+
+        Ok(struct_ser)
+    }
+
+    /// A serializer of a variant of an enum that holds data.
+    ///
+    /// Such a variant is a structure of two fields: its index and its data. This function
+    /// serializes the index, so the data is the next field.
     fn enum_variant(ser: &'b mut Serializer<'ser, W>, variant_index: u32) -> Result<Self> {
-        // Encode enum variants as a struct with first field as variant index
         let Signature::Structure(fields) = ser.0.signature else {
             return Err(Error::signature_mismatch(ser.0.signature, "a struct"));
         };
-        let struct_field = fields
-            .get(1)
-            .filter(|&f| matches!(f, Signature::Structure(_)));
 
         ser.0.add_padding(STRUCT_ALIGNMENT_DBUS)?;
         let mut struct_ser = Self::structure(ser)?;
         struct_ser.serialize_struct_element(&variant_index)?;
-
-        if let Some(field) = struct_field {
-            // Add struct padding for inner struct and pretend we're the inner struct.
+        // A signature written by hand can have a structure around a number or a `bool`. Their
+        // serializers only add the padding of their own types, so add that of the structure here.
+        if let Some(Signature::Structure(_)) = fields.get(1) {
             struct_ser.ser.0.add_padding(STRUCT_ALIGNMENT_DBUS)?;
-            struct_ser.signature = field;
-            struct_ser.field_idx = 0;
         }
 
         Ok(struct_ser)

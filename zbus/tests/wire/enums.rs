@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use zbus::Fd;
 use zbus::{
     Error, Type,
     wire::{BE, LE, serialized::Context, to_bytes, to_bytes_for_signature},
@@ -124,6 +126,93 @@ fn arrays_of_variants_with_data() {
     assert_same_encoding(
         &variants.collect::<BTreeMap<_, _>>(),
         &tuples.collect::<BTreeMap<_, _>>(),
+    );
+}
+
+#[test]
+fn newtype_variants_of_structures() {
+    #[derive(Serialize, Type)]
+    enum Op {
+        Add(Item),
+        Remove(Item),
+    }
+
+    #[derive(Serialize, Type)]
+    struct Item(u8, String);
+
+    #[derive(Serialize, Type)]
+    enum Nested {
+        First(Fields),
+        Second(Fields),
+    }
+
+    assert_same_encoding(&Op::Remove(Item(7, "a".into())), &(1u32, (7u8, "a")));
+    assert_same_encoding(
+        &vec![
+            Op::Add(Item(7, "a".into())),
+            Op::Remove(Item(8, "bc".into())),
+        ],
+        &vec![(0u32, (7u8, "a")), (1, (8, "bc"))],
+    );
+    assert_same_encoding(
+        &vec![
+            Nested::First(Fields::Tuple(7, "a".into())),
+            Nested::Second(Fields::Tuple(8, "bc".into())),
+        ],
+        &vec![(0u32, (0u32, (7u8, "a"))), (1, (0, (8, "bc")))],
+    );
+}
+
+// A signature written by hand can have a structure around the data of a newtype variant that holds
+// no structure. A number serializes with such a signature, but a string or an FD doesn't. The same
+// signature is right for a structure of one field.
+#[test]
+fn structure_around_data() {
+    #[derive(Serialize)]
+    enum Op<T> {
+        Set(T),
+    }
+
+    #[derive(Serialize)]
+    struct OneField<T> {
+        value: T,
+    }
+
+    let ctxt = Context::new(LE, 0);
+    let encoded = to_bytes_for_signature(ctxt, "(u(y))", &Op::Set(7u8)).unwrap();
+    assert_eq!(encoded.bytes(), [0, 0, 0, 0, 0, 0, 0, 0, 7]);
+
+    assert_mismatch("(u(s))", &Op::Set("a"));
+
+    assert_mismatch("(u(s))", &Op::Set(Unit::First));
+    let value = Op::Set(OneField { value: Unit::First });
+    let encoded = to_bytes_for_signature(ctxt, "(u(s))", &value).unwrap();
+    assert_eq!(encoded.bytes(), b"\0\0\0\0\0\0\0\0\x05\0\0\0First\0");
+
+    #[cfg(unix)]
+    {
+        let stdout = std::io::stdout();
+        assert_mismatch("(u(h))", &Op::Set(Fd::from(&stdout)));
+        let value = Op::Set(OneField {
+            value: Fd::from(&stdout),
+        });
+        let encoded = to_bytes_for_signature(ctxt, "(u(h))", &value).unwrap();
+        // The index of the variant, the padding of the structure, and the index of the FD.
+        assert_eq!(encoded.bytes(), [0; 12]);
+        assert_eq!(encoded.fds().len(), 1);
+    }
+}
+
+// A signature written by hand can have the fields of a variant right after its index. A variant
+// only serializes to this layout: it doesn't deserialize from it.
+#[test]
+fn fields_after_index() {
+    let value = Fields::Tuple(7, "a".into());
+    let encoded = to_bytes_for_signature(Context::new(LE, 0), "(uys)", &value).unwrap();
+
+    assert_eq!(
+        encoded.bytes(),
+        [0, 0, 0, 0, 7, 0, 0, 0, 1, 0, 0, 0, b'a', 0],
     );
 }
 

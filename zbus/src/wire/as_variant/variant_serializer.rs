@@ -260,7 +260,7 @@ impl ser::Serializer for &mut ValueSerializer {
         _variant: &'static str,
         _len: usize,
     ) -> crate::Result<Self::SerializeTupleVariant> {
-        StructSerializer::enum_variant(self, variant_index).map(StructSeqSerializer::Struct)
+        StructSerializer::enum_variant_fields(self, variant_index).map(StructSeqSerializer::Struct)
     }
 
     fn serialize_map(self, _len: Option<usize>) -> crate::Result<Self::SerializeMap> {
@@ -304,7 +304,7 @@ impl ser::Serializer for &mut ValueSerializer {
         _variant: &'static str,
         _len: usize,
     ) -> crate::Result<Self::SerializeStructVariant> {
-        StructSerializer::enum_variant(self, variant_index).map(StructSeqSerializer::Struct)
+        StructSerializer::enum_variant_fields(self, variant_index).map(StructSeqSerializer::Struct)
     }
 
     fn is_human_readable(&self) -> bool {
@@ -426,20 +426,38 @@ impl StructSerializer {
         })
     }
 
+    /// A serializer of the fields of a tuple or struct variant of an enum.
+    ///
+    /// The data of such a variant is a structure of these fields. If its signature has no such
+    /// structure, the fields come right after the index.
+    fn enum_variant_fields(
+        serializer: &ValueSerializer,
+        variant_index: u32,
+    ) -> crate::Result<Self> {
+        let mut struct_serializer = Self::enum_variant(serializer, variant_index)?;
+
+        if let Signature::Structure(fields) = &struct_serializer.expected
+            && let Some(inner @ Signature::Structure(_)) = fields.get(1)
+        {
+            let depths = struct_serializer.depths.inc_structure()?;
+            struct_serializer.enum_inner = Some((inner.clone(), Vec::new(), 0, depths));
+        }
+
+        Ok(struct_serializer)
+    }
+
+    /// A serializer of a variant of an enum that holds data.
+    ///
+    /// Such a variant is a structure of two fields: its index and its data. This function
+    /// serializes the index, so the data is the next field.
     fn enum_variant(serializer: &ValueSerializer, variant_index: u32) -> crate::Result<Self> {
         let Signature::Structure(fields) = &serializer.signature else {
             return Err(serializer.mismatch("a struct"));
         };
-        let Some(inner) = fields.get(1) else {
+        if fields.len() < 2 {
             return Err(serializer.mismatch("an enum structure"));
-        };
-        let outer_depths = serializer.depths.inc_structure()?;
-        let enum_inner = match inner {
-            Signature::Structure(_) => {
-                Some((inner.clone(), Vec::new(), 0, outer_depths.inc_structure()?))
-            }
-            _ => None,
-        };
+        }
+        let depths = serializer.depths.inc_structure()?;
         if fields.get(0) != Some(&Signature::U32) {
             return Err(serializer.mismatch("an enum structure beginning with `u`"));
         }
@@ -447,8 +465,8 @@ impl StructSerializer {
             expected: serializer.signature.clone(),
             fields: vec![Variant::U32(variant_index)],
             field_idx: 1,
-            depths: outer_depths,
-            enum_inner,
+            depths,
+            enum_inner: None,
         })
     }
 
@@ -735,6 +753,18 @@ mod tests {
     }
 
     #[derive(serde::Serialize, crate::Type)]
+    enum PairEnum {
+        First(Pair),
+        Second(Pair),
+    }
+
+    #[derive(serde::Serialize, crate::Type)]
+    enum NestedEnum {
+        First(Enum),
+        Second(Enum),
+    }
+
+    #[derive(serde::Serialize, crate::Type)]
     enum UnitEnum {
         First,
         Second,
@@ -796,6 +826,14 @@ mod tests {
         });
         assert_matches_wire(&Enum::First(7, "first".to_owned()));
         assert_matches_wire(&Enum::Second(42, "hello".to_owned()));
+        assert_matches_wire(&vec![
+            Enum::First(7, "first".to_owned()),
+            Enum::Second(42, "hello".to_owned()),
+        ]);
+        assert_matches_wire(&PairEnum::First(Pair(7, "first".to_owned())));
+        assert_matches_wire(&PairEnum::Second(Pair(42, "hello".to_owned())));
+        assert_matches_wire(&NestedEnum::First(Enum::Second(7, "first".to_owned())));
+        assert_matches_wire(&NestedEnum::Second(Enum::First(42, "hello".to_owned())));
         assert_matches_wire(&UnitEnum::First);
         assert_matches_wire(&UnitEnum::Second);
         assert_matches_wire(&StringEnum::FirstValue);

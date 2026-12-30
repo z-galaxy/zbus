@@ -219,6 +219,26 @@ fn bytes() {
     }
 }
 
+// Each newtype variant adds one structure. Check both sides of the limit of 32 nested structures.
+#[test]
+fn enum_variants() {
+    #[derive(Serialize)]
+    enum NewType {
+        Number(u64),
+        Nested(Box<NewType>),
+    }
+
+    for (num_variants, fits) in [(32, true), (33, false)] {
+        let value = (1..num_variants).fold(NewType::Number(7), |value, _| {
+            NewType::Nested(Box::new(value))
+        });
+        let signature = (0..num_variants).fold(Signature::U64, |data, _| {
+            Signature::structure([Signature::U32, data])
+        });
+        assert_structures_fit(&value, &signature, num_variants, fits);
+    }
+}
+
 /// `value` in `n` arrays, each of which has the one inside it as its only element.
 fn in_arrays(value: Variant<'static>, n: usize) -> Variant<'static> {
     (0..n).fold(value, |element, _| {
@@ -286,6 +306,27 @@ fn assert_too_deep(result: zbus::Result<Data<'static, 'static>>, case: &str) {
         ),
         "{case}: {result:?}"
     );
+}
+
+/// Assert that `value`, the number 7 in `num_variants` nested enum variants, serializes. If `fits`
+/// is `false`, the value has too many nested structures. Assert that it fails then.
+fn assert_structures_fit<T>(value: &T, signature: &Signature, num_variants: usize, fits: bool)
+where
+    T: Serialize,
+{
+    // The indexes of the variants, each with its padding, followed by the number.
+    let mut bytes = [1, 0, 0, 0, 0, 0, 0, 0].repeat(num_variants - 1);
+    bytes.extend([0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0]);
+
+    let ctxt = Context::new(LE, 0);
+    let encoded = to_bytes_for_signature(ctxt, signature, value);
+
+    if fits {
+        assert_eq!(encoded.unwrap().bytes(), bytes);
+    } else {
+        let error = Error::MaxDepthExceeded(MaxDepthExceeded::Structure);
+        assert_eq!(encoded.unwrap_err(), error);
+    }
 }
 
 /// Empty bytes, in `structures` single-field tuples, in `dicts` single-entry maps of the key `k`,
