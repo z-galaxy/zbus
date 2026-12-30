@@ -498,93 +498,34 @@ impl Eq for Signature {}
 
 impl PartialEq<&str> for Signature {
     fn eq(&self, other: &&str) -> bool {
-        match self {
-            Signature::Unit => other.is_empty(),
-            Self::Bool => *other == "b",
-            Self::U8 => *other == "y",
-            Self::I16 => *other == "n",
-            Self::U16 => *other == "q",
-            Self::I32 => *other == "i",
-            Self::U32 => *other == "u",
-            Self::I64 => *other == "x",
-            Self::U64 => *other == "t",
-            Self::F64 => *other == "d",
-            Self::Str => *other == "s",
-            Self::Signature => *other == "g",
-            Self::ObjectPath => *other == "o",
-            Self::Variant => *other == "v",
-            #[cfg(unix)]
-            Self::Fd => *other == "h",
-            Self::Array(child) => {
-                if other.len() < 2 || !other.starts_with('a') {
-                    return false;
-                }
+        let len = self.string_len();
+        let outer_parens = match self {
+            // The string can leave out the outer parentheses of a structure.
+            Signature::Structure(fields) if !fields.is_empty() && other.len() + 2 == len => false,
+            _ if other.len() == len => true,
+            _ => return false,
+        };
 
-                child.eq(&other[1..])
-            }
-            Self::Dict { key, value } => {
-                if other.len() < 4 || !other.starts_with("a{") || !other.ends_with('}') {
-                    return false;
-                }
-
-                let (key_str, value_str) = other[2..other.len() - 1].split_at(1);
-
-                key.eq(key_str) && value.eq(value_str)
-            }
-            Self::Structure(fields) => {
-                let string_len = self.string_len();
-                // self.string_len() will always take `()` into account so it can't be a smaller
-                // number than `other.len()`.
-                if string_len < other.len()
-                    // Their length is either equal (i-e `other` has outer `()`) or `other` has no
-                    // outer `()`.
-                    || (string_len != other.len() && string_len != other.len() + 2)
-                {
-                    return false;
-                }
-
-                let fields_str = if string_len == other.len() {
-                    &other[1..other.len() - 1]
-                } else {
-                    // No outer `()`.
-                    if other.is_empty() {
-                        return false;
-                    }
-
-                    other
-                };
-
-                let mut start = 0;
-                for field in fields.iter() {
-                    let len = field.string_len();
-                    let end = start + len;
-                    if end > fields_str.len() {
-                        return false;
-                    }
-                    if !field.eq(&fields_str[start..end]) {
-                        return false;
-                    }
-
-                    start += len;
-                }
-
-                true
-            }
-            #[cfg(feature = "gvariant")]
-            Self::Maybe(child) => {
-                if other.len() < 2 || !other.starts_with('m') {
-                    return false;
-                }
-
-                child.eq(&other[1..])
-            }
-        }
+        // As the lengths are the same, nothing is left of `other` if all writes succeed.
+        self.write_as_string(&mut Expected(other), outer_parens)
+            .is_ok()
     }
 }
 
 impl PartialEq<str> for Signature {
     fn eq(&self, other: &str) -> bool {
         self.eq(&other)
+    }
+}
+
+/// The rest of a string that's expected to be written. Writing anything else is an error.
+struct Expected<'s>(&'s str);
+
+impl fmt::Write for Expected<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0 = self.0.strip_prefix(s).ok_or(fmt::Error)?;
+
+        Ok(())
     }
 }
 
@@ -597,22 +538,6 @@ impl PartialOrd for Signature {
 impl Ord for Signature {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         match (self, other) {
-            (Signature::Unit, Signature::Unit)
-            | (Signature::U8, Signature::U8)
-            | (Signature::Bool, Signature::Bool)
-            | (Signature::I16, Signature::I16)
-            | (Signature::U16, Signature::U16)
-            | (Signature::I32, Signature::I32)
-            | (Signature::U32, Signature::U32)
-            | (Signature::I64, Signature::I64)
-            | (Signature::U64, Signature::U64)
-            | (Signature::F64, Signature::F64)
-            | (Signature::Str, Signature::Str)
-            | (Signature::Signature, Signature::Signature)
-            | (Signature::ObjectPath, Signature::ObjectPath)
-            | (Signature::Variant, Signature::Variant) => std::cmp::Ordering::Equal,
-            #[cfg(unix)]
-            (Signature::Fd, Signature::Fd) => std::cmp::Ordering::Equal,
             (Signature::Array(a), Signature::Array(b)) => a.cmp(b),
             (
                 Signature::Dict {
@@ -630,7 +555,8 @@ impl Ord for Signature {
             (Signature::Structure(a), Signature::Structure(b)) => a.iter().cmp(b.iter()),
             #[cfg(feature = "gvariant")]
             (Signature::Maybe(a), Signature::Maybe(b)) => a.cmp(b),
-            (_, _) => std::cmp::Ordering::Equal,
+            // Either different types, or the same basic one.
+            _ => self.type_index().cmp(&other.type_index()),
         }
     }
 }
@@ -673,41 +599,46 @@ impl serde::de::Visitor<'_> for SignatureVisitor {
 
 impl Hash for Signature {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.type_index().hash(state);
         match self {
-            Signature::Unit => 0.hash(state),
-            Signature::U8 => 1.hash(state),
-            Signature::Bool => 2.hash(state),
-            Signature::I16 => 3.hash(state),
-            Signature::U16 => 4.hash(state),
-            Signature::I32 => 5.hash(state),
-            Signature::U32 => 6.hash(state),
-            Signature::I64 => 7.hash(state),
-            Signature::U64 => 8.hash(state),
-            Signature::F64 => 9.hash(state),
-            Signature::Str => 10.hash(state),
-            Signature::Signature => 11.hash(state),
-            Signature::ObjectPath => 12.hash(state),
-            Signature::Variant => 13.hash(state),
-            #[cfg(unix)]
-            Signature::Fd => 14.hash(state),
-            Signature::Array(child) => {
-                15.hash(state);
-                child.hash(state);
-            }
+            Signature::Array(child) => child.hash(state),
             Signature::Dict { key, value } => {
-                16.hash(state);
                 key.hash(state);
                 value.hash(state);
             }
-            Signature::Structure(fields) => {
-                17.hash(state);
-                fields.iter().for_each(|f| f.hash(state));
-            }
+            Signature::Structure(fields) => fields.iter().for_each(|f| f.hash(state)),
             #[cfg(feature = "gvariant")]
-            Signature::Maybe(child) => {
-                18.hash(state);
-                child.hash(state);
-            }
+            Signature::Maybe(child) => child.hash(state),
+            _ => (),
+        }
+    }
+}
+
+impl Signature {
+    /// The position of the type among all types, whatever its children are.
+    fn type_index(&self) -> u8 {
+        match self {
+            Signature::Unit => 0,
+            Signature::U8 => 1,
+            Signature::Bool => 2,
+            Signature::I16 => 3,
+            Signature::U16 => 4,
+            Signature::I32 => 5,
+            Signature::U32 => 6,
+            Signature::I64 => 7,
+            Signature::U64 => 8,
+            Signature::F64 => 9,
+            Signature::Str => 10,
+            Signature::Signature => 11,
+            Signature::ObjectPath => 12,
+            Signature::Variant => 13,
+            #[cfg(unix)]
+            Signature::Fd => 14,
+            Signature::Array(_) => 15,
+            Signature::Dict { .. } => 16,
+            Signature::Structure(_) => 17,
+            #[cfg(feature = "gvariant")]
+            Signature::Maybe(_) => 18,
         }
     }
 }

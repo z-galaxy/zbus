@@ -218,6 +218,19 @@ fn recursion_limits() {
     assert!(validate(format!("{}i", "a".repeat(32)).as_bytes()).is_ok());
     assert!(validate(format!("{}i", "a".repeat(33)).as_bytes()).is_err());
 
+    // A maybe only counts toward the total depth, whose limit is 64, as in zgvariant.
+    #[cfg(feature = "gvariant")]
+    {
+        let deep_maybes = format!("{}i", "m".repeat(200_000));
+        assert!(Signature::from_str(&deep_maybes).is_err());
+        assert!(validate(deep_maybes.as_bytes()).is_err());
+
+        assert!(validate(format!("{}i", "m".repeat(64)).as_bytes()).is_ok());
+        assert!(validate(format!("{}i", "m".repeat(65)).as_bytes()).is_err());
+        assert!(validate(format!("{}i", "am".repeat(32)).as_bytes()).is_ok());
+        assert!(validate(format!("{}mi", "am".repeat(32)).as_bytes()).is_err());
+    }
+
     // A long but shallow signature (many fields, little nesting) is fine — there is no length
     // limit, so a wide struct or a top-level run of many types is accepted.
     assert!(validate("i".repeat(1000).as_bytes()).is_ok());
@@ -277,6 +290,87 @@ fn hash() {
     );
 }
 
+/// Check that a signature only equals its own string, which can leave out the outer parentheses of
+/// a structure.
+#[test]
+fn compare_with_strings() {
+    let signature = Signature::from_str("(ia(ys)a{sv})").unwrap();
+    assert_eq!(signature, "(ia(ys)a{sv})");
+    assert_eq!(signature, "ia(ys)a{sv}");
+
+    // Reject misplaced or missing delimiters.
+    for string in [
+        "(ia(ys)a{sv}x",
+        "xia(ys)a{sv})",
+        "iaxysxa{sv}",
+        "ia(ys)axsvx",
+        "(iaysa{sv})",
+        "iaysa{sv}",
+    ] {
+        assert_ne!(signature, string);
+    }
+    assert_ne!(Signature::from_str("a(ii)").unwrap(), "aii");
+
+    // The parentheses are all there is of an empty structure.
+    assert_eq!(Signature::structure([]), "()");
+    assert_ne!(Signature::structure([]), "");
+
+    // Characters of more than one byte.
+    for (signature, string) in [
+        ("a{sv}", "a{é}"),
+        ("(i)", "é)"),
+        ("(ii)", "é"),
+        ("as", "aé"),
+    ] {
+        assert_ne!(Signature::from_str(signature).unwrap(), string);
+    }
+}
+
+/// Check that signatures are ordered by their types and then by those of their children, and that
+/// only equal ones compare as equal.
+#[test]
+fn order() {
+    let strings = [
+        "",
+        "y",
+        "b",
+        "n",
+        "q",
+        "i",
+        "u",
+        "x",
+        "t",
+        "d",
+        "s",
+        "g",
+        "o",
+        "v",
+        #[cfg(unix)]
+        "h",
+        "ay",
+        "as",
+        "aay",
+        "a{ss}",
+        "a{sv}",
+        "a{gy}",
+        "(y)",
+        "(yy)",
+        "(ys)",
+        "(s)",
+        "(ay)",
+        #[cfg(feature = "gvariant")]
+        "my",
+        #[cfg(feature = "gvariant")]
+        "ms",
+    ];
+    let signatures = strings.map(|string| Signature::from_str(string).unwrap());
+    for (i, a) in signatures.iter().enumerate() {
+        for (j, b) in signatures.iter().enumerate() {
+            assert_eq!(a.cmp(b), i.cmp(&j), "`{a}` and `{b}`");
+        }
+    }
+}
+
 fn test_hash(signature1: &Signature, signature2: &Signature) {
     assert_eq!(signature1, signature2);
 
@@ -291,8 +385,9 @@ fn test_hash(signature1: &Signature, signature2: &Signature) {
     assert_eq!(hash1, hash2);
 }
 
-/// Check that the parser accepts and rejects exactly the strings that the one it replaced did, and
-/// makes equal signatures of them, on strings of all the shapes that [`for_each_string`] makes.
+/// Check that the parser accepts and rejects exactly the strings that the one in [`reference`]
+/// does, and makes equal signatures of them, on strings of all the shapes that [`for_each_string`]
+/// makes.
 #[test]
 fn same_as_reference() {
     for_each_string(|string| {
@@ -397,10 +492,13 @@ where
 /// of 32 arrays, and with each prefix of them.
 ///
 /// There are arrays, structs, dicts (whose value is one array deeper, as is their key, which is
-/// rejected for being a container), maybes (which are not limited), and mixes of them, as the
-/// structs and the arrays are counted separately: 32 of each, nested together, are accepted. Each
-/// is also made the second of two types, to check that the types of the top level of a signature,
-/// which are those of an implicit structure, are not counted as one.
+/// rejected for being a container), maybes, and mixes of them, as the structs and the arrays are
+/// counted separately: 32 of each, nested together, are accepted. Each is also made the second of
+/// two types, to check that the types of the top level of a signature, which are those of an
+/// implicit structure, are not counted as one.
+///
+/// A maybe only counts toward the limit of 64 containers of any kind, so there are signatures with
+/// maybes either side of that one too.
 fn for_each_nested<F>(check: &mut F)
 where
     F: FnMut(&[u8]),
@@ -433,6 +531,11 @@ where
             check_prefixes(format!("{structs}{arrays}i{closes}").as_bytes(), check);
         }
     }
+
+    for depth in 62..=66 {
+        check_prefixes(format!("{}i", "m".repeat(depth)).as_bytes(), check);
+        check_prefixes(format!("{}a(i)", "m".repeat(depth - 2)).as_bytes(), check);
+    }
 }
 
 /// Call `check` with long signatures: a run of 1000 types, a structure of the same run, and a
@@ -450,8 +553,8 @@ where
     check_prefixes(signature.as_bytes(), check);
 }
 
-/// The parser as it was, written with winnow's combinators, for the parser, which is written for
-/// speed, to be checked against.
+/// The previous parser, written with winnow's combinators, with the limit on the total depth added.
+/// The current one, which is written for speed, is checked against it.
 mod reference {
     use super::super::{Error, Signature};
 
@@ -472,20 +575,20 @@ mod reference {
         // `many1` allocates so we only want to use it when `check_only == false`
         type ManyError = winnow::error::ErrMode<()>;
 
-        // The maximum struct- and array-nesting depths a signature may use, matching the limits
-        // zbus enforces when (de)serializing (see its `wire::container_depths` module). This also
-        // bounds the recursion below, so a hostile signature string — e.g. tens of thousands of `(`
-        // — cannot exhaust the stack. `maybe` (gvariant) is deliberately not bounded, to stay no
-        // stricter than what the (de)serializer accepts.
+        // The maximum nesting depths a signature may use, matching the limits zbus and zgvariant
+        // enforce when (de)serializing (see their `container_depths` modules). This also bounds the
+        // recursion below, so a hostile signature string — e.g. tens of thousands of `(` — cannot
+        // exhaust the stack. A maybe only counts toward the total.
         const MAX_STRUCT_DEPTH: u8 = 32;
         const MAX_ARRAY_DEPTH: u8 = 32;
+        const MAX_TOTAL_DEPTH: u8 = 64;
 
-        /// The struct- and array-nesting depth at a point in a signature, used to bound the
-        /// recursion.
+        /// The nesting depth at a point in a signature, used to bound the recursion.
         #[derive(Debug, Default, Clone, Copy)]
         struct Depth {
             structure: u8,
             array: u8,
+            maybe: u8,
         }
 
         impl Depth {
@@ -499,9 +602,17 @@ mod reference {
                 self
             }
 
-            /// Whether either nesting limit has been exceeded.
+            #[cfg(feature = "gvariant")]
+            fn inc_maybe(mut self) -> Self {
+                self.maybe += 1;
+                self
+            }
+
+            /// Whether any of the nesting limits has been exceeded.
             fn exceeded(self) -> bool {
-                self.structure > MAX_STRUCT_DEPTH || self.array > MAX_ARRAY_DEPTH
+                self.structure > MAX_STRUCT_DEPTH
+                    || self.array > MAX_ARRAY_DEPTH
+                    || self.structure + self.array + self.maybe > MAX_TOTAL_DEPTH
             }
         }
 
@@ -626,11 +737,13 @@ mod reference {
                 b')',
             );
 
-            // `maybe` does not count toward the depth limits (see `Depth`), so its child is parsed
-            // at the same depth.
             #[cfg(feature = "gvariant")]
-            let maybe =
-                (b'm', move |s: &mut _| parse_signature(s, check_only, depth)).map(|(_, child)| {
+            let maybe_depth = depth.inc_maybe();
+            #[cfg(feature = "gvariant")]
+            let maybe = (b'm', move |s: &mut _| {
+                parse_signature(s, check_only, maybe_depth)
+            })
+                .map(|(_, child)| {
                     if check_only {
                         return Signature::Maybe(Signature::Unit.into());
                     }
