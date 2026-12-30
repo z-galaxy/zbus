@@ -5,7 +5,6 @@ use serde::{
 use std::{
     io::{Seek, Write},
     num::TryFromIntError,
-    str::{self, FromStr},
 };
 
 use crate::{
@@ -135,7 +134,7 @@ where
                 // A `g` or `v` value carries a signature; a maybe type in it is not valid D-Bus.
                 super::reject_maybe_in_signature_str(v.as_bytes())?;
                 if matches!(signature, Signature::Variant) {
-                    self.0.value_sign = Some(Signature::from_str(v)?);
+                    self.0.value_sign = Some(super::variant_signature(v.as_bytes())?);
                 }
                 self.0
                     .write_u8(self.0.ctxt.endian(), len)

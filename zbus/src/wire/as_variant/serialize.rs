@@ -7,6 +7,9 @@ use crate::wire::{Signature, Type};
 /// When the type of a value is well-known, you may avoid the cost and complexity of wrapping to a
 /// generic [`enum@crate::Variant`] and instead use this wrapper.
 ///
+/// A D-Bus variant can't hold a value whose signature is empty, such as `()`. Serializing one fails
+/// with [`Error::SignatureParse`](crate::Error::SignatureParse).
+///
 /// ```
 /// # use zbus::{as_variant::Serialize, wire::{LE, serialized::Context, to_bytes}};
 /// #

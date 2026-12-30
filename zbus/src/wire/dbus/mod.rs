@@ -10,7 +10,10 @@ pub(crate) use de::*;
 mod ser;
 pub use ser::*;
 
-use crate::{Error, Result, wire::Signature};
+use crate::{
+    Error, Result,
+    wire::signature::{self, Signature},
+};
 
 /// Reject a signature that carries a GVariant maybe type before it reaches the D-Bus codec.
 ///
@@ -37,6 +40,26 @@ pub(crate) fn reject_maybe_in_signature_str(bytes: &[u8]) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Parse the signature of the value in a variant.
+///
+/// The specification requires a single complete type. [`Signature::from_bytes`] is more lenient. It
+/// takes no type for the unit type, and several types for a structure.
+fn variant_signature(bytes: &[u8]) -> Result<Signature> {
+    let signature = Signature::from_bytes(bytes)?;
+    let is_single_type = match &signature {
+        Signature::Unit => false,
+        // The string form of a structure has parentheses. Several types in `bytes` have none
+        // around them.
+        Signature::Structure(_) => signature.string_len() == bytes.len(),
+        _ => true,
+    };
+    if !is_single_type {
+        return Err(Error::SignatureParse(signature::Error::InvalidSignature));
+    }
+
+    Ok(signature)
 }
 
 /// The error of finding a maybe type where a D-Bus type is expected.
