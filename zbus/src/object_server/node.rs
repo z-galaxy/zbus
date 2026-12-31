@@ -6,13 +6,9 @@ use std::{
 };
 
 use zbus_names::InterfaceName;
-use zvariant::{ObjectPath, OwnedObjectPath, OwnedValue};
+use zvariant::{ObjectPath, OwnedObjectPath};
 
-use crate::{
-    Connection, ObjectServer,
-    fdo::{self, Introspectable, ManagedObjects, ObjectManager, Peer, Properties},
-    object_server::SignalEmitter,
-};
+use crate::fdo::{Introspectable, ObjectManager, Peer, Properties};
 
 use super::{ArcInterface, Interface};
 
@@ -35,6 +31,15 @@ impl Node {
         assert!(node.add_interface(Properties));
 
         node
+    }
+
+    /// The interface named `name` at `path`.
+    pub(crate) fn interface_at(
+        &self,
+        path: &ObjectPath<'_>,
+        name: &InterfaceName<'_>,
+    ) -> Option<ArcInterface> {
+        self.get_child(path)?.interface_lock(name.as_ref())
     }
 
     // Get the child Node at path.
@@ -94,8 +99,11 @@ impl Node {
         self.interfaces.get(&interface_name).cloned()
     }
 
-    pub(super) fn remove_interface(&mut self, interface_name: &InterfaceName<'static>) -> bool {
-        self.interfaces.remove(interface_name).is_some()
+    pub(super) fn remove_interface(
+        &mut self,
+        interface_name: &InterfaceName<'static>,
+    ) -> Option<ArcInterface> {
+        self.interfaces.remove(interface_name)
     }
 
     /// Remove the node at `path` if it's no longer needed, along with any ancestors that are
@@ -179,7 +187,8 @@ impl Node {
         self.add_arc_interface(I::name(), ArcInterface::new(iface))
     }
 
-    async fn introspect_to_writer<W: Write + Send>(&self, writer: &mut W) {
+    /// The introspection XML of this node. It describes the child nodes too, recursively.
+    pub(crate) fn introspect(&self) -> Introspection {
         enum Fragment<'a> {
             /// Represent an unclosed node tree, could be further splitted into sub-`Fragment`s.
             Node {
@@ -191,6 +200,8 @@ impl Node {
             End { level: usize },
         }
 
+        let mut writer = String::with_capacity(1024);
+        let mut interfaces = Vec::new();
         let mut stack = Vec::new();
         stack.push(Fragment::Node {
             name: "",
@@ -235,11 +246,7 @@ impl Node {
                     }
 
                     for iface in node.interfaces.values() {
-                        iface
-                            .instance
-                            .read()
-                            .await
-                            .introspect_to_writer(writer, level + 2);
+                        interfaces.push((writer.len(), iface.clone(), level + 2));
                     }
                 }
                 Fragment::End { level } => {
@@ -247,60 +254,80 @@ impl Node {
                 }
             }
         }
+
+        Introspection {
+            nodes: writer,
+            interfaces,
+        }
     }
 
-    pub(crate) async fn introspect(&self) -> String {
-        let mut xml = String::with_capacity(1024);
+    /// The paths of the objects below this node.
+    pub(super) fn paths_below(&self) -> impl Iterator<Item = &OwnedObjectPath> {
+        let mut nodes: Vec<_> = self.children.values().collect();
 
-        self.introspect_to_writer(&mut xml).await;
+        std::iter::from_fn(move || {
+            let node = nodes.pop()?;
+            nodes.extend(node.children.values());
 
-        xml
+            Some(&node.path)
+        })
     }
 
-    pub(crate) async fn get_managed_objects(
-        &self,
-        object_server: &ObjectServer,
-        connection: &Connection,
-    ) -> fdo::Result<ManagedObjects> {
-        let mut managed_objects = ManagedObjects::new();
-
-        // Recursively get all properties of all interfaces of descendants.
+    /// The objects below this node, as an `ObjectManager` at this node reports them.
+    pub(super) fn objects_below(&self) -> Vec<ManagedObject> {
+        let mut objects = Vec::new();
         let mut node_list: Vec<_> = self.children.values().collect();
         while let Some(node) = node_list.pop() {
-            let mut interfaces = HashMap::new();
-            for iface_name in node
+            let interfaces = node
                 .interfaces
-                .keys()
+                .iter()
                 // The default interfaces and `ObjectManager` itself are not managed.
-                .filter(|n| !is_default_interface(n) && **n != ObjectManager::name())
-            {
-                let props = node
-                    .get_properties(object_server, connection, iface_name.clone())
-                    .await?;
-                interfaces.insert(iface_name.clone().into(), props);
-            }
-            managed_objects.insert(node.path.clone(), interfaces);
+                .filter(|(n, _)| !is_default_interface(n) && **n != ObjectManager::name())
+                .map(|(name, iface)| (name.clone(), iface.clone()))
+                .collect();
+            objects.push(ManagedObject {
+                path: node.path.clone(),
+                interfaces,
+            });
             node_list.extend(node.children.values());
         }
 
-        Ok(managed_objects)
+        objects
     }
+}
 
-    pub(super) async fn get_properties(
-        &self,
-        object_server: &ObjectServer,
-        connection: &Connection,
-        interface_name: InterfaceName<'_>,
-    ) -> fdo::Result<HashMap<String, OwnedValue>> {
-        let emitter = SignalEmitter::new(connection, self.path.clone())?;
-        self.interface_lock(interface_name)
-            .expect("Interface was added but not found")
-            .instance
-            .read()
-            .await
-            .get_all(object_server, connection, None, &emitter)
-            .await
+/// The introspection XML of an object, but for what its interfaces write.
+///
+/// An interface has to be locked to write its part. The object tree must not be locked by then.
+pub(crate) struct Introspection {
+    /// The XML of the nodes alone.
+    nodes: String,
+    /// The interfaces, each with where in `nodes` its part goes, and the indentation level of
+    /// that.
+    interfaces: Vec<(usize, ArcInterface, usize)>,
+}
+
+impl Introspection {
+    /// The whole XML. This locks the interfaces, one after the other.
+    pub(crate) async fn into_xml(self) -> String {
+        let mut xml = String::with_capacity(self.nodes.len());
+        let mut written = 0;
+        for (position, iface, level) in self.interfaces {
+            xml.push_str(&self.nodes[written..position]);
+            written = position;
+            let iface = iface.instance.read().await;
+            iface.introspect_to_writer(&mut xml, level);
+        }
+        xml.push_str(&self.nodes[written..]);
+
+        xml
     }
+}
+
+/// An object that an `ObjectManager` manages, with the interfaces that it reports about it.
+pub(super) struct ManagedObject {
+    pub path: OwnedObjectPath,
+    pub interfaces: Vec<(InterfaceName<'static>, ArcInterface)>,
 }
 
 /// Whether `name` is one of the default interfaces added to every node on creation.

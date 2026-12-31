@@ -145,6 +145,8 @@ pub trait Interface: Any + Send + Sync {
 #[derive(Clone)]
 pub(crate) struct ArcInterface {
     pub instance: Arc<RwLock<dyn Interface>>,
+    /// The type of the interface, kept here so that a lookup of it doesn't wait for its lock.
+    pub type_id: TypeId,
     pub spawn_tasks_for_methods: bool,
 }
 
@@ -156,8 +158,16 @@ impl ArcInterface {
         let spawn_tasks_for_methods = iface.spawn_tasks_for_methods();
         Self {
             instance: Arc::new(RwLock::new(iface)),
+            type_id: TypeId::of::<I>(),
             spawn_tasks_for_methods,
         }
+    }
+}
+
+/// Two are equal if they are of the same instance.
+impl PartialEq for ArcInterface {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.instance, &other.instance)
     }
 }
 

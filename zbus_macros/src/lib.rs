@@ -263,10 +263,11 @@ pub fn proxy(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///   signals on changes to the property:
 ///   * `emits_changed_signal` - specifies how property changes are signaled. Valid values are those
 ///     documented in [DBus specifications][dbus_emits_changed_signal]:
-///     * `"true"` - (default) the change signal is always emitted when the property's setter is
-///       called. The value of the property is included in the signal.
-///     * `"invalidates"` - the change signal is emitted, but the value is not included in the
-///       signal.
+///     * `"true"` - (default) the change signal is emitted when the property's setter succeeds,
+///       unless the interface was unregistered or replaced meanwhile. The value of the property is
+///       included in the signal.
+///     * `"invalidates"` - the change signal is emitted in the same cases, but the value is not
+///       included in it.
 ///     * `"const"` - the property never changes, thus no signal is ever emitted for it.
 ///     * `"false"` - the change signal is not emitted if the property changes. If a property is
 ///       write-only, the change signal will not be emitted in this interface.
@@ -301,12 +302,12 @@ pub fn proxy(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// method emits the "PropertiesChanged" signal for the associated property. The setter (if it
 /// exists) will automatically call this method. For instance, a property setter named `set_foo`
 /// will be called to set the property "Foo", and will emit the "PropertiesChanged" signal with the
-/// new value for "Foo". Other changes to the "Foo" property can be signaled manually with the
-/// generated `foo_changed` method. In addition, a `<property_name_in_snake_case>_invalidated`
-/// method is also generated that much like `_changed` method, emits a "PropertyChanged" signal
-/// but does not send over the new value of the property along with it. It is usually best to avoid
-/// using this since it will force all interested peers to fetch the new value and hence result in
-/// excess traffic on the bus.
+/// new value for "Foo", unless the interface was unregistered or replaced meanwhile. Other changes
+/// to the "Foo" property can be signaled manually with the generated `foo_changed` method. In
+/// addition, a `<property_name_in_snake_case>_invalidated` method is also generated that much like
+/// `_changed` method, emits a "PropertyChanged" signal but does not send over the new value of the
+/// property along with it. It is usually best to avoid using this since it will force all
+/// interested peers to fetch the new value and hence result in excess traffic on the bus.
 ///
 /// The method arguments support the following `zbus` attributes:
 ///

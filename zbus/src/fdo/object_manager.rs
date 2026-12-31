@@ -7,8 +7,13 @@ use std::{borrow::Cow, collections::HashMap};
 use zbus_names::{InterfaceName, OwnedInterfaceName};
 use zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
-use super::{Error, Result};
-use crate::{Connection, ObjectServer, interface, message::Header, object_server::SignalEmitter};
+use super::Result;
+use crate::{
+    Connection, ObjectServer, interface,
+    message::Header,
+    object_server::{ManagedObjectsReply, SignalEmitter},
+    proxy,
+};
 
 /// The type returned by the [`ObjectManagerProxy::get_managed_objects`] method.
 pub type ManagedObjects =
@@ -27,9 +32,13 @@ pub type ManagedObjects =
 /// under the `path` it's added at. You can use this fact to minimize the signal emissions by
 /// populating the entire (sub)tree under `path` before registering an object manager.
 ///
-/// Because registering it reads the properties of every object under `path`, adding an
-/// `ObjectManager` at an ancestor of an interface from within that interface's own `&mut self`
-/// method will deadlock. See [`ObjectServer::at`](crate::ObjectServer::at) for details.
+/// Both that signal and the reply to `GetManagedObjects` contain the properties of the objects. If
+/// a property keeps changing while it's being read, they can lack it. If objects keep being added
+/// meanwhile, the reply can lack the properties of the newest ones. A client can then get these
+/// with the `Get` method of the [`Properties`](super::Properties) interface.
+///
+/// An interface can deadlock if it adds an `ObjectManager` itself. See
+/// [`ObjectServer::at`](crate::ObjectServer::at) for when it does.
 ///
 /// [om]: https://dbus.freedesktop.org/doc/dbus-specification.html#standard-interfaces-objectmanager
 #[derive(Debug, Clone)]
@@ -37,8 +46,7 @@ pub struct ObjectManager;
 
 #[interface(
     name = "org.freedesktop.DBus.ObjectManager",
-    introspection_docs = false,
-    proxy(visibility = "pub")
+    introspection_docs = false
 )]
 impl ObjectManager {
     /// The return value of this method is a dict whose keys are object paths. All returned object
@@ -54,14 +62,10 @@ impl ObjectManager {
         #[zbus(object_server)] server: &ObjectServer,
         #[zbus(connection)] connection: &Connection,
         #[zbus(header)] header: Header<'_>,
-    ) -> Result<ManagedObjects> {
+    ) -> Result<ManagedObjectsReply> {
         let path = header.path().ok_or(crate::Error::MissingField)?;
-        let root = server.root().read().await;
-        let node = root
-            .get_child(path)
-            .ok_or_else(|| Error::UnknownObject(format!("Unknown object '{path}'")))?;
 
-        node.get_managed_objects(server, connection).await
+        server.managed_objects(path, connection).await
     }
 
     /// This signal is emitted when either a new object is added or when an existing object gains
@@ -79,6 +83,39 @@ impl ObjectManager {
     #[zbus(signal)]
     pub async fn interfaces_removed(
         emitter: &SignalEmitter<'_>,
+        object_path: ObjectPath<'_>,
+        interfaces: Cow<'_, [InterfaceName<'_>]>,
+    ) -> zbus::Result<()>;
+}
+
+/// Proxy for the `org.freedesktop.DBus.ObjectManager` interface.
+#[proxy(interface = "org.freedesktop.DBus.ObjectManager")]
+pub trait ObjectManager {
+    /// The return value of this method is a dict whose keys are object paths. All returned object
+    /// paths are children of the object path implementing this interface, i.e. their object paths
+    /// start with the ObjectManager's object path plus '/'.
+    ///
+    /// Each value is a dict whose keys are interfaces names. Each value in this inner dict is the
+    /// same dict that would be returned by the org.freedesktop.DBus.Properties.GetAll() method for
+    /// that combination of object path and interface. If an interface has no properties, the empty
+    /// dict is returned.
+    fn get_managed_objects(&self) -> Result<ManagedObjects>;
+
+    /// This signal is emitted when either a new object is added or when an existing object gains
+    /// one or more interfaces. The `interfaces_and_properties` argument contains a map with the
+    /// interfaces and properties (if any) that have been added to the given object path.
+    #[zbus(signal)]
+    fn interfaces_added(
+        &self,
+        object_path: ObjectPath<'_>,
+        interfaces_and_properties: HashMap<InterfaceName<'_>, HashMap<&str, Value<'_>>>,
+    ) -> zbus::Result<()>;
+
+    /// This signal is emitted whenever an object is removed or it loses one or more interfaces.
+    /// The `interfaces` parameters contains a list of the interfaces that were removed.
+    #[zbus(signal)]
+    fn interfaces_removed(
+        &self,
         object_path: ObjectPath<'_>,
         interfaces: Cow<'_, [InterfaceName<'_>]>,
     ) -> zbus::Result<()>;
