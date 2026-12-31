@@ -79,19 +79,13 @@ fn parse_unique_name(bytes: &[u8]) -> Result<(), ()> {
     // * Must contain at least one `.`.
     // * Each element must be 1 character (so name must be minimum 4 characters long).
     // * <= 255 characters.
+    check_len(bytes)?;
     let peer_name = (b':', (separated(2.., unique_element, b'.'))).map(|_: (_, ())| ());
     let bus_name = b"org.freedesktop.DBus".map(|_| ());
     // The name of a peer is by far the likeliest, so it's tried first.
     let mut unique_name = alt((peer_name, bus_name));
 
-    unique_name.parse(bytes).map_err(|_| ()).and_then(|_: ()| {
-        // Least likely scenario so we check this last.
-        if bytes.len() > MAX_LEN {
-            return Err(());
-        }
-
-        Ok(())
-    })
+    unique_name.parse(bytes).map_err(|_| ())
 }
 
 fn parse_well_known_name(bytes: &[u8]) -> Result<(), ()> {
@@ -104,19 +98,10 @@ fn parse_well_known_name(bytes: &[u8]) -> Result<(), ()> {
     //  * not begin with a digit.
     //  * be 1 character (so name must be minimum 3 characters long).
     // * <= 255 characters.
+    check_len(bytes)?;
     let mut well_known_name = separated(2.., well_known_element, b'.');
 
-    well_known_name
-        .parse(bytes)
-        .map_err(|_| ())
-        .and_then(|_: ()| {
-            // Least likely scenario so we check this last.
-            if bytes.len() > MAX_LEN {
-                return Err(());
-            }
-
-            Ok(())
-        })
+    well_known_name.parse(bytes).map_err(|_| ())
 }
 
 fn parse_interface_name(bytes: &[u8]) -> Result<(), ()> {
@@ -131,19 +116,10 @@ fn parse_interface_name(bytes: &[u8]) -> Result<(), ()> {
     // * <= 255 characters.
     //
     // Note: A `-` not allowed, which is why we can't use the same parser as for `WellKnownName`.
+    check_len(bytes)?;
     let mut interface_name = separated(2.., interface_element, b'.');
 
-    interface_name
-        .parse(bytes)
-        .map_err(|_| ())
-        .and_then(|_: ()| {
-            // Least likely scenario so we check this last.
-            if bytes.len() > MAX_LEN {
-                return Err(());
-            }
-
-            Ok(())
-        })
+    interface_name.parse(bytes).map_err(|_| ())
 }
 
 fn parse_member_name(bytes: &[u8]) -> Result<(), ()> {
@@ -153,19 +129,22 @@ fn parse_member_name(bytes: &[u8]) -> Result<(), ()> {
     // * Must not begin with a digit.
     // * Must contain at least 1 character.
     // * <= 255 characters.
+    check_len(bytes)?;
     let first_element_char = one_of(|byte: u8| byte.is_alpha() || byte == b'_');
     let subsequent_element_chars =
         take_while::<_, _, ()>(0.., |byte: u8| byte.is_alphanum() || byte == b'_');
     let mut member_name = (first_element_char, subsequent_element_chars);
 
-    member_name.parse(bytes).map_err(|_| ()).and_then(|_| {
-        // Least likely scenario so we check this last.
-        if bytes.len() > MAX_LEN {
-            return Err(());
-        }
+    member_name.parse(bytes).map(|_| ()).map_err(|_| ())
+}
 
-        Ok(())
-    })
+/// Reject inputs longer than 255 bytes before parsing so the parser never scans an oversized name.
+fn check_len(bytes: &[u8]) -> Result<(), ()> {
+    if bytes.len() > MAX_LEN {
+        return Err(());
+    }
+
+    Ok(())
 }
 
 // Each element of a name is parsed by a function of its own, which builds the parser of the
