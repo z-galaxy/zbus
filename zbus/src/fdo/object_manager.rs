@@ -38,9 +38,10 @@ pub type ManagedObjects =
 /// under the `path` it's added at. You can use this fact to minimize the signal emissions by
 /// populating the entire (sub)tree under `path` before registering an object manager.
 ///
-/// The reply to `GetManagedObjects` contains the properties of the objects. If a property keeps
-/// changing while it's being read, the reply can lack it. A client can then get it with the `Get`
-/// method of the [`Properties`](super::Properties) interface.
+/// Both that signal and the reply to `GetManagedObjects` contain the properties of the objects. If
+/// a property keeps changing while it's being read, they can lack it. If objects keep being added
+/// meanwhile, the reply can lack the properties of the newest ones. A client can then get these
+/// with the `Get` method of the [`Properties`](super::Properties) interface.
 ///
 /// Because registering it reads the properties of every object under `path`, adding an
 /// `ObjectManager` at an ancestor of an interface from within that interface's own `&mut self`

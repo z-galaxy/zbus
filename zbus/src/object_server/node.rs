@@ -6,11 +6,7 @@ use std::{
 };
 
 #[cfg(feature = "object-manager")]
-use crate::{
-    Connection, ObjectServer, OwnedVariant,
-    fdo::{self, ManagedObjects, ObjectManager},
-    object_server::SignalEmitter,
-};
+use crate::fdo::ObjectManager;
 use crate::{
     ObjectPath, OwnedObjectPath,
     fdo::{Introspectable, Peer, Properties},
@@ -46,6 +42,9 @@ pub(super) enum ManagerSignal {
         manager: OwnedObjectPath,
         path: OwnedObjectPath,
         interfaces: Vec<(InterfaceName<'static>, ArcInterface)>,
+        /// Whether the interfaces are new. A new `ObjectManager` reports those that were there
+        /// before it.
+        are_new: bool,
     },
     /// `InterfacesRemoved`.
     Removed {
@@ -190,7 +189,8 @@ impl Node {
     /// created for it, as do the nodes created on the way to it. A fallback also serves the
     /// objects below `path` that neither a closer fallback nor an interface of their own of the
     /// same name serves. `manager` is the path of the closest node above `path` that serves an
-    /// `ObjectManager`.
+    /// `ObjectManager`. If the interface is itself an `ObjectManager`, it announces every object
+    /// below `path`.
     #[cfg(feature = "object-manager")]
     pub(super) fn added_signals(
         &self,
@@ -234,6 +234,15 @@ impl Node {
                     vec![(name, iface)],
                 ));
             });
+        }
+        if *name == ObjectManager::name() {
+            let objects = node.objects_below(fallbacks).into_iter();
+            signals.extend(objects.map(|object| ManagerSignal::Added {
+                manager: node.path.clone(),
+                path: object.path,
+                interfaces: object.interfaces,
+                are_new: false,
+            }));
         }
 
         signals
@@ -650,28 +659,6 @@ impl Node {
         false
     }
 
-    /// The objects below this node, with the interfaces that they report to an `ObjectManager`
-    /// and their properties, `fallbacks` being the fallbacks that this node inherits.
-    #[cfg(feature = "object-manager")]
-    pub(crate) async fn get_managed_objects(
-        &self,
-        fallbacks: Fallbacks<'_>,
-        object_server: &ObjectServer,
-        connection: &Connection,
-    ) -> fdo::Result<ManagedObjects> {
-        let mut managed_objects = ManagedObjects::new();
-        for ManagedObject { path, interfaces } in self.objects_below(fallbacks) {
-            let mut managed_interfaces = HashMap::new();
-            for (name, iface) in interfaces {
-                let props = properties(&iface, &path, object_server, connection).await?;
-                managed_interfaces.insert(name.into(), props);
-            }
-            managed_objects.insert(path, managed_interfaces);
-        }
-
-        Ok(managed_objects)
-    }
-
     /// The objects below this node, `fallbacks` being the fallbacks that this node inherits.
     #[cfg(feature = "object-manager")]
     fn objects_below(&self, fallbacks: Fallbacks<'_>) -> Vec<ManagedObject> {
@@ -749,6 +736,7 @@ impl ManagerSignal {
                 .into_iter()
                 .map(|(name, iface)| (name.clone(), iface.clone()))
                 .collect(),
+            are_new: true,
         })
     }
 
@@ -814,23 +802,6 @@ impl<'a> Inheritance<'a> {
     fn get(&self, index: usize) -> &Fallbacks<'a> {
         &self.sets[index]
     }
-}
-
-/// The properties of `iface` for the object at `path`.
-#[cfg(feature = "object-manager")]
-pub(super) async fn properties(
-    iface: &ArcInterface,
-    path: &ObjectPath<'_>,
-    object_server: &ObjectServer,
-    connection: &Connection,
-) -> fdo::Result<HashMap<String, OwnedVariant>> {
-    let emitter = SignalEmitter::new(connection, path.clone())?;
-    iface
-        .instance
-        .read()
-        .await
-        .get_all(object_server, connection, None, &emitter)
-        .await
 }
 
 /// Whether `name` is one of the default interfaces added to every node on creation.
@@ -1219,6 +1190,7 @@ mod tests {
                         manager,
                         path,
                         interfaces,
+                        ..
                     } => (
                         true,
                         manager,

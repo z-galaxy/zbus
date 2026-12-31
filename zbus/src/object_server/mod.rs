@@ -14,7 +14,7 @@ use crate::{
     log::{Instrument, debug, trace, trace_span},
     message::{Flags, Header, Message},
     names::InterfaceName,
-    runtime::locks::RwLock,
+    runtime::locks::{RwLock, RwLockWriteGuard},
 };
 #[cfg(feature = "object-manager")]
 use crate::{Variant, fdo::ObjectManager, runtime::locks};
@@ -44,7 +44,7 @@ pub(crate) use calls::{Calls, CallsSlot, UnderWay};
 
 mod node;
 #[cfg(feature = "object-manager")]
-use node::ManagerSignal;
+use node::{ManagedObject, ManagerSignal};
 pub(crate) use node::{Node, Unknown};
 
 #[cfg(feature = "object-manager")]
@@ -55,7 +55,7 @@ pub(crate) use managed_objects::ManagedObjectsReply;
 #[cfg(feature = "object-manager")]
 mod records;
 #[cfg(feature = "object-manager")]
-use records::Records;
+use records::{Records, Scope};
 
 /// An object server, holding server-side D-Bus objects & interfaces.
 ///
@@ -335,7 +335,7 @@ impl ObjectServer {
         }
         let added = node.add_arc_interface(name.clone(), make());
         debug_assert!(added);
-        self.interfaces_added(&connection, &root, path, name, existing_depth, manager_path)
+        self.interfaces_added(&connection, root, path, name, existing_depth, manager_path)
             .await?;
 
         Ok(true)
@@ -388,7 +388,7 @@ impl ObjectServer {
         let pruned = root.remove_node(&path);
         self.interfaces_removed(
             &connection,
-            &root,
+            root,
             path,
             (&interface_name, &removed),
             &pruned,
@@ -402,61 +402,28 @@ impl ObjectServer {
     /// Emit the signals of the `ObjectManager`s for the interface `name` just registered at
     /// `path`, `existing_depth` being the [`Node::existing_depth`] of `path` beforehand.
     ///
-    /// The signals about `path` and the nodes created on the way to it go out from
-    /// `manager_path`, the closest ancestor serving an `ObjectManager`, if there is one (see
-    /// [`Node::added_signals`]). When the interface is itself an `ObjectManager`, every object
-    /// under `path` is announced from `path` as well.
+    /// `manager_path` is the closest ancestor of `path` serving an `ObjectManager`, if there is
+    /// one (see [`Node::added_signals`]).
     #[cfg(feature = "object-manager")]
     async fn interfaces_added(
         &self,
         connection: &Connection,
-        root: &Node,
+        root: RwLockWriteGuard<'_, Node>,
         path: ObjectPath<'_>,
         name: InterfaceName<'static>,
         existing_depth: usize,
         manager_path: Option<OwnedObjectPath>,
     ) -> Result<()> {
-        if name == ObjectManager::name() {
-            // Just added an object manager. Need to signal all managed objects under it.
-            let (node, fallbacks) = root.with_fallbacks(&path);
-            let node = node.expect("the object manager was registered at an existing node");
-            let emitter = SignalEmitter::new(connection, path.clone())?;
-            let objects = node
-                .get_managed_objects(fallbacks, self, connection)
-                .await?;
-            for (path, owned_interfaces) in objects {
-                let interfaces = owned_interfaces
-                    .iter()
-                    .map(|(i, props)| {
-                        let props = props
-                            .iter()
-                            .map(|(k, v)| Ok((k.as_str(), Variant::try_from(v)?)))
-                            .collect::<Result<_>>();
-                        Ok((i.into(), props?))
-                    })
-                    .collect::<Result<_>>()?;
-                let _turn = self.turn().await;
-                let record_signal = |is_sent: bool| {
-                    for (name, properties) in &owned_interfaces {
-                        let properties = is_sent.then_some(properties);
-                        self.records.interface_reported(&path, name, properties);
-                    }
-                };
-                record_signal(false);
-                ObjectManager::interfaces_added(&emitter, path.as_ref(), interfaces).await?;
-                record_signal(true);
-            }
-        }
         let signals = root.added_signals(&path, &name, existing_depth, manager_path.as_ref());
 
-        self.emit_manager_signals(connection, signals).await
+        self.emit_manager_signals(connection, root, signals).await
     }
 
     #[cfg(not(feature = "object-manager"))]
     async fn interfaces_added(
         &self,
         _connection: &Connection,
-        _root: &Node,
+        _root: RwLockWriteGuard<'_, Node>,
         _path: ObjectPath<'_>,
         _name: InterfaceName<'static>,
         _existing_depth: usize,
@@ -474,7 +441,7 @@ impl ObjectServer {
     async fn interfaces_removed(
         &self,
         connection: &Connection,
-        root: &Node,
+        root: RwLockWriteGuard<'_, Node>,
         path: ObjectPath<'_>,
         (name, removed): (&InterfaceName<'static>, &ArcInterface),
         pruned: &[OwnedObjectPath],
@@ -482,14 +449,14 @@ impl ObjectServer {
     ) -> Result<()> {
         let signals = root.removed_signals(&path, name, removed, pruned, manager_path.as_ref());
 
-        self.emit_manager_signals(connection, signals).await
+        self.emit_manager_signals(connection, root, signals).await
     }
 
     #[cfg(not(feature = "object-manager"))]
     async fn interfaces_removed(
         &self,
         _connection: &Connection,
-        _root: &Node,
+        _root: RwLockWriteGuard<'_, Node>,
         _path: ObjectPath<'_>,
         _removed: (&InterfaceName<'static>, &ArcInterface),
         _pruned: &[OwnedObjectPath],
@@ -499,77 +466,132 @@ impl ObjectServer {
     }
 
     /// Emit `signals` from the `ObjectManager`s that they are for.
+    ///
+    /// `root` is the object tree, locked since the change that the signals are about. The
+    /// `InterfacesRemoved` signals are sent before the tree is unlocked. So they precede the
+    /// signals about any later change. The `InterfacesAdded` signals are sent afterwards. They have
+    /// to wait for interfaces.
     #[cfg(feature = "object-manager")]
     async fn emit_manager_signals(
         &self,
         connection: &Connection,
+        root: RwLockWriteGuard<'_, Node>,
         signals: Vec<ManagerSignal>,
     ) -> Result<()> {
-        // The interfaces are there or gone, even if sending a signal fails or is cancelled.
-        for signal in &signals {
-            match signal {
-                ManagerSignal::Added {
-                    path, interfaces, ..
-                } => {
-                    for (name, _) in interfaces {
-                        self.records.interface_added(path, name);
-                    }
-                }
-                ManagerSignal::Removed {
-                    path, interfaces, ..
-                } => {
-                    for name in interfaces {
-                        self.records.interface_removed(path, name);
-                    }
-                }
-            }
-        }
+        let mut added = Vec::new();
+        let mut removed = Vec::new();
         for signal in signals {
             match signal {
                 ManagerSignal::Added {
                     manager,
                     path,
                     interfaces,
+                    are_new,
                 } => {
-                    let mut owned_interfaces = Vec::with_capacity(interfaces.len());
-                    for (name, iface) in interfaces {
-                        let props = node::properties(&iface, &path, self, connection).await?;
-                        owned_interfaces.push((name, props));
-                    }
-                    let interfaces = owned_interfaces
-                        .iter()
-                        .map(|(name, props)| {
-                            let props = props
-                                .iter()
-                                .map(|(k, v)| Ok((k.as_str(), Variant::try_from(v)?)))
-                                .collect::<Result<_>>()?;
-                            Ok((name.clone(), props))
-                        })
-                        .collect::<Result<_>>()?;
-                    let emitter = SignalEmitter::new(connection, manager)?;
-                    let _turn = self.turn().await;
-                    let record_signal = |is_sent: bool| {
-                        for (name, properties) in &owned_interfaces {
-                            let properties = is_sent.then_some(properties);
-                            self.records.interface_reported(&path, name, properties);
+                    if are_new {
+                        // They are there, even if sending the signal fails or is cancelled.
+                        for (name, _) in &interfaces {
+                            self.records.interface_added(&path, name);
                         }
-                    };
-                    record_signal(false);
-                    ObjectManager::interfaces_added(&emitter, path.as_ref(), interfaces).await?;
-                    record_signal(true);
+                    }
+                    let instance = root.interface_at(&manager, &ObjectManager::name()).ok();
+                    added.push((manager, instance, path, interfaces));
                 }
                 ManagerSignal::Removed {
                     manager,
                     path,
                     interfaces,
                 } => {
-                    let emitter = SignalEmitter::new(connection, manager)?;
-                    let _turn = self.turn().await;
-                    ObjectManager::interfaces_removed(&emitter, path.into(), interfaces.into())
-                        .await?;
+                    // They are gone, even if sending the signal fails or is cancelled.
+                    for name in &interfaces {
+                        self.records.interface_removed(&path, name);
+                    }
+                    removed.push((manager, path, interfaces));
                 }
             }
         }
+        {
+            let _root = root;
+            for (manager, path, interfaces) in removed {
+                let emitter = SignalEmitter::new(connection, manager)?;
+                let _turn = self.turn().await;
+                ObjectManager::interfaces_removed(&emitter, path.into(), interfaces.into()).await?;
+            }
+        }
+        for (manager, instance, path, interfaces) in added {
+            self.emit_interfaces_added(connection, manager, instance, path, interfaces)
+                .await?;
+        }
+
+        Ok(())
+    }
+
+    /// Emit an `InterfacesAdded` signal for `interfaces` of the object at `path` from `instance`,
+    /// the `ObjectManager` at `manager`.
+    ///
+    /// This has to wait for the interfaces, to read their properties. They can be unregistered
+    /// meanwhile, and so can the `ObjectManager`. The signal is only about what is still there.
+    /// Nothing in it is older than what the signals before it tell.
+    #[cfg(feature = "object-manager")]
+    async fn emit_interfaces_added(
+        &self,
+        connection: &Connection,
+        manager: OwnedObjectPath,
+        instance: Option<ArcInterface>,
+        path: OwnedObjectPath,
+        interfaces: Vec<(InterfaceName<'static>, ArcInterface)>,
+    ) -> Result<()> {
+        let names = interfaces.iter().map(|(name, _)| name.clone()).collect();
+        let record = self.records.start(Scope::Interfaces(path.clone(), names));
+        let listed = vec![ManagedObject {
+            path: path.clone(),
+            interfaces: interfaces.clone(),
+        }];
+        // Another interface can have taken the place of one of these. Whoever waits for this signal
+        // to be sent can hold that one.
+        let can_wait = |iface: &ArcInterface| interfaces.iter().any(|(_, own)| own == iface);
+        // The tree stays locked until the signal is sent. So whatever is recorded about a later
+        // removal comes after what is recorded about this signal.
+        let (mut objects, is_complete, root, _turn) = self
+            .read_objects(listed, record, connection, can_wait)
+            .await?;
+        if root.interface_at(&manager, &ObjectManager::name()).ok() != instance
+            || root.get_child(&path).is_none()
+        {
+            return Ok(());
+        }
+        let mut properties = objects.remove(&path).unwrap_or_default();
+        // This only borrows the interfaces. These references to them can be the last ones, and the
+        // `Drop` of an interface can do anything. So they are dropped after the tree is unlocked.
+        let served: Vec<_> = interfaces
+            .iter()
+            .filter(|(name, iface)| root.interface_at(&path, name).as_ref() == Ok(iface))
+            .filter_map(|(name, _)| Some((name.clone(), properties.remove(name)?)))
+            .collect();
+        // A new `ObjectManager` also reports the objects that had no interfaces to begin with.
+        if served.is_empty() && !interfaces.is_empty() {
+            return Ok(());
+        }
+        let added = served
+            .iter()
+            .map(|(name, props)| {
+                let props = props
+                    .iter()
+                    .map(|(k, v)| Ok((k.as_str(), Variant::try_from(v)?)))
+                    .collect::<Result<_>>()?;
+                Ok((name.clone(), props))
+            })
+            .collect::<Result<_>>()?;
+        let emitter = SignalEmitter::new(connection, manager)?;
+        let record_signal = |has_all: bool| {
+            for (name, properties) in &served {
+                let properties = has_all.then_some(properties);
+                self.records.interface_reported(&path, name, properties);
+            }
+        };
+        record_signal(false);
+        ObjectManager::interfaces_added(&emitter, path.as_ref(), added).await?;
+        record_signal(is_complete);
 
         Ok(())
     }
@@ -891,15 +913,15 @@ impl ObjectServer {
     }
 
     /// Send `signal`, a `PropertiesChanged` signal, over `connection`, and record it for the
-    /// replies in the making.
+    /// messages in the making.
     #[cfg(feature = "object-manager")]
     pub(crate) async fn send_properties_changed(
         &self,
         connection: &Connection,
         signal: &Message,
     ) -> Result<()> {
-        // This comes before anything that the signal waits for. A reply that is started meanwhile
-        // can have newer values than the signal.
+        // This comes before anything that the signal waits for. A message that is started meanwhile
+        // can read newer values than the signal has.
         let records = self.records.current();
         let _turn = self.turn().await;
         // No client gets a signal that is cancelled before its turn. So it's only recorded now.
@@ -914,7 +936,7 @@ impl ObjectServer {
     ///
     /// These messages are the `PropertiesChanged` signals, the signals of an `ObjectManager`, and
     /// the replies to `GetManagedObjects` calls. The turn of each has to last until it's sent. So
-    /// none is sent between the time that a reply takes the changes from its record, and the time
+    /// none is sent between the time that a message takes the changes from its record, and the time
     /// that it's sent itself.
     ///
     /// Nobody may wait for an interface or for the object tree during their turn. Whoever holds one
