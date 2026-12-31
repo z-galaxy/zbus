@@ -5,6 +5,109 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 6.12.0 - 2026-12-31
+
+### ✨ Added
+- Add `Signature::contains_gvariant_type`. It tells whether a signature has a type that only
+  GVariant has: the maybe type (`m`) or the unit type (`()`). Without the `gvariant` feature of
+  zbus_utils, which zgvariant enables, it always returns `false`.
+
+### ♻️ Changed
+- Don't check in `MatchRule::matches` that the arguments of the message are valid. A rule can now
+  match a message with an invalid argument, such as a boolean of 2. A string without the null byte
+  that ends it no longer matches. Use `message::Body::validate` to check a whole body.
+- Serve a new object below an `fdo::ObjectManager` while the properties for its `InterfacesAdded`
+  signal are still being read. So clients can now call the object shortly before this signal, and
+  the reply to `GetManagedObjects` can already have it. `PropertiesChanged` signals of the object
+  can also come first. If they're sent through a `SignalEmitter` or `Connection::emit_signal`, no
+  value in `InterfacesAdded` is older than theirs. If the interface is unregistered before the
+  signal, clients only get `InterfacesRemoved`. The same goes for the signals about the objects
+  below a new `fdo::ObjectManager`.
+- Have `GetManagedObjects` fail with `UnknownInterface` if its `fdo::ObjectManager` is unregistered
+  or replaced before the reply.
+- Have `Get` and `GetAll` fail with `UnknownObject` or `UnknownInterface` if the interface is
+  unregistered while they read its properties. If the interface is replaced meanwhile, they now read
+  those of the new one. If it's replaced during each of ten such attempts, they fail with `Failed`.
+- Leave a property out of `InterfacesAdded` signals and replies to `GetManagedObjects` if its value
+  can still be out of date after ten attempts to read it. For example, `PropertiesChanged` signals
+  can keep invalidating it. Such a reply can also lack the properties of the newest objects if
+  objects keep being added meanwhile. Clients can then get them with `Get`.
+- Leave out the automatic `PropertiesChanged` signal after a `Set` call if the interface was
+  unregistered or replaced meanwhile.
+- Have `ObjectServer::at` and `ObjectServer::remove` wait if a message about objects, such as a
+  `PropertiesChanged` signal, is just being sent.
+- Don't wait in `ObjectServer::remove` for running property getters and setters of the interface.
+  They can now still be running after `remove` returned, as the methods of the interface always
+  could. The interface is only dropped once they have returned.
+
+### 📦 Dependencies
+- Update zbus_utils to 6.3.0. If your program also uses zgvariant, update that too, once its next
+  version is out.
+
+### 🗑️ Deprecated
+- Deprecate `Signature::contains_maybe`. Use `Signature::contains_gvariant_type` instead.
+
+### 📝 Documentation
+- Document that encoding a string doesn't check it for null bytes. A message bus disconnects a
+  program that sends a string with a null byte.
+- Correct when `ObjectServer::at` and `ObjectServer::remove` can deadlock because of an
+  `fdo::ObjectManager`. They wait for each interface that it has to announce because of the call. So
+  a method that makes such a call can deadlock if its own interface is one of these, or if one of
+  these waits for its interface. An interface can make all such calls if its methods and property
+  setters all take `&self`, and nothing calls `InterfaceRef::get_mut` on it. If it uses a lock for
+  its state, it must not hold the lock during such a call. Previously, the documentation said that a
+  `&self` method always can.
+
+### 🐛 Fixed
+- Convert a struct with braces but no fields, such as `struct Foo {}`, to a `Variant` without a
+  panic, if it has the `Variant` or `OwnedVariant` derive macro. It's now converted to a zero byte,
+  and from any byte, as `Serialize` and `Deserialize` do it. Previously, it was converted from any
+  structure. Such a struct now also converts from a `Variant` that borrows from a received message.
+- Report an error for a tuple struct without fields, such as `struct Foo();`, in the `Variant` and
+  `OwnedVariant` derive macros. Previously, they panicked.
+- Deserialize the empty body of a message as a tuple struct without fields. Previously,
+  `message::Body::deserialize` returned an error for that, although such a struct can be sent as a
+  body.
+- Return an error from `message::Builder::build` if the body has a tuple struct without fields
+  inside of another type, such as a `Vec`. D-Bus has no structures without fields, and a message bus
+  disconnects a program that sends one. Previously, zbus built the message. The same is true for a
+  `Signature` value that has such a structure in it.
+- Refuse GVariant's maybe type (`m`) in more places if the program also uses zgvariant: in the
+  signature of a received message, in the signatures that `message::Body::validate` finds in a body,
+  and in a `Variant` from a format such as JSON. zbus already refused to encode and decode values of
+  this type.
+- Leave the null byte out of the error for a string that has one. Previously, the text of the error
+  repeated it. So on a peer-to-peer connection, a client that sent such a string in a method call
+  got an error without a text. If the string isn't UTF-8 either, the error is now `Error::Utf8`.
+- Let property getters and setters register and unregister objects. Previously, such a getter or
+  setter never returned. The documentation of `ObjectServer::at` tells when this can still deadlock.
+- Return from `ObjectServer::interface` without waiting for a running `&mut self` method of the
+  interface. Previously, such a method waited forever if it looked up its own interface. #1430
+- Let the `Drop` of an interface block on the `ObjectServer`, for example to unregister another
+  object. Previously, it waited forever if `ObjectServer::remove` dropped the interface.
+- Never reply to `GetManagedObjects` with an older value of a property than a signal before the
+  reply had. Previously, this could happen if the property changed during the call. This covers the
+  `InterfacesAdded` signals of the `ObjectServer`, and `PropertiesChanged` signals that are sent
+  through a `SignalEmitter` or `Connection::emit_signal`.
+
+### ⚡️ Performance
+- Deserialize an `a{sv}` or `av` in 20 to 30% less time, and serialize it in 5 to 10% less.
+- Deserialize ASCII strings in a single pass over their bytes. An array of strings of up to 60 bytes
+  takes about 30% less time, or about 40% less with link-time optimization.
+- Check strings that aren't ASCII faster in `message::Body::validate`. This takes about 18% less
+  time for an array of German strings, and about 8% less for one of Chinese strings.
+- Check messages against match rules faster. Rules with arguments gain the most: for a
+  `NameOwnerChanged` signal and rules with an `arg0`, this takes 75 to 80% less time.
+- Use about 4 KiB less memory for each match rule on 64-bit platforms.
+
+### 🔒️ Security
+- Fix deadlocks after which no object of an `ObjectServer` answered. They could happen if a method
+  registered or unregistered an object while something else waited for the interface of that method.
+  This could be a property call, `Introspect`, `GetManagedObjects`, or another task that looked up
+  the interface or registered an `fdo::ObjectManager` above it. The methods of an interface were
+  only safe if all of them, and all of its property setters, took `&self`, and nothing called
+  `InterfaceRef::get_mut` on the interface.
+
 ## 6.11.1 - 2026-12-30
 
 ### 📦 Dependencies
