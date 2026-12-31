@@ -1,3 +1,7 @@
+#![cfg_attr(feature = "gvariant", allow(deprecated))]
+
+#[cfg(feature = "gvariant")]
+use zvariant::serialized::Data;
 use zvariant::{Error, LE, MaxDepthExceeded, Value, serialized::Context, to_bytes};
 
 #[macro_use]
@@ -60,4 +64,14 @@ fn recursion_limits() {
     //
     // * Test deserializers.
     // * Test gvariant format.
+}
+
+#[cfg(feature = "gvariant")]
+#[test]
+fn signature_of_many_nested_maybes() {
+    // A variant in the GVariant format: a value that takes no bytes, a null byte, and the signature
+    // of the value.
+    let bytes = format!("\0{}y", "m".repeat(200_000));
+    let data = Data::new(bytes.as_bytes(), Context::new_gvariant(LE, 0));
+    assert!(data.deserialize::<Value<'_>>().is_err());
 }

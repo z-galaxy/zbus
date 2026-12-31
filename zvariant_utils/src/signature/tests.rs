@@ -171,6 +171,19 @@ fn recursion_limits() {
     assert!(validate(format!("{}i", "a".repeat(32)).as_bytes()).is_ok());
     assert!(validate(format!("{}i", "a".repeat(33)).as_bytes()).is_err());
 
+    // A maybe only counts toward the total depth, whose limit is 64, as in zvariant.
+    #[cfg(feature = "gvariant")]
+    {
+        let deep_maybes = format!("{}i", "m".repeat(200_000));
+        assert!(Signature::from_str(&deep_maybes).is_err());
+        assert!(validate(deep_maybes.as_bytes()).is_err());
+
+        assert!(validate(format!("{}i", "m".repeat(64)).as_bytes()).is_ok());
+        assert!(validate(format!("{}i", "m".repeat(65)).as_bytes()).is_err());
+        assert!(validate(format!("{}i", "am".repeat(32)).as_bytes()).is_ok());
+        assert!(validate(format!("{}mi", "am".repeat(32)).as_bytes()).is_err());
+    }
+
     // A long but shallow signature (many fields, little nesting) is fine — there is no length
     // limit, so a wide struct or a top-level run of many types is accepted.
     assert!(validate("i".repeat(1000).as_bytes()).is_ok());
