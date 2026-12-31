@@ -37,6 +37,15 @@ impl Node {
         node
     }
 
+    /// The interface named `name` at `path`.
+    pub(crate) fn interface_at(
+        &self,
+        path: &ObjectPath<'_>,
+        name: &InterfaceName<'_>,
+    ) -> Option<ArcInterface> {
+        self.get_child(path)?.interface_lock(name.as_ref())
+    }
+
     // Get the child Node at path.
     pub(crate) fn get_child(&self, path: &ObjectPath<'_>) -> Option<&Node> {
         let mut node = self;

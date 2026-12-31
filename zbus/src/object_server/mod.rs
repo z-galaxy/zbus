@@ -1,6 +1,6 @@
 //! The object server API.
 
-use std::{collections::HashMap, marker::PhantomData, sync::Arc};
+use std::{any::TypeId, collections::HashMap, marker::PhantomData, sync::Arc};
 use tracing::{Instrument, debug, instrument, trace, trace_span};
 
 use zbus_names::InterfaceName;
@@ -295,19 +295,17 @@ impl ObjectServer {
         P::Error: Into<Error>,
     {
         let path = path.try_into().map_err(Into::into)?;
-        let root = self.root().read().await;
-        let node = root.get_child(&path).ok_or(Error::InterfaceNotFound)?;
-
-        let lock = node
-            .interface_lock(I::name())
-            .ok_or(Error::InterfaceNotFound)?
-            .instance;
+        let iface = self
+            .root()
+            .read()
+            .await
+            .interface_at(&path, &I::name())
+            .ok_or(Error::InterfaceNotFound)?;
 
         // Ensure what we return can later be dowcasted safely.
-        lock.read()
-            .await
-            .downcast_ref::<I>()
-            .ok_or(Error::InterfaceNotFound)?;
+        if iface.type_id != TypeId::of::<I>() {
+            return Err(Error::InterfaceNotFound);
+        }
 
         let conn = self.connection();
         // SAFETY: We know that there is a valid path on the node as we already converted w/o error.
@@ -315,7 +313,7 @@ impl ObjectServer {
 
         Ok(InterfaceRef {
             emitter,
-            lock,
+            lock: iface.instance,
             phantom: PhantomData,
         })
     }
@@ -487,3 +485,6 @@ impl From<crate::blocking::ObjectServer> for ObjectServer {
         server.into_inner()
     }
 }
+
+#[cfg(all(test, feature = "p2p"))]
+mod tests;
