@@ -105,8 +105,8 @@ jobs:
           toolchain: ${{ env.STABLE }}
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
-      - name: Test zvariant with zvariant_utils/gvariant enabled without zvariant/gvariant
-        run: cargo --locked test -p zvariant --features zvariant_utils/gvariant
+      - name: Test zvariant and zvariant_utils with only zvariant_utils/gvariant enabled
+        run: cargo --locked test -p zvariant -p zvariant_utils --features zvariant_utils/gvariant
       - name: Build and Test
         run: |
           dbus-run-session --config-file /tmp/dbus-session-abstract.conf -- cargo --locked test --release --verbose -- basic_connection
