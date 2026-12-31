@@ -4,7 +4,7 @@ use std::{
     any::TypeId,
     io,
     marker::PhantomData,
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, atomic::Ordering},
 };
 
 use crate::{
@@ -14,10 +14,10 @@ use crate::{
     log::{Instrument, debug, trace, trace_span},
     message::{Flags, Header, Message},
     names::InterfaceName,
-    runtime::locks::{RwLock, RwLockWriteGuard},
+    runtime::locks,
 };
 #[cfg(feature = "object-manager")]
-use crate::{Variant, fdo::ObjectManager, runtime::locks};
+use crate::{Variant, fdo::ObjectManager};
 
 mod interface;
 pub(crate) use interface::ArcInterface;
@@ -125,7 +125,6 @@ pub struct ObjectServer {
     conn: WeakConnection,
     root: Arc<RwLock<Node>>,
     /// Locked during each [turn](Self::turn).
-    #[cfg(feature = "object-manager")]
     turns: Arc<locks::Mutex<()>>,
     #[cfg(feature = "object-manager")]
     records: Arc<Records>,
@@ -139,15 +138,10 @@ impl ObjectServer {
             root: Arc::new(RwLock::new(Node::new(
                 "/".try_into().expect("zvariant bug"),
             ))),
-            #[cfg(feature = "object-manager")]
             turns: Arc::default(),
             #[cfg(feature = "object-manager")]
             records: Arc::default(),
         }
-    }
-
-    pub(crate) fn root(&self) -> &RwLock<Node> {
-        &self.root
     }
 
     /// Register a D-Bus [`Interface`] at a given path (see the example above).
@@ -320,22 +314,27 @@ impl ObjectServer {
         F: FnOnce() -> ArcInterface,
     {
         let path = path.try_into().map_err(Into::into)?;
-        let mut root = self.root().write().await;
+        let turn = self.turn().await;
         // If the connection is gone, this fails before anything changes.
         let connection = self.connection()?;
-        let existing_depth = root.existing_depth(&path);
-        let (node, manager_path) = root.get_child_mut(&path, true);
-        let manager_path = manager_path.map(OwnedObjectPath::from);
-        let node = node.unwrap();
-        if node.has_interface(&name) {
-            // The nodes on the path may have been auto-created just now for this very
-            // registration; remove the ones that nothing else needs.
-            root.remove_node(&path);
-            return Ok(false);
-        }
-        let added = node.add_arc_interface(name.clone(), make());
-        debug_assert!(added);
-        self.interfaces_added(&connection, root, path, name, existing_depth, manager_path)
+        let (existing_depth, manager_path) = {
+            let mut root = self.root_mut();
+            let existing_depth = root.existing_depth(&path);
+            let (node, manager_path) = root.get_child_mut(&path, true);
+            let manager_path = manager_path.map(OwnedObjectPath::from);
+            let node = node.unwrap();
+            if node.has_interface(&name) {
+                // The nodes on the path may have been auto-created just now for this very
+                // registration; remove the ones that nothing else needs.
+                root.remove_node(&path);
+                return Ok(false);
+            }
+            let added = node.add_arc_interface(name.clone(), make());
+            debug_assert!(added);
+
+            (existing_depth, manager_path)
+        };
+        self.interfaces_added(&connection, turn, path, name, existing_depth, manager_path)
             .await?;
 
         Ok(true)
@@ -372,23 +371,27 @@ impl ObjectServer {
         P::Error: Into<Error>,
     {
         let path = path.try_into().map_err(Into::into)?;
-        // This is dropped after the tree is unlocked. The `Drop` of an interface can do anything.
+        // This is dropped after the turn. The `Drop` of an interface can do anything.
         let removed;
-        let mut root = self.root.write().await;
+        let turn = self.turn().await;
         // If the connection is gone, this fails before anything changes.
         let connection = self.connection()?;
-        let (node, manager_path) = root.get_child_mut(&path, false);
-        let manager_path = manager_path.map(OwnedObjectPath::from);
-        let node = node.ok_or(Error::InterfaceNotFound)?;
-        removed = node
-            .remove_interface(&interface_name)
-            .ok_or(Error::InterfaceNotFound)?;
-        // Prune before emitting the (fallible) signals, so that an emission failure can't leave
-        // empty nodes behind.
-        let pruned = root.remove_node(&path);
+        let (pruned, manager_path) = {
+            let mut root = self.root_mut();
+            let (node, manager_path) = root.get_child_mut(&path, false);
+            let manager_path = manager_path.map(OwnedObjectPath::from);
+            let node = node.ok_or(Error::InterfaceNotFound)?;
+            removed = node
+                .remove_interface(&interface_name)
+                .ok_or(Error::InterfaceNotFound)?;
+
+            // Prune before emitting the (fallible) signals, so that an emission failure can't leave
+            // empty nodes behind.
+            (root.remove_node(&path), manager_path)
+        };
         self.interfaces_removed(
             &connection,
-            root,
+            turn,
             path,
             (&interface_name, &removed),
             &pruned,
@@ -408,22 +411,24 @@ impl ObjectServer {
     async fn interfaces_added(
         &self,
         connection: &Connection,
-        root: RwLockWriteGuard<'_, Node>,
+        turn: Turn,
         path: ObjectPath<'_>,
         name: InterfaceName<'static>,
         existing_depth: usize,
         manager_path: Option<OwnedObjectPath>,
     ) -> Result<()> {
-        let signals = root.added_signals(&path, &name, existing_depth, manager_path.as_ref());
+        let signals =
+            self.root()
+                .added_signals(&path, &name, existing_depth, manager_path.as_ref());
 
-        self.emit_manager_signals(connection, root, signals).await
+        self.emit_manager_signals(connection, turn, signals).await
     }
 
     #[cfg(not(feature = "object-manager"))]
     async fn interfaces_added(
         &self,
         _connection: &Connection,
-        _root: RwLockWriteGuard<'_, Node>,
+        _turn: Turn,
         _path: ObjectPath<'_>,
         _name: InterfaceName<'static>,
         _existing_depth: usize,
@@ -441,22 +446,24 @@ impl ObjectServer {
     async fn interfaces_removed(
         &self,
         connection: &Connection,
-        root: RwLockWriteGuard<'_, Node>,
+        turn: Turn,
         path: ObjectPath<'_>,
         (name, removed): (&InterfaceName<'static>, &ArcInterface),
         pruned: &[OwnedObjectPath],
         manager_path: Option<OwnedObjectPath>,
     ) -> Result<()> {
-        let signals = root.removed_signals(&path, name, removed, pruned, manager_path.as_ref());
+        let signals =
+            self.root()
+                .removed_signals(&path, name, removed, pruned, manager_path.as_ref());
 
-        self.emit_manager_signals(connection, root, signals).await
+        self.emit_manager_signals(connection, turn, signals).await
     }
 
     #[cfg(not(feature = "object-manager"))]
     async fn interfaces_removed(
         &self,
         _connection: &Connection,
-        _root: RwLockWriteGuard<'_, Node>,
+        _turn: Turn,
         _path: ObjectPath<'_>,
         _removed: (&InterfaceName<'static>, &ArcInterface),
         _pruned: &[OwnedObjectPath],
@@ -467,15 +474,15 @@ impl ObjectServer {
 
     /// Emit `signals` from the `ObjectManager`s that they are for.
     ///
-    /// `root` is the object tree, locked since the change that the signals are about. The
-    /// `InterfacesRemoved` signals are sent before the tree is unlocked. So they precede the
-    /// signals about any later change. The `InterfacesAdded` signals are sent afterwards. They have
-    /// to wait for interfaces.
+    /// `turn` is that of the change to the object tree that the signals are about. It lasts until
+    /// the `InterfacesRemoved` signals are sent. So they precede the signals about any later
+    /// change. The `InterfacesAdded` signals are sent afterwards, each in a turn of its own. They
+    /// have to wait for interfaces.
     #[cfg(feature = "object-manager")]
     async fn emit_manager_signals(
         &self,
         connection: &Connection,
-        root: RwLockWriteGuard<'_, Node>,
+        turn: Turn,
         signals: Vec<ManagerSignal>,
     ) -> Result<()> {
         let mut added = Vec::new();
@@ -494,7 +501,10 @@ impl ObjectServer {
                             self.records.interface_added(&path, name);
                         }
                     }
-                    let instance = root.interface_at(&manager, &ObjectManager::name()).ok();
+                    let instance = self
+                        .root()
+                        .interface_at(&manager, &ObjectManager::name())
+                        .ok();
                     added.push((manager, instance, path, interfaces));
                 }
                 ManagerSignal::Removed {
@@ -511,10 +521,9 @@ impl ObjectServer {
             }
         }
         {
-            let _root = root;
+            let _turn = turn;
             for (manager, path, interfaces) in removed {
                 let emitter = SignalEmitter::new(connection, manager)?;
-                let _turn = self.turn().await;
                 ObjectManager::interfaces_removed(&emitter, path.into(), interfaces.into()).await?;
             }
         }
@@ -550,24 +559,26 @@ impl ObjectServer {
         // Another interface can have taken the place of one of these. Whoever waits for this signal
         // to be sent can hold that one.
         let can_wait = |iface: &ArcInterface| interfaces.iter().any(|(_, own)| own == iface);
-        // The tree stays locked until the signal is sent. So whatever is recorded about a later
-        // removal comes after what is recorded about this signal.
-        let (mut objects, is_complete, root, _turn) = self
+        let (mut objects, is_complete, _turn) = self
             .read_objects(listed, record, connection, can_wait)
             .await?;
-        if root.interface_at(&manager, &ObjectManager::name()).ok() != instance
-            || root.get_child(&path).is_none()
-        {
-            return Ok(());
-        }
         let mut properties = objects.remove(&path).unwrap_or_default();
-        // This only borrows the interfaces. These references to them can be the last ones, and the
-        // `Drop` of an interface can do anything. So they are dropped after the tree is unlocked.
-        let served: Vec<_> = interfaces
-            .iter()
-            .filter(|(name, iface)| root.interface_at(&path, name).as_ref() == Ok(iface))
-            .filter_map(|(name, _)| Some((name.clone(), properties.remove(name)?)))
-            .collect();
+        let served: Vec<_> = {
+            let root = self.root();
+            if root.interface_at(&manager, &ObjectManager::name()).ok() != instance
+                || root.get_child(&path).is_none()
+            {
+                return Ok(());
+            }
+
+            // This only borrows the interfaces. These references to them can be the last ones, and
+            // the `Drop` of an interface can do anything. So they are dropped after the turn.
+            interfaces
+                .iter()
+                .filter(|(name, iface)| root.interface_at(&path, name).as_ref() == Ok(iface))
+                .filter_map(|(name, _)| Some((name.clone(), properties.remove(name)?)))
+                .collect()
+        };
         // A new `ObjectManager` also reports the objects that had no interfaces to begin with.
         if served.is_empty() && !interfaces.is_empty() {
             return Ok(());
@@ -651,9 +662,6 @@ impl ObjectServer {
         let path = path.try_into().map_err(Into::into)?;
         let conn = self.connection()?;
         let iface = self
-            .root()
-            .read()
-            .await
             .interface_at(&path, &I::name())
             .map_err(|_| Error::InterfaceNotFound)?;
 
@@ -720,7 +728,7 @@ impl ObjectServer {
 
     async fn dispatch_call_to_iface(
         &self,
-        iface: Arc<RwLock<dyn Interface>>,
+        iface: Arc<locks::RwLock<dyn Interface>>,
         connection: &Connection,
         msg: &Message,
         hdr: &Header<'_>,
@@ -785,11 +793,7 @@ impl ObjectServer {
             .member()
             .ok_or_else(|| fdo::Error::Failed("Missing member".into()))?;
 
-        // Ensure the root lock isn't held while dispatching the message. That
-        // way, the object server can be mutated during that time.
         let (iface, with_spawn) = {
-            let root = self.root.read().await;
-
             // D-Bus spec: org.freedesktop.DBus.Peer interface works on ANY path, even unregistered
             // ones. See: https://dbus.freedesktop.org/doc/dbus-specification.html#standard-interfaces-peer
             // Switch the path to "/" for Peer interface calls.
@@ -799,16 +803,7 @@ impl ObjectServer {
                 path.clone()
             };
 
-            let iface = root
-                .interface_at(&path, iface_name)
-                .map_err(|unknown| match unknown {
-                    Unknown::Object => {
-                        fdo::Error::UnknownObject(format!("Unknown object '{path}'"))
-                    }
-                    Unknown::Interface => {
-                        fdo::Error::UnknownInterface(format!("Unknown interface '{iface_name}'"))
-                    }
-                })?;
+            let iface = self.interface_at(&path, iface_name)?;
             let sequentially = &connection.inner.serves_calls_sequentially;
             let with_spawn = iface.spawn_tasks_for_methods && !sequentially.load(Ordering::Relaxed);
 
@@ -914,36 +909,81 @@ impl ObjectServer {
 
     /// Send `signal`, a `PropertiesChanged` signal, over `connection`, and record it for the
     /// messages in the making.
-    #[cfg(feature = "object-manager")]
+    ///
+    /// The signal can be `only_for` an interface that serves a path under a name. If the interface
+    /// was unregistered or replaced since, this doesn't send the signal.
     pub(crate) async fn send_properties_changed(
         &self,
         connection: &Connection,
         signal: &Message,
+        only_for: Option<(&ObjectPath<'_>, &InterfaceName<'_>, &ArcInterface)>,
     ) -> Result<()> {
         // This comes before anything that the signal waits for. A message that is started meanwhile
         // can read newer values than the signal has.
+        #[cfg(feature = "object-manager")]
         let records = self.records.current();
         let _turn = self.turn().await;
+        if let Some((path, name, iface)) = only_for {
+            let is_there = self.root().interface_at(path, name).as_ref() == Ok(iface);
+            if !is_there {
+                return Ok(());
+            }
+        }
         // No client gets a signal that is cancelled before its turn. So it's only recorded now.
+        #[cfg(feature = "object-manager")]
         Records::properties_changed(&records, signal, false);
         connection.send(signal).await?;
+        #[cfg(feature = "object-manager")]
         Records::properties_changed(&records, signal, true);
 
         Ok(())
     }
 
-    /// Wait for the turn of a message about objects.
+    /// The interface that serves `path` as `name`, or the error of a call to it if there is none.
+    ///
+    /// The interface can be unregistered or replaced before the caller uses it.
+    pub(crate) fn interface_at(
+        &self,
+        path: &ObjectPath<'_>,
+        name: &InterfaceName<'_>,
+    ) -> fdo::Result<ArcInterface> {
+        self.root()
+            .interface_at(path, name)
+            .map_err(|unknown| match unknown {
+                Unknown::Object => fdo::Error::UnknownObject(format!("Unknown object '{path}'")),
+                Unknown::Interface => {
+                    fdo::Error::UnknownInterface(format!("Unknown interface '{name}'"))
+                }
+            })
+    }
+
+    /// Wait for a turn to change the object tree, or to send a message about objects.
     ///
     /// These messages are the `PropertiesChanged` signals, the signals of an `ObjectManager`, and
-    /// the replies to `GetManagedObjects` calls. The turn of each has to last until it's sent. So
-    /// none is sent between the time that a message takes the changes from its record, and the time
-    /// that it's sent itself.
+    /// the replies to `GetManagedObjects` calls. The turn of a message has to last until it's sent.
+    /// So the tree stays the same between the time that a message is put together, and the time
+    /// that it's sent. No other such message is sent meanwhile either.
     ///
-    /// Nobody may wait for an interface or for the object tree during their turn. Whoever holds one
-    /// of these can wait for a turn.
-    #[cfg(feature = "object-manager")]
+    /// Whoever holds an interface can wait for a turn, such as a method that registers an object.
+    /// So nobody may wait for an interface during their turn. Nor may they drop the last reference
+    /// to one, because the `Drop` of an interface can do anything.
     async fn turn(&self) -> Turn {
         locks::lock_owned(&self.turns).await
+    }
+
+    /// The object tree, locked for a lookup.
+    ///
+    /// This lock blocks the thread of whoever else needs the tree. So nobody may wait for anything
+    /// while they hold it, nor run a method, getter, setter or `Drop` of an interface.
+    pub(crate) fn root(&self) -> RwLockReadGuard<'_, Node> {
+        self.root.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The object tree, locked for a change. This is for whoever has a [turn](Self::turn).
+    ///
+    /// The same rules apply as for [`root`](Self::root).
+    fn root_mut(&self) -> RwLockWriteGuard<'_, Node> {
+        self.root.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The connection that this object server belongs to, or an error if it's gone.
@@ -954,8 +994,8 @@ impl ObjectServer {
     }
 }
 
-/// The turn of a message about objects (see [`ObjectServer::turn`]).
-#[cfg(feature = "object-manager")]
+/// A turn to change the object tree, or to send a message about objects (see
+/// [`ObjectServer::turn`]).
 type Turn = locks::OwnedMutexGuard<()>;
 
 #[cfg(all(test, feature = "p2p"))]

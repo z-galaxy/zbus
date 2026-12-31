@@ -1,6 +1,5 @@
-#[cfg(feature = "object-manager")]
-use std::collections::HashMap;
 use std::{
+    collections::HashMap,
     io,
     num::NonZeroU32,
     pin::pin,
@@ -11,27 +10,26 @@ use std::{
     time::Duration,
 };
 
-#[cfg(feature = "object-manager")]
-use futures_util::join;
-use futures_util::{FutureExt, StreamExt, TryStreamExt, poll, try_join};
+use futures_util::{FutureExt, StreamExt, TryStreamExt, join, poll, try_join};
 use ntest::timeout;
 use serde::Serialize;
 use test_log::test;
 use zruntime::sync::Event;
 
-use super::{Interface, InterfaceRef};
+use super::{Interface, InterfaceRef, SignalEmitter};
 #[cfg(feature = "object-manager")]
-use super::{Records, Scope, SignalEmitter};
+use super::{Records, Scope};
+#[cfg(feature = "object-manager")]
+use crate::ObjectPath;
 use crate::{
-    Connection, Error, Guid, Message, MessageStream, ObjectServer, Result,
+    Connection, Error, Guid, Message, MessageStream, ObjectServer, Result, Variant,
     connection::{Builder, socket::Channel},
     fdo,
     message::{Flags, Type},
+    names::InterfaceName,
     runtime::{Runtime, test_runtime::under_every_runtime},
     wire,
 };
-#[cfg(feature = "object-manager")]
-use crate::{ObjectPath, Variant, names::InterfaceName};
 
 /// The server only serves the calls of all interfaces sequentially while it's told to.
 #[test]
@@ -229,6 +227,9 @@ fn objects_can_change_while_a_call_waits_for_an_interface() {
         let iface = server.interface::<_, Dial>(PATH).await.unwrap();
 
         for call in [
+            call(PATH, PROPERTIES, "Get", &("org.zbus.Dial", "Level")),
+            call(PATH, PROPERTIES, "GetAll", &"org.zbus.Dial"),
+            set(PATH, 1),
             call(PATH, INTROSPECTABLE, "Introspect", &()),
             call("/", INTROSPECTABLE, "Introspect", &()),
             #[cfg(feature = "object-manager")]
@@ -248,8 +249,7 @@ fn objects_can_change_while_a_call_waits_for_an_interface() {
     });
 }
 
-/// The getters of properties can use the object server.
-#[cfg(feature = "object-manager")]
+/// The getters and setters of properties can use the object server.
 #[test]
 #[timeout(15000)]
 fn properties_can_use_the_object_server() {
@@ -258,13 +258,222 @@ fn properties_can_use_the_object_server() {
         let (service, mut client) = connect(&runtime, configure).await;
         let server = service.object_server();
         // The signals of an `ObjectManager` have the properties of the new objects.
+        #[cfg(feature = "object-manager")]
         server.at("/", fdo::ObjectManager).await.unwrap();
         server.at("/org/zbus/Other", Nesting).await.unwrap();
 
-        let call = call("/", OBJECT_MANAGER, "GetManagedObjects", &());
-        let serial = call.primary_header().serial_num();
-        Connection::from(&client).send(&call).await.unwrap();
-        assert_eq!(answered(&mut client).await.unwrap(), serial);
+        let value = Variant::from(1u32);
+        for call in [
+            call(PATH, PROPERTIES, "Get", &("org.zbus.Nesting", "Value")),
+            call(PATH, PROPERTIES, "GetAll", &"org.zbus.Nesting"),
+            call(
+                PATH,
+                PROPERTIES,
+                "Set",
+                &("org.zbus.Nesting", "Value", value),
+            ),
+            #[cfg(feature = "object-manager")]
+            call("/", OBJECT_MANAGER, "GetManagedObjects", &()),
+        ] {
+            let serial = call.primary_header().serial_num();
+            Connection::from(&client).send(&call).await.unwrap();
+            assert_eq!(answered(&mut client).await.unwrap(), serial);
+        }
+    });
+}
+
+/// A `PropertiesChanged` signal only follows a setter if its interface still serves the object. A
+/// client would otherwise mistake the old interface's value for the new one.
+#[test]
+#[timeout(15000)]
+fn replaced_interfaces_send_no_property_changes() {
+    under_every_runtime(|runtime| async move {
+        let configure = |builder: Builder<'static>| builder.serve_at_fallback(PATH, Dial(0));
+        let (service, mut client) = connect(&runtime, configure).await;
+        let server = service.object_server();
+
+        for (path, level) in [(PATH, 1), (CHILD_PATH, 2)] {
+            serve(&set(path, level), &service).await;
+            let expected = format!("{path} changed with level {level}");
+            assert_eq!(signals(&mut client).await, [expected]);
+        }
+
+        // The interface is replaced while the call waits for it.
+        let iface = server.interface::<_, Dial>(PATH).await.unwrap();
+        let call = set(PATH, 3);
+        let mut serving = pin!(serve(&call, &service));
+        {
+            let _locked = iface.get_mut().await;
+            assert!(poll!(serving.as_mut()).is_pending());
+            assert!(server.remove::<Dial, _>(PATH).await.unwrap());
+            assert!(server.at(PATH, Clock).await.unwrap().is_none());
+        }
+        serving.await;
+        assert!(signals(&mut client).await.is_empty());
+
+        // The setter replaces its interface itself. It can still signal the level of the new one.
+        serve(&set(PATH, 4), &service).await;
+        assert_eq!(
+            signals(&mut client).await,
+            [format!("{PATH} changed with level 4")]
+        );
+        let dial = server.interface::<_, Dial>(PATH).await.unwrap();
+        assert_eq!(dial.get().await.0, 4);
+
+        // The interface is unregistered while the signal waits for its turn.
+        let call = set(PATH, 5);
+        let mut removing = pin!(server.remove::<Dial, _>(PATH));
+        let mut serving = pin!(serve(&call, &service));
+        {
+            let _turn = server.turn().await;
+            assert!(poll!(removing.as_mut()).is_pending());
+            assert!(poll!(serving.as_mut()).is_pending());
+        }
+        let (removed, ()) = join!(removing, serving);
+        assert!(removed.unwrap());
+        assert_eq!(dial.get().await.0, 5);
+        assert!(signals(&mut client).await.is_empty());
+    });
+}
+
+/// A signal about a property waits for nothing but its turn. A later one could otherwise overtake
+/// it, and a client would end up with the older value.
+#[test]
+#[timeout(15000)]
+fn property_changes_are_signalled_in_their_order() {
+    under_every_runtime(|runtime| async move {
+        for blocked in [
+            "PropertiesChanged",
+            #[cfg(feature = "object-manager")]
+            "InterfacesRemoved",
+        ] {
+            let configure = |builder: Builder<'static>| {
+                #[cfg(feature = "object-manager")]
+                let builder = builder.serve_at("/", fdo::ObjectManager);
+
+                builder
+                    .serve_at(PATH, Slider(0.into()))
+                    .serve_at(CHILD_PATH, InTurn)
+            };
+            let (service, unread) = with_full_socket(&runtime, configure).await;
+            let server = service.object_server();
+            let iface = server.interface::<_, Slider>(PATH).await.unwrap();
+            let call = set(PATH, 1);
+
+            let mut setting = pin!(serve(&call, &service));
+            let mut sending = pin!(async {
+                match blocked {
+                    "PropertiesChanged" => emit_level(0, &service).await.unwrap(),
+                    _ => _ = server.remove::<InTurn, _>(CHILD_PATH).await.unwrap(),
+                }
+            });
+            {
+                let _locked = iface.get_mut().await;
+                assert!(poll!(setting.as_mut()).is_pending());
+                // This waits for the socket.
+                assert!(poll!(sending.as_mut()).is_pending());
+            }
+            // The setter runs. Its signal waits, and so does the one after it.
+            assert!(poll!(setting.as_mut()).is_pending());
+            let slider = iface.get().await;
+            assert_eq!(slider.0.swap(2, Ordering::Relaxed), 1);
+            let mut changing = pin!(slider.level_changed(iface.signal_emitter()));
+            assert!(poll!(changing.as_mut()).is_pending());
+
+            let mut client = read_by_client(unread, &runtime).await;
+            let (result, (), ()) = join!(changing, setting, sending);
+            result.unwrap();
+            let signals = signals(&mut client).await;
+            assert_eq!(
+                signals[signals.len() - 2..],
+                [1, 2].map(|level| format!("{PATH} changed with level {level}"))
+            );
+        }
+    });
+}
+
+/// While a call waits to read a property, another interface can take the place of the one that it
+/// waits for. The reply then has the value of that other one.
+#[test]
+#[timeout(15000)]
+fn properties_come_from_the_interface_that_is_there_in_the_end() {
+    under_every_runtime(|runtime| async move {
+        let configure = |builder: Builder<'static>| builder.serve_at_fallback(PATH, Dial(0));
+        let (service, mut client) = connect(&runtime, configure).await;
+        let server = service.object_server();
+
+        for call in [
+            call(CHILD_PATH, PROPERTIES, "Get", &("org.zbus.Dial", "Level")),
+            call(CHILD_PATH, PROPERTIES, "GetAll", &"org.zbus.Dial"),
+        ] {
+            for (change, expected) in [
+                ("override the fallback", Some(1)),
+                ("replace", Some(2)),
+                ("unregister", None),
+            ] {
+                let iface = server.interface::<_, Dial>(CHILD_PATH).await.unwrap();
+                let mut serving = pin!(serve(&call, &service));
+                {
+                    let _locked = iface.get_mut().await;
+                    assert!(poll!(serving.as_mut()).is_pending());
+                    match change {
+                        "override the fallback" => {}
+                        "replace" => _ = server.remove::<Dial, _>(CHILD_PATH).await.unwrap(),
+                        _ => {
+                            server.remove::<Dial, _>(CHILD_PATH).await.unwrap();
+                            server.remove::<Dial, _>(PATH).await.unwrap();
+                        }
+                    }
+                    if let Some(level) = expected {
+                        server.at(CHILD_PATH, Dial(level)).await.unwrap();
+                    }
+                }
+                serving.await;
+
+                let reply = next_reply(&mut client).await.unwrap();
+                let body = reply.body();
+                let level = match (
+                    reply.message_type(),
+                    call.header().member().unwrap().as_str(),
+                ) {
+                    (Type::MethodReturn, "Get") => Some(body.deserialize().unwrap()),
+                    (Type::MethodReturn, _) => {
+                        let mut values: HashMap<&str, Variant<'_>> = body.deserialize().unwrap();
+                        values.remove("Level")
+                    }
+                    _ => {
+                        let error = "org.freedesktop.DBus.Error.UnknownObject";
+                        assert_eq!(reply.header().error_name().unwrap(), error);
+                        None
+                    }
+                };
+                assert_eq!(level, expected.map(Variant::from), "{change}");
+            }
+            server.at_fallback(PATH, Dial(0)).await.unwrap();
+        }
+    });
+}
+
+/// A getter can replace its own interface. If it does so each time, its calls fail in the end. They
+/// would otherwise go on forever.
+#[test]
+#[timeout(15000)]
+fn getters_cannot_keep_replacing_their_own_interface() {
+    under_every_runtime(|runtime| async move {
+        let configure = |builder: Builder<'static>| builder.serve_at(PATH, Fleeting);
+        let (service, mut client) = connect(&runtime, configure).await;
+
+        for call in [
+            call(PATH, PROPERTIES, "Get", &("org.zbus.Fleeting", "Value")),
+            call(PATH, PROPERTIES, "GetAll", &"org.zbus.Fleeting"),
+        ] {
+            serve(&call, &service).await;
+            let reply = next_reply(&mut client).await.unwrap();
+            assert_eq!(
+                reply.header().error_name().unwrap(),
+                "org.freedesktop.DBus.Error.Failed"
+            );
+        }
     });
 }
 
@@ -779,6 +988,50 @@ fn signals_from_before_a_call_do_not_count() {
     });
 }
 
+/// The same goes for the signal of a setter.
+#[cfg(feature = "object-manager")]
+#[test]
+#[timeout(15000)]
+fn signals_of_setters_from_before_a_call_do_not_count() {
+    under_every_runtime(|runtime| async move {
+        let configure = |builder: Builder<'static>| {
+            builder
+                .serve_at("/", fdo::ObjectManager)
+                .serve_at(PATH, Slider(0.into()))
+                .serve_at(PATH, Spawning)
+        };
+        let (service, mut client) = connect(&runtime, configure).await;
+        let server = service.object_server();
+        // The properties of these are read in this order.
+        let slider = server.interface::<_, Slider>(PATH).await.unwrap();
+        let last = server.interface::<_, Spawning>(PATH).await.unwrap();
+        let set = set(PATH, 1);
+        let call = call("/", OBJECT_MANAGER, "GetManagedObjects", &());
+
+        let mut setting = pin!(serve(&set, &service));
+        let mut serving = pin!(serve(&call, &service));
+        {
+            let _last = last.get_mut().await;
+            {
+                let _turn = server.turn().await;
+                // The setter runs, and its signal waits for its turn.
+                assert!(poll!(setting.as_mut()).is_pending());
+                assert_eq!(slider.get().await.0.swap(2, Ordering::Relaxed), 1);
+            }
+            // The call reads the new level before the signal is sent.
+            assert!(poll!(serving.as_mut()).is_pending());
+            setting.await;
+        }
+        serving.await;
+        // The reply to the call that set the level.
+        next_reply(&mut client).await.unwrap();
+        assert_eq!(
+            managed_objects(&mut client).await,
+            ["/org", "/org/zbus", "/org/zbus/Test with level 2"]
+        );
+    });
+}
+
 /// If a signal is cancelled while it's being sent, clients may never get it. So a message in the
 /// making reads the property again.
 #[cfg(feature = "object-manager")]
@@ -821,12 +1074,14 @@ fn cancelled_signals_do_not_count() {
             let new = server.interface::<_, Dial>("/E").await.unwrap();
             new.get_mut().await.0 = 25;
 
-            // These don't even get their turn.
-            let _turn = server.turn().await;
-            assert!(poll!(pin!(server.at("/F", Dial(6)))).is_pending());
             assert!(poll!(pin!(server.remove::<Dial, _>("/A/B"))).is_pending());
             // This leaves the object to the fallback.
             assert!(poll!(pin!(server.remove::<Dial, _>("/A/B/C/D"))).is_pending());
+
+            // These don't even get their turn. So nothing changes.
+            let _turn = server.turn().await;
+            assert!(poll!(pin!(server.at("/F", Dial(6)))).is_pending());
+            assert!(poll!(pin!(server.remove::<Dial, _>("/A"))).is_pending());
         }
 
         let mut client = read_by_client(unread, &runtime).await;
@@ -839,7 +1094,6 @@ fn cancelled_signals_do_not_count() {
                 "/A/B/C with level 3",
                 "/A/B/C/D with level 3",
                 "/E with level 25",
-                "/F with level 6",
             ]
         );
     });
@@ -941,7 +1195,8 @@ fn properties_that_differ_from_those_of_another_message_are_read_again() {
 }
 
 /// The turn of a message about objects lasts until it's sent. A signal could otherwise come before
-/// a reply to `GetManagedObjects` that doesn't agree with it.
+/// a reply to `GetManagedObjects` that doesn't agree with it. The objects don't change meanwhile
+/// either.
 #[cfg(feature = "object-manager")]
 #[test]
 #[timeout(15000)]
@@ -949,12 +1204,12 @@ fn turns_last_until_the_message_is_sent() {
     let get_managed_objects = &call("/", OBJECT_MANAGER, "GetManagedObjects", &());
     let set = &set(PATH, 1);
     under_every_runtime(|runtime| async move {
-        for (message, needs_tree) in [
-            ("PropertiesChanged", false),
-            ("PropertiesChanged of a setter", true),
-            ("InterfacesAdded", true),
-            ("InterfacesRemoved", true),
-            ("reply", false),
+        for message in [
+            "PropertiesChanged",
+            "PropertiesChanged of a setter",
+            "InterfacesAdded",
+            "InterfacesRemoved",
+            "reply",
         ] {
             let configure = |builder: Builder<'static>| {
                 builder
@@ -976,50 +1231,9 @@ fn turns_last_until_the_message_is_sent() {
             });
             assert!(poll!(sending.as_mut()).is_pending());
             assert!(poll!(pin!(server.turn())).is_pending(), "{message}");
-            // The others don't hold up changes to the object tree.
-            let change = poll!(pin!(server.root().write()));
-            assert_eq!(change.is_pending(), needs_tree, "{message}");
-        }
-    });
-}
-
-/// Whoever holds the object tree can wait for a turn. So no message waits for the tree during its
-/// own turn.
-#[cfg(feature = "object-manager")]
-#[test]
-#[timeout(15000)]
-fn turns_do_not_start_before_the_tree_is_free() {
-    let get_managed_objects = &call("/", OBJECT_MANAGER, "GetManagedObjects", &());
-    under_every_runtime(|runtime| async move {
-        for message in ["InterfacesAdded", "reply"] {
-            let configure = |builder: Builder<'static>| builder.serve_at(PATH, Dial(0));
-            let (service, _client) = connect(&runtime, configure).await;
-            let server = service.object_server();
-            let dial = server.interface::<_, Dial>(PATH).await.unwrap();
-
-            let mut sending = pin!(async {
-                match message {
-                    "InterfacesAdded" => _ = server.at("/", fdo::ObjectManager).await.unwrap(),
-                    _ => serve(get_managed_objects, &service).await,
-                }
-            });
-            if message == "reply" {
-                server.at("/", fdo::ObjectManager).await.unwrap();
-            }
-            {
-                let _root = {
-                    let _locked = dial.get_mut().await;
-                    assert!(poll!(sending.as_mut()).is_pending());
-                    server.root().write().await
-                };
-                // This is through with the interface now.
-                assert!(poll!(sending.as_mut()).is_pending());
-                assert!(poll!(pin!(server.turn())).is_ready(), "{message}");
-                // A `PropertiesChanged` signal that the program emits itself doesn't need the
-                // tree.
-                emit_level(2, &service).await.unwrap();
-            }
-            sending.await;
+            let other = "/org/zbus/Other";
+            assert!(poll!(pin!(server.at(other, InTurn))).is_pending());
+            assert!(server.interface::<_, InTurn>(other).await.is_err());
         }
     });
 }
@@ -1288,10 +1502,10 @@ fn registrations_do_not_wait_for_replacements() {
     });
 }
 
-/// An interface is dropped after the tree is unlocked. So its `Drop` can use the object server.
+/// Nobody drops an interface during their turn. So its `Drop` can use the object server.
 #[test]
 #[timeout(15000)]
-fn interfaces_are_dropped_after_the_tree_is_unlocked() {
+fn interfaces_are_dropped_after_the_turn() {
     under_every_runtime(|runtime| async move {
         let (service, _client) = connect(&runtime, |builder| builder).await;
         let server = service.object_server();
@@ -1487,6 +1701,22 @@ impl Dial {
     }
 }
 
+/// An interface of the same name as [`Dial`]. Others can read its level while a call sets it.
+struct Slider(AtomicU8);
+
+#[crate::interface(name = "org.zbus.Dial")]
+impl Slider {
+    #[zbus(property)]
+    fn level(&self) -> u8 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    #[zbus(property)]
+    fn set_level(&self, level: u8) {
+        self.0.store(level, Ordering::Relaxed);
+    }
+}
+
 /// An interface of the same name as [`Dial`]. The signals about its property lack the value.
 #[cfg(feature = "object-manager")]
 struct Gauge(u8);
@@ -1579,17 +1809,33 @@ impl Contradicted {
     }
 }
 
-/// An interface of the same name as [`Dial`].
+/// An interface of the same name as [`Dial`]. Setting its property replaces it with one.
 struct Clock;
 
 #[crate::interface(name = "org.zbus.Dial")]
-impl Clock {}
+impl Clock {
+    #[zbus(property)]
+    fn level(&self) -> u8 {
+        0
+    }
+
+    #[zbus(property)]
+    async fn set_level(
+        &mut self,
+        level: u8,
+        #[zbus(object_server)] server: &ObjectServer,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> fdo::Result<()> {
+        server.remove::<Self, _>(emitter.path()).await?;
+        server.at(emitter.path(), Dial(level)).await?;
+
+        Ok(Dial(level).level_changed(&emitter).await?)
+    }
+}
 
 /// An interface whose property uses the object server.
-#[cfg(feature = "object-manager")]
 struct Nesting;
 
-#[cfg(feature = "object-manager")]
 #[crate::interface(name = "org.zbus.Nesting")]
 impl Nesting {
     #[zbus(property)]
@@ -1600,9 +1846,32 @@ impl Nesting {
 
         Ok(1)
     }
+
+    #[zbus(property)]
+    async fn set_value(
+        &mut self,
+        _value: u32,
+        #[zbus(object_server)] server: &ObjectServer,
+    ) -> fdo::Result<()> {
+        self.value(server).await.map(|_| ())
+    }
 }
 
-/// An interface that counts how often it's dropped while the object tree isn't locked.
+/// An interface whose getter replaces it with another one of the same type.
+struct Fleeting;
+
+#[crate::interface(name = "org.zbus.Fleeting")]
+impl Fleeting {
+    #[zbus(property)]
+    async fn value(&self, #[zbus(object_server)] server: &ObjectServer) -> fdo::Result<u32> {
+        server.remove::<Self, _>(PATH).await?;
+        server.at(PATH, Self).await?;
+
+        Ok(1)
+    }
+}
+
+/// An interface that counts how often it's dropped while nobody has a turn.
 struct Leaving(ObjectServer, Arc<AtomicU8>);
 
 #[crate::interface(name = "org.zbus.Leaving")]
@@ -1610,7 +1879,7 @@ impl Leaving {}
 
 impl Drop for Leaving {
     fn drop(&mut self) {
-        if self.0.root().write().now_or_never().is_some() {
+        if self.0.turn().now_or_never().is_some() {
             self.1.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1636,7 +1905,6 @@ where
 
 /// A service that `configure` configures. It can't send anything, because its peer, which this
 /// returns along with it, doesn't read, and the socket is full.
-#[cfg(feature = "object-manager")]
 async fn with_full_socket<F>(runtime: &Runtime, configure: F) -> (Connection, Channel)
 where
     F: FnOnce(Builder<'static>) -> Builder<'static>,
@@ -1652,7 +1920,6 @@ where
 }
 
 /// The client that reads what a service sent to `unread`.
-#[cfg(feature = "object-manager")]
 async fn read_by_client(unread: Channel, runtime: &Runtime) -> MessageStream {
     Builder::authenticated_socket(unread, Guid::generate())
         .on_runtime(runtime)
@@ -1699,7 +1966,7 @@ async fn serve(call: &Message, service: &Connection) {
     let server = service.object_server();
     let hdr = call.header();
     let (path, name) = (hdr.path().unwrap(), hdr.interface().unwrap());
-    let iface = server.root().read().await.interface_at(path, name).unwrap();
+    let iface = server.interface_at(path, name).unwrap();
 
     server
         .dispatch_call_to_iface(iface.instance, service, call, &hdr)
@@ -1709,7 +1976,6 @@ async fn serve(call: &Message, service: &Connection) {
 
 /// The signals that `client` has yet to read, each as a description of what it tells about which
 /// object.
-#[cfg(feature = "object-manager")]
 async fn signals(client: &mut MessageStream) -> Vec<String> {
     let ping = call(PATH, "org.freedesktop.DBus.Peer", "Ping", &());
     let serial = ping.primary_header().serial_num();
@@ -1765,7 +2031,6 @@ async fn managed_objects(client: &mut MessageStream) -> Vec<String> {
 }
 
 /// What a description of an object tells about its [`Dial`], if it has one.
-#[cfg(feature = "object-manager")]
 fn with_level(interfaces: &HashMap<InterfaceName<'_>, HashMap<&str, Variant<'_>>>) -> String {
     match interfaces
         .get("org.zbus.Dial")
@@ -1801,7 +2066,6 @@ fn dial_scope() -> Scope {
 }
 
 /// Emit a signal that the level of the [`Dial`] at [`PATH`] is `level`, without its emitter.
-#[cfg(feature = "object-manager")]
 async fn emit_level(level: u8, service: &Connection) -> Result<()> {
     let changed = HashMap::from([("Level", Variant::from(level))]);
     let args = ("org.zbus.Dial", changed, &[] as &[&str]);
@@ -1812,7 +2076,6 @@ async fn emit_level(level: u8, service: &Connection) -> Result<()> {
 }
 
 /// A call that sets the level of the [`Dial`] at `path`.
-#[cfg(feature = "object-manager")]
 fn set(path: &str, level: u8) -> Message {
     let args = ("org.zbus.Dial", "Level", Variant::from(level));
 

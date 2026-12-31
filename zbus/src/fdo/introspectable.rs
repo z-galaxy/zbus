@@ -31,8 +31,6 @@ impl Introspectable {
         let path = header.path().ok_or(crate::Error::MissingField)?;
         let introspection = server
             .root()
-            .read()
-            .await
             .introspect(path)
             .ok_or_else(|| Error::UnknownObject(format!("Unknown object '{path}'")))?;
 

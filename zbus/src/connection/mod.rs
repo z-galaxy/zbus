@@ -752,11 +752,15 @@ impl Connection {
     ///
     /// To find out by itself whether it is one, this would have to parse the header of the message.
     /// That would slow down all signals.
-    async fn send_signal(&self, signal: &Message, is_properties_changed: bool) -> Result<()> {
+    pub(crate) async fn send_signal(
+        &self,
+        signal: &Message,
+        is_properties_changed: bool,
+    ) -> Result<()> {
         if is_properties_changed {
-            #[cfg(feature = "object-manager")]
+            #[cfg(feature = "service")]
             if let Some(server) = self.inner.object_server.get() {
-                return server.send_properties_changed(self, signal).await;
+                return server.send_properties_changed(self, signal, None).await;
             }
         }
 
@@ -766,7 +770,7 @@ impl Connection {
     /// The builder for a signal message from this connection.
     ///
     /// Kept non-generic so that it is compiled once; see [`Self::method_call_builder`].
-    fn signal_builder<'b>(
+    pub(crate) fn signal_builder<'b>(
         &'b self,
         destination: Option<BusName<'b>>,
         path: ObjectPath<'b>,
@@ -1679,7 +1683,7 @@ impl From<&Connection> for WeakConnection {
 
 /// Whether the signal `name` of `interface` is `PropertiesChanged`.
 #[cfg(feature = "comms")]
-fn is_properties_changed(interface: &InterfaceName<'_>, name: &MemberName<'_>) -> bool {
+pub(crate) fn is_properties_changed(interface: &InterfaceName<'_>, name: &MemberName<'_>) -> bool {
     *interface == "org.freedesktop.DBus.Properties" && *name == "PropertiesChanged"
 }
 

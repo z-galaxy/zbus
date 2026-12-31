@@ -5,7 +5,7 @@
 //! used there instead. Only the object server takes readers-writer locks, so those come along
 //! with the `service` feature.
 
-#[cfg(feature = "object-manager")]
+#[cfg(feature = "service")]
 use std::sync::Arc;
 
 #[cfg(feature = "tokio")]
@@ -18,13 +18,13 @@ pub(crate) use zruntime::sync::lock::Mutex;
 pub(crate) use zruntime::sync::lock::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// A guard that keeps its mutex alive.
-#[cfg(all(feature = "tokio", feature = "object-manager"))]
+#[cfg(all(feature = "tokio", feature = "service"))]
 pub(crate) type OwnedMutexGuard<T> = tokio::sync::OwnedMutexGuard<T>;
-#[cfg(all(not(feature = "tokio"), feature = "object-manager"))]
+#[cfg(all(not(feature = "tokio"), feature = "service"))]
 pub(crate) type OwnedMutexGuard<T> = zruntime::sync::lock::MutexGuardArc<T>;
 
 /// Lock `mutex`, with a guard that keeps it alive.
-#[cfg(feature = "object-manager")]
+#[cfg(feature = "service")]
 pub(crate) async fn lock_owned<T>(mutex: &Arc<Mutex<T>>) -> OwnedMutexGuard<T> {
     #[cfg(feature = "tokio")]
     {
