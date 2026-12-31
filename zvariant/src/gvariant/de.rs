@@ -578,9 +578,10 @@ impl<'d, 'de, 'sig, 'f, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> MapAccess<'de
                     FramingOffsetSize::for_encoded_container(element_end - self.de.0.pos);
                 self.key_offset_size.replace(offset_size);
 
-                self.de.0.pos
-                    + offset_size
-                        .read_last_offset_from_buffer(&self.de.0.bytes[self.de.0.pos..element_end])
+                offset_size
+                    .read_last_offset_from_buffer(&self.de.0.bytes[self.de.0.pos..element_end])
+                    .checked_add(self.de.0.pos)
+                    .ok_or(Error::OutOfBounds)?
             }
             None => element_end,
         };
@@ -749,7 +750,11 @@ impl<'d, 'de, 'sig, 'f, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> SeqAccess<'de
                 if rest.len() < offset_size {
                     return Err(Error::MissingFramingOffset);
                 }
-                let end = self.offset_size.read_last_offset_from_buffer(rest) + self.start;
+                let end = self
+                    .offset_size
+                    .read_last_offset_from_buffer(rest)
+                    .checked_add(self.start)
+                    .ok_or(Error::OutOfBounds)?;
 
                 self.end -= offset_size;
                 self.offsets_len += offset_size;

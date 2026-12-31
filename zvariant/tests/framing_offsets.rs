@@ -19,6 +19,22 @@ fn structure_without_room_for_its_offsets() {
     assert_eq!(strings(130).unwrap_err(), Error::MissingFramingOffset);
 }
 
+#[test]
+fn offset_near_the_end_of_the_address_space() {
+    // From 64 KiB on, a container has offsets of 4 bytes. The largest one is `usize::MAX` on 32-bit
+    // platforms, so it overflows there if the container starts after some padding.
+    let pair = [vec![0; 0x1_0000], vec![0xff; 4]].concat();
+    let structure = [&[0; 8], &pair[..]].concat();
+    let error = decode(&structure, "(y(st))").unwrap_err();
+    assert_eq!(error, Error::OutOfBounds);
+
+    // The end of the only entry comes after it.
+    let entry_end = u32::try_from(pair.len()).unwrap().to_le_bytes();
+    let dictionary = [&structure[..], &entry_end].concat();
+    let error = decode(&dictionary, "(ya{st})").unwrap_err();
+    assert_eq!(error, Error::OutOfBounds);
+}
+
 /// A structure of `n` empty strings.
 fn empty_strings(n: usize) -> Value<'static> {
     let mut structure = StructureBuilder::new();
