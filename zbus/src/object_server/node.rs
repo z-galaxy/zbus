@@ -103,8 +103,11 @@ impl Node {
         self.interfaces.get(&interface_name).cloned()
     }
 
-    pub(super) fn remove_interface(&mut self, interface_name: &InterfaceName<'static>) -> bool {
-        self.interfaces.remove(interface_name).is_some()
+    pub(super) fn remove_interface(
+        &mut self,
+        interface_name: &InterfaceName<'static>,
+    ) -> Option<ArcInterface> {
+        self.interfaces.remove(interface_name)
     }
 
     /// Remove the node at `path` if it's no longer needed, along with any ancestors that are

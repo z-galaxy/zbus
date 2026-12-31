@@ -228,13 +228,15 @@ impl ObjectServer {
         P::Error: Into<Error>,
     {
         let path = path.try_into().map_err(Into::into)?;
+        // This is dropped after the tree is unlocked. The `Drop` of an interface can do anything.
+        let _removed;
         let mut root = self.root.write().await;
         let (node, manager_path) = root.get_child_mut(&path, false);
         let manager_path = manager_path.map(ObjectPath::into_owned);
         let node = node.ok_or(Error::InterfaceNotFound)?;
-        if !node.remove_interface(&interface_name) {
-            return Err(Error::InterfaceNotFound);
-        }
+        _removed = node
+            .remove_interface(&interface_name)
+            .ok_or(Error::InterfaceNotFound)?;
         // Prune before emitting the (fallible) signal, so that an emission failure can't leave
         // empty nodes behind.
         let destroyed = root.remove_node(&path);

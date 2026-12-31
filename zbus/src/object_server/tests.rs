@@ -1,13 +1,20 @@
-use std::{num::NonZeroU32, pin::pin};
+use std::{
+    num::NonZeroU32,
+    pin::pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+};
 
-use futures_util::{TryStreamExt, poll, try_join};
+use futures_util::{FutureExt, TryStreamExt, poll, try_join};
 use ntest::timeout;
 use serde::Serialize;
 use test_log::test;
 use zvariant::DynamicType;
 
 use crate::{
-    Connection, Error, Guid, Message, MessageStream, block_on,
+    Connection, Error, Guid, Message, MessageStream, ObjectServer, block_on,
     connection::{Builder, socket::Channel},
     interface,
     message::Type,
@@ -39,6 +46,22 @@ fn objects_can_change_while_a_call_waits_for_an_interface() {
             let serial = call.primary_header().serial_num();
             assert_eq!(answered(&mut client).await, serial);
         }
+    });
+}
+
+/// An interface is dropped after the tree is unlocked. So its `Drop` can use the object server.
+#[test]
+#[timeout(15000)]
+fn interfaces_are_dropped_after_the_tree_is_unlocked() {
+    block_on(async {
+        let (service, _client) = connect().await;
+        let server = service.object_server();
+        let drops = Arc::new(AtomicU8::new(0));
+        let leaving = Leaving(server.clone(), drops.clone());
+
+        server.at(PATH, leaving).await.unwrap();
+        server.remove::<Leaving, _>(PATH).await.unwrap();
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
     });
 }
 
@@ -77,6 +100,20 @@ struct Empty;
 
 #[interface(name = "org.zbus.Empty")]
 impl Empty {}
+
+/// An interface that counts how often it's dropped while the object tree isn't locked.
+struct Leaving(ObjectServer, Arc<AtomicU8>);
+
+#[interface(name = "org.zbus.Leaving")]
+impl Leaving {}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        if self.0.root().write().now_or_never().is_some() {
+            self.1.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
 
 /// Two connected peers: a service, whose object server is running, and its client.
 async fn connect() -> (Connection, MessageStream) {
