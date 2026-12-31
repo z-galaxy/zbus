@@ -64,7 +64,7 @@ pub fn validate_member_name(bytes: &[u8]) -> Result<(), &'static str> {
 pub fn validate_property_name(bytes: &[u8]) -> Result<(), &'static str> {
     if bytes.is_empty() {
         return Err(PROPERTY_NAME_EMPTY_ERROR);
-    } else if bytes.len() > 255 {
+    } else if bytes.len() > MAX_LEN {
         return Err(PROPERTY_NAME_TOO_LONG_ERROR);
     }
 
@@ -86,7 +86,7 @@ fn parse_unique_name(bytes: &[u8]) -> Result<(), ()> {
 
     unique_name.parse(bytes).map_err(|_| ()).and_then(|_: ()| {
         // Least likely scenario so we check this last.
-        if bytes.len() > 255 {
+        if bytes.len() > MAX_LEN {
             return Err(());
         }
 
@@ -111,7 +111,7 @@ fn parse_well_known_name(bytes: &[u8]) -> Result<(), ()> {
         .map_err(|_| ())
         .and_then(|_: ()| {
             // Least likely scenario so we check this last.
-            if bytes.len() > 255 {
+            if bytes.len() > MAX_LEN {
                 return Err(());
             }
 
@@ -138,7 +138,7 @@ fn parse_interface_name(bytes: &[u8]) -> Result<(), ()> {
         .map_err(|_| ())
         .and_then(|_: ()| {
             // Least likely scenario so we check this last.
-            if bytes.len() > 255 {
+            if bytes.len() > MAX_LEN {
                 return Err(());
             }
 
@@ -160,7 +160,7 @@ fn parse_member_name(bytes: &[u8]) -> Result<(), ()> {
 
     member_name.parse(bytes).map_err(|_| ()).and_then(|_| {
         // Least likely scenario so we check this last.
-        if bytes.len() > 255 {
+        if bytes.len() > MAX_LEN {
             return Err(());
         }
 
@@ -204,6 +204,9 @@ fn interface_element(input: &mut &[u8]) -> Result<(), ()> {
         .void()
         .parse_next(input)
 }
+
+/// How many bytes long a name can be.
+const MAX_LEN: usize = 255;
 
 const UNIQUE_NAME_ERROR: &str = "Invalid unique name. See \
     https://dbus.freedesktop.org/doc/dbus-specification.html#message-protocol-names-bus";
