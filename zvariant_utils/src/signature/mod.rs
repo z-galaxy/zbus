@@ -461,19 +461,22 @@ fn parse(bytes: &[u8], check_only: bool) -> Result<Signature, Error> {
     // `many1` allocates so we only want to use it when `check_only == false`
     type ManyError = winnow::error::ErrMode<()>;
 
-    // The maximum struct- and array-nesting depths a signature may use, matching the limits
-    // `zvariant` enforces when (de)serializing (see its `container_depths` module). This also
-    // bounds the recursion below, so a hostile signature string — e.g. tens of thousands of `(`
-    // — cannot exhaust the stack. `maybe` (gvariant) is deliberately not bounded, to stay no
-    // stricter than what the (de)serializer accepts.
+    // The maximum nesting depths a signature may use, matching the limits `zvariant` enforces when
+    // (de)serializing (see its `container_depths` module). This also bounds the recursion below, so
+    // a hostile signature string — e.g. tens of thousands of `(` — cannot exhaust the stack.
     const MAX_STRUCT_DEPTH: u8 = 32;
     const MAX_ARRAY_DEPTH: u8 = 32;
+    // Only maybes can exceed the total. They have no limit of their own.
+    #[cfg(feature = "gvariant")]
+    const MAX_TOTAL_DEPTH: u8 = 64;
 
-    /// The struct- and array-nesting depth at a point in a signature, used to bound the recursion.
+    /// The nesting depth at a point in a signature, used to bound the recursion.
     #[derive(Debug, Default, Clone, Copy)]
     struct Depth {
         structure: u8,
         array: u8,
+        #[cfg(feature = "gvariant")]
+        maybe: u8,
     }
 
     impl Depth {
@@ -487,8 +490,19 @@ fn parse(bytes: &[u8], check_only: bool) -> Result<Signature, Error> {
             self
         }
 
-        /// Whether either nesting limit has been exceeded.
+        #[cfg(feature = "gvariant")]
+        fn inc_maybe(mut self) -> Self {
+            self.maybe += 1;
+            self
+        }
+
+        /// Whether any of the nesting limits has been exceeded.
         fn exceeded(self) -> bool {
+            #[cfg(feature = "gvariant")]
+            if self.structure + self.array + self.maybe > MAX_TOTAL_DEPTH {
+                return true;
+            }
+
             self.structure > MAX_STRUCT_DEPTH || self.array > MAX_ARRAY_DEPTH
         }
     }
@@ -611,11 +625,13 @@ fn parse(bytes: &[u8], check_only: bool) -> Result<Signature, Error> {
             b')',
         );
 
-        // `maybe` does not count toward the depth limits (see `Depth`), so its child is parsed
-        // at the same depth.
         #[cfg(feature = "gvariant")]
-        let maybe =
-            (b'm', move |s: &mut _| parse_signature(s, check_only, depth)).map(|(_, child)| {
+        let maybe_depth = depth.inc_maybe();
+        #[cfg(feature = "gvariant")]
+        let maybe = (b'm', move |s: &mut _| {
+            parse_signature(s, check_only, maybe_depth)
+        })
+            .map(|(_, child)| {
                 if check_only {
                     return Signature::Maybe(Signature::Unit.into());
                 }
