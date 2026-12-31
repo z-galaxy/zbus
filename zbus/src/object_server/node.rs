@@ -639,6 +639,22 @@ impl Node {
         connection: &Connection,
     ) -> fdo::Result<ManagedObjects> {
         let mut managed_objects = ManagedObjects::new();
+        for ManagedObject { path, interfaces } in self.objects_below(fallbacks) {
+            let mut managed_interfaces = HashMap::new();
+            for (name, iface) in interfaces {
+                let props = properties(&iface, &path, object_server, connection).await?;
+                managed_interfaces.insert(name.into(), props);
+            }
+            managed_objects.insert(path, managed_interfaces);
+        }
+
+        Ok(managed_objects)
+    }
+
+    /// The objects below this node, `fallbacks` being the fallbacks that this node inherits.
+    #[cfg(feature = "object-manager")]
+    fn objects_below(&self, fallbacks: Fallbacks<'_>) -> Vec<ManagedObject> {
+        let mut objects = Vec::new();
         let mut inheritance = Inheritance::new(fallbacks);
         let passed_down = inheritance.pass_down(self, 0);
         let mut nodes: Vec<_> = self
@@ -647,17 +663,18 @@ impl Node {
             .map(|child| (child, passed_down))
             .collect();
         while let Some((node, inherits)) = nodes.pop() {
-            let mut interfaces = HashMap::new();
-            for (name, iface) in node.reported(inheritance.get(inherits)) {
-                let props = properties(iface, &node.path, object_server, connection).await?;
-                interfaces.insert(name.clone().into(), props);
-            }
-            managed_objects.insert(node.path.clone(), interfaces);
+            let interfaces = node.reported(inheritance.get(inherits)).into_iter();
+            objects.push(ManagedObject {
+                path: node.path.clone(),
+                interfaces: interfaces
+                    .map(|(name, iface)| (name.clone(), iface.clone()))
+                    .collect(),
+            });
             let passed_down = inheritance.pass_down(node, inherits);
             nodes.extend(node.children.values().map(|child| (child, passed_down)));
         }
 
-        Ok(managed_objects)
+        objects
     }
 }
 
@@ -687,6 +704,13 @@ impl Introspection {
 
         xml
     }
+}
+
+/// An object that an `ObjectManager` manages, with the interfaces that it reports about it.
+#[cfg(feature = "object-manager")]
+pub(super) struct ManagedObject {
+    pub path: OwnedObjectPath,
+    pub interfaces: Vec<(InterfaceName<'static>, ArcInterface)>,
 }
 
 #[cfg(feature = "object-manager")]
