@@ -1,7 +1,27 @@
+use std::sync::Arc;
+
 #[cfg(feature = "async-io")]
 pub(crate) use async_lock::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 #[cfg(all(feature = "tokio", not(feature = "async-io")))]
 pub(crate) use tokio::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+/// A guard that keeps its mutex alive.
+#[cfg(feature = "async-io")]
+pub(crate) type OwnedMutexGuard<T> = async_lock::MutexGuardArc<T>;
+#[cfg(all(feature = "tokio", not(feature = "async-io")))]
+pub(crate) type OwnedMutexGuard<T> = tokio::sync::OwnedMutexGuard<T>;
+
+/// Lock `mutex`, with a guard that keeps it alive.
+pub(crate) async fn lock_owned<T>(mutex: &Arc<Mutex<T>>) -> OwnedMutexGuard<T> {
+    #[cfg(feature = "async-io")]
+    {
+        mutex.lock_arc().await
+    }
+    #[cfg(all(feature = "tokio", not(feature = "async-io")))]
+    {
+        mutex.clone().lock_owned().await
+    }
+}
 
 /// An abstraction over async semaphore API.
 #[cfg(feature = "async-io")]

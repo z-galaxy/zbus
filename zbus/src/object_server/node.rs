@@ -287,6 +287,18 @@ impl Node {
         Ok(managed_objects)
     }
 
+    /// The paths of the objects below this node.
+    pub(super) fn paths_below(&self) -> impl Iterator<Item = &OwnedObjectPath> {
+        let mut nodes: Vec<_> = self.children.values().collect();
+
+        std::iter::from_fn(move || {
+            let node = nodes.pop()?;
+            nodes.extend(node.children.values());
+
+            Some(&node.path)
+        })
+    }
+
     /// The objects below this node, as an `ObjectManager` at this node reports them.
     pub(super) fn objects_below(&self) -> Vec<ManagedObject> {
         let mut objects = Vec::new();

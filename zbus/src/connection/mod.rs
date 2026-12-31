@@ -25,6 +25,7 @@ use crate::{
     fdo::{ConnectionCredentials, ReleaseNameReply, RequestNameFlags, RequestNameReply},
     is_flatpak,
     message::{Flags, Message, Type},
+    object_server::SignalEmitter,
     timeout::timeout,
 };
 
@@ -369,18 +370,13 @@ impl Connection {
         M::Error: Into<Error>,
         B: serde::ser::Serialize + zvariant::DynamicType,
     {
-        let _permit = acquire_serial_num_semaphore().await;
-
-        let mut b = Message::signal(path, interface, signal_name)?;
-        if let Some(sender) = self.unique_name() {
-            b = b.sender(sender)?;
-        }
+        let mut emitter = SignalEmitter::new(self, path)?;
         if let Some(destination) = destination {
-            b = b.destination(destination)?;
+            let destination = destination.try_into().map_err(Into::into)?;
+            emitter = emitter.set_destination(destination);
         }
-        let m = b.build(body)?;
 
-        self.send(&m).await
+        emitter.emit(interface, signal_name, body).await
     }
 
     /// Reply to a message.
@@ -878,6 +874,11 @@ impl Connection {
     /// method (or any of the `ObjectServer` related API).
     pub fn object_server(&self) -> &ObjectServer {
         self.ensure_object_server(true)
+    }
+
+    /// The object server, if there is one already.
+    pub(crate) fn existing_object_server(&self) -> Option<&ObjectServer> {
+        self.inner.object_server.get()
     }
 
     pub(crate) fn ensure_object_server(&self, start: bool) -> &ObjectServer {
@@ -1423,7 +1424,7 @@ static SERIAL_NUM_SEMAPHORE: Semaphore = Semaphore::new(1);
 // semaphore if flatpak portal is detected to workaround an xdg-dbus-proxy issue:
 //
 // https://github.com/flatpak/xdg-dbus-proxy/issues/46
-async fn acquire_serial_num_semaphore() -> Option<SemaphorePermit<'static>> {
+pub(crate) async fn acquire_serial_num_semaphore() -> Option<SemaphorePermit<'static>> {
     if is_flatpak() {
         Some(SERIAL_NUM_SEMAPHORE.acquire().await)
     } else {

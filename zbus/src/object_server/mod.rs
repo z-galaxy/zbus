@@ -8,7 +8,7 @@ use zvariant::{ObjectPath, Value};
 
 use crate::{
     Connection, Error, Result,
-    async_lock::RwLock,
+    async_lock::{self, RwLock},
     connection::WeakConnection,
     fdo,
     fdo::ObjectManager,
@@ -31,6 +31,12 @@ pub use dispatch_notifier::ResponseDispatchNotifier;
 
 mod node;
 pub(crate) use node::Node;
+
+mod managed_objects;
+pub(crate) use managed_objects::ManagedObjectsReply;
+
+mod records;
+use records::Records;
 
 /// An object server, holding server-side D-Bus objects & interfaces.
 ///
@@ -93,6 +99,9 @@ pub(crate) use node::Node;
 pub struct ObjectServer {
     conn: WeakConnection,
     root: Arc<RwLock<Node>>,
+    /// Locked during each [turn](Self::turn).
+    turns: Arc<async_lock::Mutex<()>>,
+    records: Arc<Records>,
 }
 
 impl ObjectServer {
@@ -103,6 +112,8 @@ impl ObjectServer {
             root: Arc::new(RwLock::new(Node::new(
                 "/".try_into().expect("zvariant bug"),
             ))),
+            turns: Arc::default(),
+            records: Arc::default(),
         }
     }
 
@@ -177,9 +188,20 @@ impl ObjectServer {
                         Ok((i.into(), props?))
                     })
                     .collect::<Result<_>>()?;
-                ObjectManager::interfaces_added(&emitter, path.into(), interfaces).await?;
+                let _turn = self.turn().await;
+                let record_signal = |is_sent: bool| {
+                    for (name, properties) in &owned_interfaces {
+                        let properties = is_sent.then_some(properties);
+                        self.records.interface_reported(&path, name, properties);
+                    }
+                };
+                record_signal(false);
+                ObjectManager::interfaces_added(&emitter, path.as_ref(), interfaces).await?;
+                record_signal(true);
             }
         } else if let Some(manager_path) = manager_path {
+            // It's there, even if sending the signal fails or is cancelled.
+            self.records.interface_added(&path, &name);
             let emitter = SignalEmitter::new(&self.connection(), manager_path)?;
             let mut interfaces = HashMap::new();
             let owned_props = node
@@ -189,9 +211,13 @@ impl ObjectServer {
                 .iter()
                 .map(|(k, v)| Ok((k.as_str(), Value::try_from(v)?)))
                 .collect::<Result<_>>()?;
-            interfaces.insert(name, props);
+            interfaces.insert(name.clone(), props);
 
-            ObjectManager::interfaces_added(&emitter, path, interfaces).await?;
+            let _turn = self.turn().await;
+            self.records.interface_reported(&path, &name, None);
+            ObjectManager::interfaces_added(&emitter, path.as_ref(), interfaces).await?;
+            self.records
+                .interface_reported(&path, &name, Some(&owned_props));
         }
 
         Ok(true)
@@ -241,7 +267,10 @@ impl ObjectServer {
         // empty nodes behind.
         let destroyed = root.remove_node(&path);
         if let Some(manager_path) = manager_path {
+            // It's gone, even if sending the signal fails or is cancelled.
+            self.records.interface_removed(&path, &interface_name);
             let ctxt = SignalEmitter::new(&self.connection(), manager_path)?;
+            let _turn = self.turn().await;
             ObjectManager::interfaces_removed(&ctxt, path.clone(), (&[interface_name]).into())
                 .await?;
         }
@@ -474,12 +503,28 @@ impl ObjectServer {
         Ok(())
     }
 
+    /// Wait for the turn of a message about objects.
+    ///
+    /// These messages are the `PropertiesChanged` signals, the signals of an `ObjectManager`, and
+    /// the replies to `GetManagedObjects` calls. The turn of each has to last until it's sent. So
+    /// none is sent between the time that a reply takes the changes from its record, and the time
+    /// that it's sent itself.
+    ///
+    /// Nobody may wait for an interface or for the object tree during their turn. Whoever holds one
+    /// of these can wait for a turn.
+    async fn turn(&self) -> Turn {
+        async_lock::lock_owned(&self.turns).await
+    }
+
     pub(crate) fn connection(&self) -> Connection {
         self.conn
             .upgrade()
             .expect("ObjectServer can't exist w/o an associated Connection")
     }
 }
+
+/// The turn of a message about objects (see [`ObjectServer::turn`]).
+type Turn = async_lock::OwnedMutexGuard<()>;
 
 #[cfg(feature = "blocking-api")]
 impl From<crate::blocking::ObjectServer> for ObjectServer {

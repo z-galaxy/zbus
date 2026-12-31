@@ -1,6 +1,10 @@
 use zbus_names::{BusName, InterfaceName, MemberName};
 
-use crate::{Connection, Error, Result, zvariant::ObjectPath};
+use super::{Interface, Records};
+use crate::{
+    Connection, Error, Result, connection::acquire_serial_num_semaphore, fdo, message::Message,
+    zvariant::ObjectPath,
+};
 
 /// A signal emitter.
 ///
@@ -49,15 +53,43 @@ impl<'s> SignalEmitter<'s> {
         M::Error: Into<Error>,
         B: serde::ser::Serialize + zvariant::DynamicType,
     {
-        self.conn
-            .emit_signal(
-                self.destination.as_ref(),
-                &self.path,
-                interface,
-                signal_name,
-                body,
-            )
-            .await
+        let interface = interface.try_into().map_err(Into::into)?;
+        let signal_name = signal_name.try_into().map_err(Into::into)?;
+        let is_properties_changed =
+            interface == fdo::Properties::name() && signal_name == "PropertiesChanged";
+        let server = self
+            .conn
+            .existing_object_server()
+            .filter(|_| is_properties_changed);
+        // This comes before anything that the signal waits for. A reply that is started meanwhile
+        // can have newer values than the signal.
+        let records = server.map(|server| server.records.current());
+        let _turn = match server {
+            Some(server) => Some(server.turn().await),
+            None => None,
+        };
+
+        // Whoever has a turn can wait for the permit. So this waits for the turn first.
+        let _permit = acquire_serial_num_semaphore().await;
+        let mut builder = Message::signal(&self.path, interface, signal_name)?;
+        if let Some(sender) = self.conn.unique_name() {
+            builder = builder.sender(sender)?;
+        }
+        if let Some(destination) = &self.destination {
+            builder = builder.destination(destination)?;
+        }
+        let signal = builder.build(body)?;
+
+        // No client gets a signal that is cancelled before its turn. So it's only recorded now.
+        if let Some(records) = &records {
+            Records::properties_changed(records, &signal, false);
+        }
+        self.conn.send(&signal).await?;
+        if let Some(records) = &records {
+            Records::properties_changed(records, &signal, true);
+        }
+
+        Ok(())
     }
 
     /// Set the destination for the signal emission.
