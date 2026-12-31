@@ -132,16 +132,30 @@ impl ObjectServer {
     ///
     /// # Deadlocks
     ///
-    /// It is fine to call this method from within an interface method (e.g. to register a child or
-    /// sibling object on demand), including from a `&mut self` method. There is however one
-    /// exception: registering an [`ObjectManager`] at an ancestor of the currently-executing
-    /// interface from within one of its `&mut self` methods will **deadlock**.
+    /// It is fine to call this method from within an interface method, property getter or property
+    /// setter (e.g. to register a child or sibling object on demand), including from a `&mut self`
+    /// one. There is one exception: an [`ObjectManager`] that has to announce interfaces because of
+    /// the call. It announces them along with their properties. So this method then waits for each
+    /// of these interfaces. They can be:
     ///
-    /// This is because adding an `ObjectManager` reads the properties of every object under it (to
-    /// emit the initial `InterfacesAdded` signals), which requires a shared lock on each of those
-    /// interfaces — including the calling one, whose exclusive lock is held for the duration of the
-    /// `&mut self` method. Registering the `ObjectManager` up front (typically at connection
-    /// set-up), or from a `&self` method, avoids this.
+    /// * The new interface.
+    /// * If the new interface is an `ObjectManager` itself, every interface of the objects below
+    ///   `path`.
+    ///
+    /// An interface can **deadlock** if it makes such a call itself, in either of these cases:
+    ///
+    /// * The interface is one of those that have to be announced.
+    /// * One of those waits for the interface, directly or through others. For example, a method or
+    ///   property getter can do so with [`InterfaceRef::get`].
+    ///
+    /// A task counts as a method of an interface here while it has the result of
+    /// [`InterfaceRef::get`] or [`InterfaceRef::get_mut`] on that interface.
+    ///
+    /// Registering the `ObjectManager` up front (typically at connection set-up) avoids most of
+    /// this. An interface can make all of these calls if its methods and property setters all take
+    /// `&self`, and nothing calls [`InterfaceRef::get_mut`] on it. It then has to keep the state
+    /// that it changes behind interior mutability. If it uses a lock for that, it must not hold it
+    /// during such a call.
     pub async fn at<'p, P, I>(&self, path: P, iface: I) -> Result<bool>
     where
         I: Interface,
