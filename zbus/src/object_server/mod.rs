@@ -17,7 +17,7 @@ use crate::{
     runtime::locks::RwLock,
 };
 #[cfg(feature = "object-manager")]
-use crate::{Variant, fdo::ObjectManager};
+use crate::{Variant, fdo::ObjectManager, runtime::locks};
 
 mod interface;
 pub(crate) use interface::ArcInterface;
@@ -46,6 +46,16 @@ mod node;
 #[cfg(feature = "object-manager")]
 use node::ManagerSignal;
 pub(crate) use node::{Node, Unknown};
+
+#[cfg(feature = "object-manager")]
+mod managed_objects;
+#[cfg(feature = "object-manager")]
+pub(crate) use managed_objects::ManagedObjectsReply;
+
+#[cfg(feature = "object-manager")]
+mod records;
+#[cfg(feature = "object-manager")]
+use records::Records;
 
 /// An object server, holding server-side D-Bus objects & interfaces.
 ///
@@ -114,6 +124,11 @@ pub(crate) use node::{Node, Unknown};
 pub struct ObjectServer {
     conn: WeakConnection,
     root: Arc<RwLock<Node>>,
+    /// Locked during each [turn](Self::turn).
+    #[cfg(feature = "object-manager")]
+    turns: Arc<locks::Mutex<()>>,
+    #[cfg(feature = "object-manager")]
+    records: Arc<Records>,
 }
 
 impl ObjectServer {
@@ -124,6 +139,10 @@ impl ObjectServer {
             root: Arc::new(RwLock::new(Node::new(
                 "/".try_into().expect("zvariant bug"),
             ))),
+            #[cfg(feature = "object-manager")]
+            turns: Arc::default(),
+            #[cfg(feature = "object-manager")]
+            records: Arc::default(),
         }
     }
 
@@ -416,7 +435,16 @@ impl ObjectServer {
                         Ok((i.into(), props?))
                     })
                     .collect::<Result<_>>()?;
-                ObjectManager::interfaces_added(&emitter, path.into(), interfaces).await?;
+                let _turn = self.turn().await;
+                let record_signal = |is_sent: bool| {
+                    for (name, properties) in &owned_interfaces {
+                        let properties = is_sent.then_some(properties);
+                        self.records.interface_reported(&path, name, properties);
+                    }
+                };
+                record_signal(false);
+                ObjectManager::interfaces_added(&emitter, path.as_ref(), interfaces).await?;
+                record_signal(true);
             }
         }
         let signals = root.added_signals(&path, &name, existing_depth, manager_path.as_ref());
@@ -477,6 +505,25 @@ impl ObjectServer {
         connection: &Connection,
         signals: Vec<ManagerSignal>,
     ) -> Result<()> {
+        // The interfaces are there or gone, even if sending a signal fails or is cancelled.
+        for signal in &signals {
+            match signal {
+                ManagerSignal::Added {
+                    path, interfaces, ..
+                } => {
+                    for (name, _) in interfaces {
+                        self.records.interface_added(path, name);
+                    }
+                }
+                ManagerSignal::Removed {
+                    path, interfaces, ..
+                } => {
+                    for name in interfaces {
+                        self.records.interface_removed(path, name);
+                    }
+                }
+            }
+        }
         for signal in signals {
             match signal {
                 ManagerSignal::Added {
@@ -500,7 +547,16 @@ impl ObjectServer {
                         })
                         .collect::<Result<_>>()?;
                     let emitter = SignalEmitter::new(connection, manager)?;
-                    ObjectManager::interfaces_added(&emitter, path.into(), interfaces).await?;
+                    let _turn = self.turn().await;
+                    let record_signal = |is_sent: bool| {
+                        for (name, properties) in &owned_interfaces {
+                            let properties = is_sent.then_some(properties);
+                            self.records.interface_reported(&path, name, properties);
+                        }
+                    };
+                    record_signal(false);
+                    ObjectManager::interfaces_added(&emitter, path.as_ref(), interfaces).await?;
+                    record_signal(true);
                 }
                 ManagerSignal::Removed {
                     manager,
@@ -508,6 +564,7 @@ impl ObjectServer {
                     interfaces,
                 } => {
                     let emitter = SignalEmitter::new(connection, manager)?;
+                    let _turn = self.turn().await;
                     ObjectManager::interfaces_removed(&emitter, path.into(), interfaces.into())
                         .await?;
                 }
@@ -833,6 +890,40 @@ impl ObjectServer {
         conn.reply_dbus_error(hdr, error).await
     }
 
+    /// Send `signal`, a `PropertiesChanged` signal, over `connection`, and record it for the
+    /// replies in the making.
+    #[cfg(feature = "object-manager")]
+    pub(crate) async fn send_properties_changed(
+        &self,
+        connection: &Connection,
+        signal: &Message,
+    ) -> Result<()> {
+        // This comes before anything that the signal waits for. A reply that is started meanwhile
+        // can have newer values than the signal.
+        let records = self.records.current();
+        let _turn = self.turn().await;
+        // No client gets a signal that is cancelled before its turn. So it's only recorded now.
+        Records::properties_changed(&records, signal, false);
+        connection.send(signal).await?;
+        Records::properties_changed(&records, signal, true);
+
+        Ok(())
+    }
+
+    /// Wait for the turn of a message about objects.
+    ///
+    /// These messages are the `PropertiesChanged` signals, the signals of an `ObjectManager`, and
+    /// the replies to `GetManagedObjects` calls. The turn of each has to last until it's sent. So
+    /// none is sent between the time that a reply takes the changes from its record, and the time
+    /// that it's sent itself.
+    ///
+    /// Nobody may wait for an interface or for the object tree during their turn. Whoever holds one
+    /// of these can wait for a turn.
+    #[cfg(feature = "object-manager")]
+    async fn turn(&self) -> Turn {
+        locks::lock_owned(&self.turns).await
+    }
+
     /// The connection that this object server belongs to, or an error if it's gone.
     fn connection(&self) -> Result<Connection> {
         self.conn
@@ -840,6 +931,10 @@ impl ObjectServer {
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected).into())
     }
 }
+
+/// The turn of a message about objects (see [`ObjectServer::turn`]).
+#[cfg(feature = "object-manager")]
+type Turn = locks::OwnedMutexGuard<()>;
 
 #[cfg(all(test, feature = "p2p"))]
 mod tests;

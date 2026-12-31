@@ -288,6 +288,13 @@ impl ArcInterface {
     }
 }
 
+/// Two are equal if they are of the same instance.
+impl PartialEq for ArcInterface {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.instance, &other.instance)
+    }
+}
+
 impl fmt::Debug for ArcInterface {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Arc<RwLock<dyn Interface>>")

@@ -297,6 +297,27 @@ impl Node {
         signals
     }
 
+    /// The objects below the one at `path`, or `None` if there is no node at `path`.
+    #[cfg(feature = "object-manager")]
+    pub(super) fn managed_objects(&self, path: &ObjectPath<'_>) -> Option<Vec<ManagedObject>> {
+        let (node, fallbacks) = self.with_fallbacks(path);
+
+        node.map(|node| node.objects_below(fallbacks))
+    }
+
+    /// The paths of the objects below this node.
+    #[cfg(feature = "object-manager")]
+    pub(super) fn paths_below(&self) -> impl Iterator<Item = &OwnedObjectPath> {
+        let mut nodes: Vec<_> = self.children.values().collect();
+
+        std::iter::from_fn(move || {
+            let node = nodes.pop()?;
+            nodes.extend(node.children.values());
+
+            Some(&node.path)
+        })
+    }
+
     /// Get the child Node at path. Optionally create one if it doesn't exist.
     ///
     /// This also returns the path of the parent node that implements ObjectManager (if any). If
