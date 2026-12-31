@@ -43,9 +43,8 @@ pub type ManagedObjects =
 /// meanwhile, the reply can lack the properties of the newest ones. A client can then get these
 /// with the `Get` method of the [`Properties`](super::Properties) interface.
 ///
-/// Because registering it reads the properties of every object under `path`, adding an
-/// `ObjectManager` at an ancestor of an interface from within that interface's own `&mut self`
-/// method will deadlock. See [`ObjectServer::at`](crate::ObjectServer::at) for details.
+/// An interface can deadlock if it adds an `ObjectManager` itself. See
+/// [`ObjectServer::at`](crate::ObjectServer::at) for when it does.
 ///
 /// # Example
 ///

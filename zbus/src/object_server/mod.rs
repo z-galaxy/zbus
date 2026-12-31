@@ -158,21 +158,34 @@ impl ObjectServer {
     ///
     /// # Deadlocks
     ///
-    /// It is fine to call this method from within an interface method (e.g. to register a child or
-    /// sibling object on demand), including from a `&mut self` method. There are however two
-    /// exceptions, which **deadlock** when done from within a `&mut self` method of the
-    /// currently-executing interface:
+    /// It is fine to call this method from within an interface method, property getter or property
+    /// setter (e.g. to register a child or sibling object on demand), including from a `&mut self`
+    /// one. There is one exception: an `fdo::ObjectManager` that has to announce interfaces because
+    /// of the call. It announces them along with their properties. So this method then waits for
+    /// each of these interfaces. They can be:
     ///
-    /// * Registering an `fdo::ObjectManager` at an ancestor of the interface.
-    /// * If the interface is a fallback (see [`ObjectServer::at_fallback`]) and an `ObjectManager`
-    ///   manages the objects it serves, registering an object that it serves, or unregistering the
-    ///   interface of the same name of such an object, as it then serves that object in its place.
+    /// * The new interface.
+    /// * Any fallback at an ancestor of `path` (see [`ObjectServer::at_fallback`]).
+    /// * If the new interface is an `ObjectManager` itself, every interface that serves an object
+    ///   below `path`.
     ///
-    /// This is because both read the properties of the interface, to emit `InterfacesAdded`
-    /// signals, which requires a shared lock on it, while its exclusive lock is held for the
-    /// duration of the `&mut self` method. Registering the `ObjectManager` up front (typically at
-    /// connection set-up), or doing either from a `&self` method, avoids this. A `&self` method
-    /// keeps whatever state it changes behind interior mutability.
+    /// An interface can **deadlock** if it makes such a call itself, in either of these cases:
+    ///
+    /// * The interface is one of those that have to be announced.
+    /// * One of those waits for the interface, directly or through others. For example, a method or
+    ///   property getter can do so with [`InterfaceRef::get`].
+    ///
+    /// A task counts as a method of an interface here while it has the result of
+    /// [`InterfaceRef::get`] or [`InterfaceRef::get_mut`] on that interface.
+    ///
+    /// [`ObjectServer::remove`] can deadlock in the same way. If a fallback takes the place of the
+    /// interface that it unregisters, an `ObjectManager` has to announce the fallback.
+    ///
+    /// Registering the `ObjectManager` up front (typically at connection set-up) avoids most of
+    /// this. An interface can make all of these calls if its methods and property setters all take
+    /// `&self`, and nothing calls [`InterfaceRef::get_mut`] on it. It then has to keep the state
+    /// that it changes behind interior mutability. If it uses a lock for that, it must not hold it
+    /// during such a call.
     pub async fn at<'p, P, I>(&self, path: P, iface: I) -> Result<Option<I>>
     where
         I: Interface,
@@ -199,8 +212,9 @@ impl ObjectServer {
     /// for, with an error of its choice, such as [`fdo::Error::UnknownObject`]. Note that a
     /// `&mut self` method holds up the calls for all the paths while it runs, and that, under an
     /// `ObjectManager`, it cannot register the objects that the interface serves (see the
-    /// deadlocks that [`ObjectServer::at`] describes). An interface that creates objects on demand
-    /// does so from `&self` methods instead.
+    /// deadlocks that [`ObjectServer::at`] describes). If an interface creates objects on demand,
+    /// all its methods and property setters should therefore take `&self`, and nothing should call
+    /// [`InterfaceRef::get_mut`] on it.
     ///
     /// The objects registered below `path` have the fallback as well: their introspection data
     /// lists it, and an `ObjectManager` reports it for them, with `InterfacesAdded` and
@@ -346,6 +360,9 @@ impl ObjectServer {
     /// well, along with any ancestor objects that are thereby left without interfaces or
     /// children of their own. The root object is never destroyed. Returns whether the object
     /// was destroyed.
+    ///
+    /// If a fallback takes the place of the interface, this method can deadlock in the same cases
+    /// as [`ObjectServer::at`].
     pub async fn remove<'p, I, P>(&self, path: P) -> Result<bool>
     where
         I: Interface,
@@ -361,6 +378,9 @@ impl ObjectServer {
     /// well, along with any ancestor objects that are thereby left without interfaces or
     /// children of their own. The root object is never destroyed. Returns whether the object
     /// was destroyed.
+    ///
+    /// If a fallback takes the place of the interface, this method can deadlock in the same cases
+    /// as [`ObjectServer::at`].
     pub async fn remove_named<'p, P>(
         &self,
         path: P,
