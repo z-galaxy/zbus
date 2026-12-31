@@ -7,12 +7,14 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-#[cfg(feature = "object-manager")]
-use super::Error;
 #[cfg(any(feature = "proxy", feature = "object-manager"))]
 use super::Result;
 #[cfg(feature = "object-manager")]
-use crate::{Connection, ObjectServer, interface, message::Header, object_server::SignalEmitter};
+use crate::{
+    Connection, ObjectServer, interface,
+    message::Header,
+    object_server::{ManagedObjectsReply, SignalEmitter},
+};
 #[cfg(any(feature = "proxy", feature = "object-manager"))]
 use crate::{ObjectPath, Variant, names::InterfaceName};
 use crate::{OwnedObjectPath, OwnedVariant, names::OwnedInterfaceName};
@@ -36,9 +38,13 @@ pub type ManagedObjects =
 /// under the `path` it's added at. You can use this fact to minimize the signal emissions by
 /// populating the entire (sub)tree under `path` before registering an object manager.
 ///
-/// Because registering it reads the properties of every object under `path`, adding an
-/// `ObjectManager` at an ancestor of an interface from within that interface's own `&mut self`
-/// method will deadlock. See [`ObjectServer::at`](crate::ObjectServer::at) for details.
+/// Both that signal and the reply to `GetManagedObjects` contain the properties of the objects. If
+/// a property keeps changing while it's being read, they can lack it. If objects keep being added
+/// meanwhile, the reply can lack the properties of the newest ones. A client can then get these
+/// with the `Get` method of the [`Properties`](super::Properties) interface.
+///
+/// An interface can deadlock if it adds an `ObjectManager` itself. See
+/// [`ObjectServer::at`](crate::ObjectServer::at) for when it does.
 ///
 /// # Example
 ///
@@ -105,14 +111,10 @@ impl ObjectManager {
         #[zbus(object_server)] server: &ObjectServer,
         #[zbus(connection)] connection: &Connection,
         #[zbus(header)] header: Header<'_>,
-    ) -> Result<ManagedObjects> {
+    ) -> Result<ManagedObjectsReply> {
         let path = header.path().ok_or(crate::Error::MissingField)?;
-        let root = server.root().read().await;
-        let (node, fallbacks) = root.with_fallbacks(path);
-        let node = node.ok_or_else(|| Error::UnknownObject(format!("Unknown object '{path}'")))?;
 
-        node.get_managed_objects(fallbacks, server, connection)
-            .await
+        server.managed_objects(path, connection).await
     }
 
     /// This signal is emitted when either a new object is added or when an existing object gains

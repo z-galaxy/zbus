@@ -740,17 +740,37 @@ impl Connection {
         let path = path.try_into().map_err(Into::into)?;
         let interface = interface.try_into().map_err(Into::into)?;
         let signal_name = signal_name.try_into().map_err(Into::into)?;
+        let is_properties_changed = is_properties_changed(&interface, &signal_name);
         let m = self
             .signal_builder(destination, path, interface, signal_name)
             .build(body)?;
 
-        self.send(&m).await
+        self.send_signal(&m, is_properties_changed).await
+    }
+
+    /// Send `signal`. The object server also records it if it's a `PropertiesChanged` signal.
+    ///
+    /// To find out by itself whether it is one, this would have to parse the header of the message.
+    /// That would slow down all signals.
+    pub(crate) async fn send_signal(
+        &self,
+        signal: &Message,
+        is_properties_changed: bool,
+    ) -> Result<()> {
+        if is_properties_changed {
+            #[cfg(feature = "service")]
+            if let Some(server) = self.inner.object_server.get() {
+                return server.send_properties_changed(self, signal, None).await;
+            }
+        }
+
+        self.send(signal).await
     }
 
     /// The builder for a signal message from this connection.
     ///
     /// Kept non-generic so that it is compiled once; see [`Self::method_call_builder`].
-    fn signal_builder<'b>(
+    pub(crate) fn signal_builder<'b>(
         &'b self,
         destination: Option<BusName<'b>>,
         path: ObjectPath<'b>,
@@ -1659,6 +1679,12 @@ impl From<&Connection> for WeakConnection {
             inner: Arc::downgrade(&conn.inner),
         }
     }
+}
+
+/// Whether the signal `name` of `interface` is `PropertiesChanged`.
+#[cfg(feature = "comms")]
+pub(crate) fn is_properties_changed(interface: &InterfaceName<'_>, name: &MemberName<'_>) -> bool {
+    *interface == "org.freedesktop.DBus.Properties" && *name == "PropertiesChanged"
 }
 
 #[cfg(feature = "comms")]

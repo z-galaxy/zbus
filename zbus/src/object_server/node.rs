@@ -6,11 +6,7 @@ use std::{
 };
 
 #[cfg(feature = "object-manager")]
-use crate::{
-    Connection, ObjectServer, OwnedVariant,
-    fdo::{self, ManagedObjects, ObjectManager},
-    object_server::SignalEmitter,
-};
+use crate::fdo::ObjectManager;
 use crate::{
     ObjectPath, OwnedObjectPath,
     fdo::{Introspectable, Peer, Properties},
@@ -46,6 +42,9 @@ pub(super) enum ManagerSignal {
         manager: OwnedObjectPath,
         path: OwnedObjectPath,
         interfaces: Vec<(InterfaceName<'static>, ArcInterface)>,
+        /// Whether the interfaces are new. A new `ObjectManager` reports those that were there
+        /// before it.
+        are_new: bool,
     },
     /// `InterfacesRemoved`.
     Removed {
@@ -144,22 +143,17 @@ impl Node {
     ///
     /// The XML describes the interfaces that serve the object, the fallbacks of the nodes above
     /// it included, and its child nodes, recursively.
-    pub(crate) async fn introspect(&self, path: &ObjectPath<'_>) -> Option<String> {
+    pub(crate) fn introspect(&self, path: &ObjectPath<'_>) -> Option<Introspection> {
         let (node, fallbacks) = self.with_fallbacks(path);
-        let mut xml = String::with_capacity(1024);
         match node {
-            Some(node) => node.introspect_to_writer(&mut xml, fallbacks).await,
+            Some(node) => Some(node.introspection(fallbacks)),
             // An object that only fallbacks serve has no children, and the default interfaces,
             // just like a node that nothing has been registered at yet.
             None if !fallbacks.is_empty() => {
-                Node::new(path.clone().into())
-                    .introspect_to_writer(&mut xml, fallbacks)
-                    .await
+                Some(Node::new(path.clone().into()).introspection(fallbacks))
             }
-            None => return None,
+            None => None,
         }
-
-        Some(xml)
     }
 
     /// The node at `path`, if there is one, along with the fallbacks that the nodes above `path`
@@ -195,7 +189,8 @@ impl Node {
     /// created for it, as do the nodes created on the way to it. A fallback also serves the
     /// objects below `path` that neither a closer fallback nor an interface of their own of the
     /// same name serves. `manager` is the path of the closest node above `path` that serves an
-    /// `ObjectManager`.
+    /// `ObjectManager`. If the interface is itself an `ObjectManager`, it announces every object
+    /// below `path`.
     #[cfg(feature = "object-manager")]
     pub(super) fn added_signals(
         &self,
@@ -239,6 +234,15 @@ impl Node {
                     vec![(name, iface)],
                 ));
             });
+        }
+        if *name == ObjectManager::name() {
+            let objects = node.objects_below(fallbacks).into_iter();
+            signals.extend(objects.map(|object| ManagerSignal::Added {
+                manager: node.path.clone(),
+                path: object.path,
+                interfaces: object.interfaces,
+                are_new: false,
+            }));
         }
 
         signals
@@ -300,6 +304,27 @@ impl Node {
         }
 
         signals
+    }
+
+    /// The objects below the one at `path`, or `None` if there is no node at `path`.
+    #[cfg(feature = "object-manager")]
+    pub(super) fn managed_objects(&self, path: &ObjectPath<'_>) -> Option<Vec<ManagedObject>> {
+        let (node, fallbacks) = self.with_fallbacks(path);
+
+        node.map(|node| node.objects_below(fallbacks))
+    }
+
+    /// The paths of the objects below this node.
+    #[cfg(feature = "object-manager")]
+    pub(super) fn paths_below(&self) -> impl Iterator<Item = &OwnedObjectPath> {
+        let mut nodes: Vec<_> = self.children.values().collect();
+
+        std::iter::from_fn(move || {
+            let node = nodes.pop()?;
+            nodes.extend(node.children.values());
+
+            Some(&node.path)
+        })
     }
 
     /// Get the child Node at path. Optionally create one if it doesn't exist.
@@ -530,13 +555,9 @@ impl Node {
         self.add_arc_interface(I::name(), ArcInterface::new(iface))
     }
 
-    /// Write the introspection XML of this node to `writer`, `fallbacks` being the fallback
-    /// interfaces that the nodes above it pass down to it.
-    async fn introspect_to_writer<'a, W: Write + Send>(
-        &'a self,
-        writer: &mut W,
-        fallbacks: Fallbacks<'a>,
-    ) {
+    /// The introspection XML of this node, `fallbacks` being the fallback interfaces that the
+    /// nodes above it pass down to it.
+    fn introspection<'a>(&'a self, fallbacks: Fallbacks<'a>) -> Introspection {
         enum Fragment<'a> {
             /// Represent an unclosed node tree, could be further splitted into sub-`Fragment`s.
             Node {
@@ -550,6 +571,8 @@ impl Node {
             End { level: usize },
         }
 
+        let mut writer = String::with_capacity(1024);
+        let mut interfaces = Vec::new();
         let mut inheritance = Inheritance::new(fallbacks);
         let mut stack = Vec::new();
         stack.push(Fragment::Node {
@@ -610,17 +633,18 @@ impl Node {
                         .filter(|(name, _)| !node.interfaces.contains_key(**name))
                         .map(|(_, iface)| *iface);
                     for iface in node.interfaces.values().chain(fallbacks) {
-                        iface
-                            .instance
-                            .read()
-                            .await
-                            .introspect_to_writer(writer, level + 2);
+                        interfaces.push((writer.len(), iface.clone(), level + 2));
                     }
                 }
                 Fragment::End { level } => {
                     writeln!(writer, "{:indent$}</node>", "", indent = level).unwrap();
                 }
             }
+        }
+
+        Introspection {
+            nodes: writer,
+            interfaces,
         }
     }
 
@@ -635,16 +659,10 @@ impl Node {
         false
     }
 
-    /// The objects below this node, with the interfaces that they report to an `ObjectManager`
-    /// and their properties, `fallbacks` being the fallbacks that this node inherits.
+    /// The objects below this node, `fallbacks` being the fallbacks that this node inherits.
     #[cfg(feature = "object-manager")]
-    pub(crate) async fn get_managed_objects(
-        &self,
-        fallbacks: Fallbacks<'_>,
-        object_server: &ObjectServer,
-        connection: &Connection,
-    ) -> fdo::Result<ManagedObjects> {
-        let mut managed_objects = ManagedObjects::new();
+    fn objects_below(&self, fallbacks: Fallbacks<'_>) -> Vec<ManagedObject> {
+        let mut objects = Vec::new();
         let mut inheritance = Inheritance::new(fallbacks);
         let passed_down = inheritance.pass_down(self, 0);
         let mut nodes: Vec<_> = self
@@ -653,18 +671,54 @@ impl Node {
             .map(|child| (child, passed_down))
             .collect();
         while let Some((node, inherits)) = nodes.pop() {
-            let mut interfaces = HashMap::new();
-            for (name, iface) in node.reported(inheritance.get(inherits)) {
-                let props = properties(iface, &node.path, object_server, connection).await?;
-                interfaces.insert(name.clone().into(), props);
-            }
-            managed_objects.insert(node.path.clone(), interfaces);
+            let interfaces = node.reported(inheritance.get(inherits)).into_iter();
+            objects.push(ManagedObject {
+                path: node.path.clone(),
+                interfaces: interfaces
+                    .map(|(name, iface)| (name.clone(), iface.clone()))
+                    .collect(),
+            });
             let passed_down = inheritance.pass_down(node, inherits);
             nodes.extend(node.children.values().map(|child| (child, passed_down)));
         }
 
-        Ok(managed_objects)
+        objects
     }
+}
+
+/// The introspection XML of an object, but for what its interfaces write.
+///
+/// An interface has to be locked to write its part. The object tree must not be locked by then.
+pub(crate) struct Introspection {
+    /// The XML of the nodes alone.
+    nodes: String,
+    /// The interfaces, each with where in `nodes` its part goes, and the indentation level of
+    /// that.
+    interfaces: Vec<(usize, ArcInterface, usize)>,
+}
+
+impl Introspection {
+    /// The whole XML. This locks the interfaces, one after the other.
+    pub(crate) async fn into_xml(self) -> String {
+        let mut xml = String::with_capacity(self.nodes.len());
+        let mut written = 0;
+        for (position, iface, level) in self.interfaces {
+            xml.push_str(&self.nodes[written..position]);
+            written = position;
+            let iface = iface.instance.read().await;
+            iface.introspect_to_writer(&mut xml, level);
+        }
+        xml.push_str(&self.nodes[written..]);
+
+        xml
+    }
+}
+
+/// An object that an `ObjectManager` manages, with the interfaces that it reports about it.
+#[cfg(feature = "object-manager")]
+pub(super) struct ManagedObject {
+    pub path: OwnedObjectPath,
+    pub interfaces: Vec<(InterfaceName<'static>, ArcInterface)>,
 }
 
 #[cfg(feature = "object-manager")]
@@ -682,6 +736,7 @@ impl ManagerSignal {
                 .into_iter()
                 .map(|(name, iface)| (name.clone(), iface.clone()))
                 .collect(),
+            are_new: true,
         })
     }
 
@@ -747,23 +802,6 @@ impl<'a> Inheritance<'a> {
     fn get(&self, index: usize) -> &Fallbacks<'a> {
         &self.sets[index]
     }
-}
-
-/// The properties of `iface` for the object at `path`.
-#[cfg(feature = "object-manager")]
-pub(super) async fn properties(
-    iface: &ArcInterface,
-    path: &ObjectPath<'_>,
-    object_server: &ObjectServer,
-    connection: &Connection,
-) -> fdo::Result<HashMap<String, OwnedVariant>> {
-    let emitter = SignalEmitter::new(connection, path.clone())?;
-    iface
-        .instance
-        .read()
-        .await
-        .get_all(object_server, connection, None, &emitter)
-        .await
 }
 
 /// Whether `name` is one of the default interfaces added to every node on creation.
@@ -920,8 +958,11 @@ mod tests {
         add(&mut root, "/x", Iface, ArcInterface::new_fallback);
         add(&mut root, "/x/a/b", Other, ArcInterface::new);
         add(&mut root, "/x/a/b/own", Iface, ArcInterface::new);
-        let introspect =
-            |path| crate::block_on(root.introspect(&ObjectPath::try_from(path).unwrap()));
+        let introspect = |path| {
+            let introspection = root.introspect(&ObjectPath::try_from(path).unwrap());
+
+            introspection.map(|introspection| crate::block_on(introspection.into_xml()))
+        };
         let iface_element = format!("<interface name=\"{}\">", Iface::name());
 
         // Each object of the subtree lists the interface once, whether it inherits it from `/x`
@@ -1149,6 +1190,7 @@ mod tests {
                         manager,
                         path,
                         interfaces,
+                        ..
                     } => (
                         true,
                         manager,

@@ -663,7 +663,7 @@ impl Connection {
         };
         // Taken out of the tree under its lock, and saved clear of it, as a save runs the code of
         // its interface, which takes as long as it likes.
-        let interfaces = server.root().read().await.interfaces_with_state();
+        let interfaces = server.root().interfaces_with_state();
         let mut states = Vec::new();
         for (path, interface, iface) in interfaces {
             let Some(state) = iface.instance.read().await.save_state().await else {

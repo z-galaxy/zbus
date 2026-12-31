@@ -78,8 +78,11 @@ where
 
     tokio.block_on(async {
         let runtime = super::Tokio::current().expect("a Tokio runtime is current");
+        let body = body(Runtime::Tokio(runtime));
 
-        body(Runtime::Tokio(runtime)).await
+        // Once a poll of a task has taken many locks, Tokio makes it wait even for a lock that is
+        // free. To a test that polls a future once, that looks like the wait that it tests.
+        tokio::task::unconstrained(body).await
     });
 }
 

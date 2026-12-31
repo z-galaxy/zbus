@@ -8,7 +8,7 @@ mod state;
 pub use state::InterfaceState;
 
 use std::{
-    any::Any,
+    any::{Any, TypeId},
     collections::HashMap,
     fmt::{self, Write},
     sync::Arc,
@@ -246,6 +246,8 @@ impl IntoDBusError for Error {
 #[derive(Clone)]
 pub(crate) struct ArcInterface {
     pub instance: Arc<RwLock<dyn Interface>>,
+    /// The type of the interface, kept here so that a lookup of it doesn't wait for its lock.
+    pub type_id: TypeId,
     pub spawn_tasks_for_methods: bool,
     /// Whether the interface has a state for a hand-over to save ([`Interface::has_state`]), kept
     /// here so that a hand-over doesn't wait for the lock of an interface that has none.
@@ -265,6 +267,7 @@ impl ArcInterface {
         let has_state = iface.has_state();
         Self {
             instance: Arc::new(RwLock::new(iface)),
+            type_id: TypeId::of::<I>(),
             spawn_tasks_for_methods,
             #[cfg(all(target_os = "linux", feature = "handover"))]
             has_state,
@@ -282,6 +285,13 @@ impl ArcInterface {
             fallback: true,
             ..Self::new(iface)
         }
+    }
+}
+
+/// Two are equal if they are of the same instance.
+impl PartialEq for ArcInterface {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.instance, &other.instance)
     }
 }
 
