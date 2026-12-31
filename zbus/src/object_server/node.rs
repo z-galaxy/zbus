@@ -271,27 +271,42 @@ impl Node {
         connection: &Connection,
     ) -> fdo::Result<ManagedObjects> {
         let mut managed_objects = ManagedObjects::new();
-
-        // Recursively get all properties of all interfaces of descendants.
-        let mut node_list: Vec<_> = self.children.values().collect();
-        while let Some(node) = node_list.pop() {
-            let mut interfaces = HashMap::new();
-            for iface_name in node
-                .interfaces
-                .keys()
-                // The default interfaces and `ObjectManager` itself are not managed.
-                .filter(|n| !is_default_interface(n) && **n != ObjectManager::name())
-            {
-                let props = node
-                    .get_properties(object_server, connection, iface_name.clone())
+        for ManagedObject { path, interfaces } in self.objects_below() {
+            let emitter = SignalEmitter::new(connection, path.clone())?;
+            let mut managed_interfaces = HashMap::new();
+            for (name, iface) in interfaces {
+                let iface = iface.instance.read().await;
+                let props = iface
+                    .get_all(object_server, connection, None, &emitter)
                     .await?;
-                interfaces.insert(iface_name.clone().into(), props);
+                managed_interfaces.insert(name.into(), props);
             }
-            managed_objects.insert(node.path.clone(), interfaces);
-            node_list.extend(node.children.values());
+            managed_objects.insert(path, managed_interfaces);
         }
 
         Ok(managed_objects)
+    }
+
+    /// The objects below this node, as an `ObjectManager` at this node reports them.
+    pub(super) fn objects_below(&self) -> Vec<ManagedObject> {
+        let mut objects = Vec::new();
+        let mut node_list: Vec<_> = self.children.values().collect();
+        while let Some(node) = node_list.pop() {
+            let interfaces = node
+                .interfaces
+                .iter()
+                // The default interfaces and `ObjectManager` itself are not managed.
+                .filter(|(n, _)| !is_default_interface(n) && **n != ObjectManager::name())
+                .map(|(name, iface)| (name.clone(), iface.clone()))
+                .collect();
+            objects.push(ManagedObject {
+                path: node.path.clone(),
+                interfaces,
+            });
+            node_list.extend(node.children.values());
+        }
+
+        objects
     }
 
     pub(super) async fn get_properties(
@@ -337,6 +352,12 @@ impl Introspection {
 
         xml
     }
+}
+
+/// An object that an `ObjectManager` manages, with the interfaces that it reports about it.
+pub(super) struct ManagedObject {
+    pub path: OwnedObjectPath,
+    pub interfaces: Vec<(InterfaceName<'static>, ArcInterface)>,
 }
 
 /// Whether `name` is one of the default interfaces added to every node on creation.
