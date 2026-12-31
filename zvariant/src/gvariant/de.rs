@@ -741,17 +741,15 @@ impl<'d, 'de, 'sig, 'f, #[cfg(unix)] F: AsFd, #[cfg(not(unix))] F> SeqAccess<'de
                 // even if it's non-fixed-sized.
                 self.end
             } else {
-                let end = self
-                    .offset_size
-                    .read_last_offset_from_buffer(subslice(self.de.0.bytes, self.start..self.end)?)
-                    + self.start;
+                // The structure stores its offsets at its end, in the reverse order of the fields.
+                // Only variable-sized fields before the last field have one. Nothing has checked
+                // yet that the structure has room for all of them.
                 let offset_size = self.offset_size as usize;
-                if offset_size > self.end {
-                    return Err(serde::de::Error::invalid_length(
-                        offset_size,
-                        &format!("< {}", self.end).as_str(),
-                    ));
+                let rest = subslice(self.de.0.bytes, self.start..self.end)?;
+                if rest.len() < offset_size {
+                    return Err(Error::MissingFramingOffset);
                 }
+                let end = self.offset_size.read_last_offset_from_buffer(rest) + self.start;
 
                 self.end -= offset_size;
                 self.offsets_len += offset_size;
