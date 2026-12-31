@@ -195,6 +195,24 @@ fn spawn_setting_only_covers_its_own_interface() {
     });
 }
 
+/// Whoever holds an interface can look it up, such as a `&mut self` method of it.
+#[test]
+#[timeout(15000)]
+fn interfaces_can_be_looked_up_while_held() {
+    under_every_runtime(|runtime| async move {
+        let configure = |builder: Builder<'static>| builder.serve_at(PATH, Dial);
+        let (service, _client) = connect(&runtime, configure).await;
+        let server = service.object_server();
+        let iface = server.interface::<_, Dial>(PATH).await.unwrap();
+
+        let _locked = iface.get_mut().await;
+        server.interface::<_, Dial>(PATH).await.unwrap();
+        // The type of the interface has to match all the same.
+        let result = server.interface::<_, Clock>(PATH).await;
+        assert!(matches!(result, Err(Error::InterfaceNotFound)));
+    });
+}
+
 /// Not every bus sets the destination of its calls to a client. ibus-daemon doesn't when it calls
 /// an input method engine. The server serves such a call.
 #[cfg(unix)]
@@ -318,6 +336,18 @@ impl Failing {
 
     fn take(&self, _argument: &str) {}
 }
+
+/// An interface of the same name as [`Clock`].
+struct Dial;
+
+#[crate::interface(name = "org.zbus.Dial")]
+impl Dial {}
+
+/// An interface of the same name as [`Dial`].
+struct Clock;
+
+#[crate::interface(name = "org.zbus.Dial")]
+impl Clock {}
 
 /// Two connected peers: that of the service, which `configure` configures, and that of its client.
 async fn connect<F>(runtime: &Runtime, configure: F) -> (Connection, MessageStream)

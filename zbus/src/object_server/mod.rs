@@ -1,7 +1,7 @@
 //! The object server API.
 
 use std::{
-    any::Any,
+    any::TypeId,
     io,
     marker::PhantomData,
     sync::{Arc, atomic::Ordering},
@@ -568,22 +568,25 @@ impl ObjectServer {
         P::Error: Into<Error>,
     {
         let path = path.try_into().map_err(Into::into)?;
-        let root = self.root().read().await;
         let conn = self.connection()?;
-        let lock = root
+        let iface = self
+            .root()
+            .read()
+            .await
             .interface_at(&path, &I::name())
-            .map_err(|_| Error::InterfaceNotFound)?
-            .instance;
+            .map_err(|_| Error::InterfaceNotFound)?;
 
         // Ensure what we return can later be downcast safely.
-        <dyn Any>::downcast_ref::<I>(&*lock.read().await).ok_or(Error::InterfaceNotFound)?;
+        if iface.type_id != TypeId::of::<I>() {
+            return Err(Error::InterfaceNotFound);
+        }
 
         // SAFETY: We know that there is a valid path on the node as we already converted w/o error.
         let emitter = SignalEmitter::new(&conn, path).unwrap().into_owned();
 
         Ok(InterfaceRef {
             emitter,
-            lock,
+            lock: iface.instance,
             phantom: PhantomData,
         })
     }
