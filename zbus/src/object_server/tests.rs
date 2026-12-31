@@ -1,6 +1,6 @@
-use std::{io, num::NonZeroU32, time::Duration};
+use std::{io, num::NonZeroU32, pin::pin, time::Duration};
 
-use futures_util::{StreamExt, TryStreamExt, try_join};
+use futures_util::{StreamExt, TryStreamExt, poll, try_join};
 use ntest::timeout;
 use serde::Serialize;
 use test_log::test;
@@ -192,6 +192,35 @@ fn spawn_setting_only_covers_its_own_interface() {
         check_next_call(own, &iface, true, &mut client, &runtime).await;
         let standard = call(PATH, PROPERTIES, "GetAll", &"org.zbus.InTurn");
         check_next_call(standard, &iface, false, &mut client, &runtime).await;
+    });
+}
+
+/// While a call waits for an interface, whoever holds that interface can register and unregister
+/// objects. A `&mut self` method holds its interface for as long as it runs.
+#[test]
+#[timeout(15000)]
+fn objects_can_change_while_a_call_waits_for_an_interface() {
+    under_every_runtime(|runtime| async move {
+        let configure = |builder: Builder<'static>| builder.serve_at(PATH, Dial);
+        let (service, mut client) = connect(&runtime, configure).await;
+        let server = service.object_server();
+        let iface = server.interface::<_, Dial>(PATH).await.unwrap();
+
+        for call in [
+            call(PATH, INTROSPECTABLE, "Introspect", &()),
+            call("/", INTROSPECTABLE, "Introspect", &()),
+        ] {
+            let mut serving = pin!(serve(&call, &service));
+            {
+                let _locked = iface.get_mut().await;
+                assert!(poll!(serving.as_mut()).is_pending());
+                assert!(server.at(CHILD_PATH, InTurn).await.unwrap().is_none());
+                assert!(server.remove::<InTurn, _>(CHILD_PATH).await.unwrap());
+            }
+            serving.await;
+            let serial = call.primary_header().serial_num();
+            assert_eq!(answered(&mut client).await.unwrap(), serial);
+        }
     });
 }
 
@@ -398,6 +427,20 @@ async fn check_next_call<I>(
     }
 }
 
+/// Serve `call` as `service` does, but not in a task of its own. So a poll of this ends where the
+/// call has to wait.
+async fn serve(call: &Message, service: &Connection) {
+    let server = service.object_server();
+    let hdr = call.header();
+    let (path, name) = (hdr.path().unwrap(), hdr.interface().unwrap());
+    let iface = server.root().read().await.interface_at(path, name).unwrap();
+
+    server
+        .dispatch_call_to_iface(iface.instance, service, call, &hdr)
+        .await
+        .unwrap();
+}
+
 /// The serial number of the call that the next reply answers.
 async fn answered(client: &mut MessageStream) -> Result<NonZeroU32> {
     loop {
@@ -424,6 +467,7 @@ where
 }
 
 const PATH: &str = "/org/zbus/Test";
+const CHILD_PATH: &str = "/org/zbus/Test/Child";
 const INTROSPECTABLE: &str = "org.freedesktop.DBus.Introspectable";
 #[cfg(feature = "object-manager")]
 const OBJECT_MANAGER: &str = "org.freedesktop.DBus.ObjectManager";

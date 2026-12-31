@@ -144,22 +144,17 @@ impl Node {
     ///
     /// The XML describes the interfaces that serve the object, the fallbacks of the nodes above
     /// it included, and its child nodes, recursively.
-    pub(crate) async fn introspect(&self, path: &ObjectPath<'_>) -> Option<String> {
+    pub(crate) fn introspect(&self, path: &ObjectPath<'_>) -> Option<Introspection> {
         let (node, fallbacks) = self.with_fallbacks(path);
-        let mut xml = String::with_capacity(1024);
         match node {
-            Some(node) => node.introspect_to_writer(&mut xml, fallbacks).await,
+            Some(node) => Some(node.introspection(fallbacks)),
             // An object that only fallbacks serve has no children, and the default interfaces,
             // just like a node that nothing has been registered at yet.
             None if !fallbacks.is_empty() => {
-                Node::new(path.clone().into())
-                    .introspect_to_writer(&mut xml, fallbacks)
-                    .await
+                Some(Node::new(path.clone().into()).introspection(fallbacks))
             }
-            None => return None,
+            None => None,
         }
-
-        Some(xml)
     }
 
     /// The node at `path`, if there is one, along with the fallbacks that the nodes above `path`
@@ -530,13 +525,9 @@ impl Node {
         self.add_arc_interface(I::name(), ArcInterface::new(iface))
     }
 
-    /// Write the introspection XML of this node to `writer`, `fallbacks` being the fallback
-    /// interfaces that the nodes above it pass down to it.
-    async fn introspect_to_writer<'a, W: Write + Send>(
-        &'a self,
-        writer: &mut W,
-        fallbacks: Fallbacks<'a>,
-    ) {
+    /// The introspection XML of this node, `fallbacks` being the fallback interfaces that the
+    /// nodes above it pass down to it.
+    fn introspection<'a>(&'a self, fallbacks: Fallbacks<'a>) -> Introspection {
         enum Fragment<'a> {
             /// Represent an unclosed node tree, could be further splitted into sub-`Fragment`s.
             Node {
@@ -550,6 +541,8 @@ impl Node {
             End { level: usize },
         }
 
+        let mut writer = String::with_capacity(1024);
+        let mut interfaces = Vec::new();
         let mut inheritance = Inheritance::new(fallbacks);
         let mut stack = Vec::new();
         stack.push(Fragment::Node {
@@ -610,17 +603,18 @@ impl Node {
                         .filter(|(name, _)| !node.interfaces.contains_key(**name))
                         .map(|(_, iface)| *iface);
                     for iface in node.interfaces.values().chain(fallbacks) {
-                        iface
-                            .instance
-                            .read()
-                            .await
-                            .introspect_to_writer(writer, level + 2);
+                        interfaces.push((writer.len(), iface.clone(), level + 2));
                     }
                 }
                 Fragment::End { level } => {
                     writeln!(writer, "{:indent$}</node>", "", indent = level).unwrap();
                 }
             }
+        }
+
+        Introspection {
+            nodes: writer,
+            interfaces,
         }
     }
 
@@ -664,6 +658,34 @@ impl Node {
         }
 
         Ok(managed_objects)
+    }
+}
+
+/// The introspection XML of an object, but for what its interfaces write.
+///
+/// An interface has to be locked to write its part. The object tree must not be locked by then.
+pub(crate) struct Introspection {
+    /// The XML of the nodes alone.
+    nodes: String,
+    /// The interfaces, each with where in `nodes` its part goes, and the indentation level of
+    /// that.
+    interfaces: Vec<(usize, ArcInterface, usize)>,
+}
+
+impl Introspection {
+    /// The whole XML. This locks the interfaces, one after the other.
+    pub(crate) async fn into_xml(self) -> String {
+        let mut xml = String::with_capacity(self.nodes.len());
+        let mut written = 0;
+        for (position, iface, level) in self.interfaces {
+            xml.push_str(&self.nodes[written..position]);
+            written = position;
+            let iface = iface.instance.read().await;
+            iface.introspect_to_writer(&mut xml, level);
+        }
+        xml.push_str(&self.nodes[written..]);
+
+        xml
     }
 }
 
@@ -920,8 +942,11 @@ mod tests {
         add(&mut root, "/x", Iface, ArcInterface::new_fallback);
         add(&mut root, "/x/a/b", Other, ArcInterface::new);
         add(&mut root, "/x/a/b/own", Iface, ArcInterface::new);
-        let introspect =
-            |path| crate::block_on(root.introspect(&ObjectPath::try_from(path).unwrap()));
+        let introspect = |path| {
+            let introspection = root.introspect(&ObjectPath::try_from(path).unwrap());
+
+            introspection.map(|introspection| crate::block_on(introspection.into_xml()))
+        };
         let iface_element = format!("<interface name=\"{}\">", Iface::name());
 
         // Each object of the subtree lists the interface once, whether it inherits it from `/x`
