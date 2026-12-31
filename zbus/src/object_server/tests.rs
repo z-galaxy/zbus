@@ -1,6 +1,15 @@
-use std::{io, num::NonZeroU32, pin::pin, time::Duration};
+use std::{
+    io,
+    num::NonZeroU32,
+    pin::pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::Duration,
+};
 
-use futures_util::{StreamExt, TryStreamExt, poll, try_join};
+use futures_util::{FutureExt, StreamExt, TryStreamExt, poll, try_join};
 use ntest::timeout;
 use serde::Serialize;
 use test_log::test;
@@ -8,7 +17,7 @@ use zruntime::sync::Event;
 
 use super::{Interface, InterfaceRef};
 use crate::{
-    Connection, Error, Guid, Message, MessageStream, Result,
+    Connection, Error, Guid, Message, MessageStream, ObjectServer, Result,
     connection::{Builder, socket::Channel},
     fdo,
     message::{Flags, Type},
@@ -224,6 +233,22 @@ fn objects_can_change_while_a_call_waits_for_an_interface() {
     });
 }
 
+/// An interface is dropped after the tree is unlocked. So its `Drop` can use the object server.
+#[test]
+#[timeout(15000)]
+fn interfaces_are_dropped_after_the_tree_is_unlocked() {
+    under_every_runtime(|runtime| async move {
+        let (service, _client) = connect(&runtime, |builder| builder).await;
+        let server = service.object_server();
+        let drops = Arc::new(AtomicU8::new(0));
+        let leaving = Leaving(server.clone(), drops.clone());
+
+        server.at(PATH, leaving).await.unwrap();
+        server.remove::<Leaving, _>(PATH).await.unwrap();
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+    });
+}
+
 /// Whoever holds an interface can look it up, such as a `&mut self` method of it.
 #[test]
 #[timeout(15000)]
@@ -377,6 +402,20 @@ struct Clock;
 
 #[crate::interface(name = "org.zbus.Dial")]
 impl Clock {}
+
+/// An interface that counts how often it's dropped while the object tree isn't locked.
+struct Leaving(ObjectServer, Arc<AtomicU8>);
+
+#[crate::interface(name = "org.zbus.Leaving")]
+impl Leaving {}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        if self.0.root().write().now_or_never().is_some() {
+            self.1.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
 
 /// Two connected peers: that of the service, which `configure` configures, and that of its client.
 async fn connect<F>(runtime: &Runtime, configure: F) -> (Connection, MessageStream)

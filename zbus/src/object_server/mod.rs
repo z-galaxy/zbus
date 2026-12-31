@@ -353,13 +353,15 @@ impl ObjectServer {
         P::Error: Into<Error>,
     {
         let path = path.try_into().map_err(Into::into)?;
+        // This is dropped after the tree is unlocked. The `Drop` of an interface can do anything.
+        let removed;
         let mut root = self.root.write().await;
         // If the connection is gone, this fails before anything changes.
         let connection = self.connection()?;
         let (node, manager_path) = root.get_child_mut(&path, false);
         let manager_path = manager_path.map(OwnedObjectPath::from);
         let node = node.ok_or(Error::InterfaceNotFound)?;
-        let removed = node
+        removed = node
             .remove_interface(&interface_name)
             .ok_or(Error::InterfaceNotFound)?;
         // Prune before emitting the (fallible) signals, so that an emission failure can't leave
@@ -369,7 +371,7 @@ impl ObjectServer {
             &connection,
             &root,
             path,
-            (interface_name, removed),
+            (&interface_name, &removed),
             &pruned,
             manager_path,
         )
@@ -446,11 +448,11 @@ impl ObjectServer {
         connection: &Connection,
         root: &Node,
         path: ObjectPath<'_>,
-        (name, removed): (InterfaceName<'static>, ArcInterface),
+        (name, removed): (&InterfaceName<'static>, &ArcInterface),
         pruned: &[OwnedObjectPath],
         manager_path: Option<OwnedObjectPath>,
     ) -> Result<()> {
-        let signals = root.removed_signals(&path, &name, &removed, pruned, manager_path.as_ref());
+        let signals = root.removed_signals(&path, name, removed, pruned, manager_path.as_ref());
 
         self.emit_manager_signals(connection, signals).await
     }
@@ -461,7 +463,7 @@ impl ObjectServer {
         _connection: &Connection,
         _root: &Node,
         _path: ObjectPath<'_>,
-        _removed: (InterfaceName<'static>, ArcInterface),
+        _removed: (&InterfaceName<'static>, &ArcInterface),
         _pruned: &[OwnedObjectPath],
         _manager_path: Option<OwnedObjectPath>,
     ) -> Result<()> {
