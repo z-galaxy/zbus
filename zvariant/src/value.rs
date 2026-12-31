@@ -684,7 +684,9 @@ impl<'de> Visitor<'de> for ValueVisitor {
         let (_, signature) = visitor.next_entry::<&str, Signature>()?.ok_or_else(|| {
             Error::invalid_value(Unexpected::Other("nothing"), &"a Value signature")
         })?;
-        let _ = visitor.next_key::<&str>()?;
+        visitor
+            .next_key::<&str>()?
+            .ok_or_else(|| Error::missing_field("value"))?;
 
         let signature = SharedSignature::new(signature);
         let seed = ValueSeed::<Value<'_>> {
@@ -1143,6 +1145,25 @@ mod tests {
         for signature in ["o", "g", "u"] {
             from_json(signature, r"a\nb").unwrap_err();
         }
+    }
+
+    #[test]
+    fn a_map_without_the_value_is_refused() {
+        // Serde reads the fields of such an enum from a buffer, which panics if it's asked for a
+        // value that isn't there.
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        #[serde(tag = "kind")]
+        enum Tagged {
+            Variant(OwnedValue),
+        }
+
+        let json = r#"{"kind":"Variant","signature":"s","value":"a"}"#;
+        let tagged: Tagged = serde_json::from_str(json).unwrap();
+        assert_eq!(tagged, Tagged::Variant(OwnedValue(Value::from("a"))));
+
+        let json = r#"{"kind":"Variant","signature":"s"}"#;
+        let error = serde_json::from_str::<Tagged>(json).unwrap_err();
+        assert_eq!(error.to_string(), "missing field `value`");
     }
 
     #[test]
