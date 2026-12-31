@@ -13,7 +13,6 @@ use super::{
 };
 use crate::{
     Connection,
-    async_lock::RwLockReadGuard,
     fdo::{self, ManagedObjects, ObjectManager},
 };
 
@@ -32,7 +31,7 @@ impl ObjectServer {
             fdo::Error::UnknownInterface(format!("Unknown interface '{}'", ObjectManager::name()))
         };
         let (manager, listed, record) = {
-            let root = self.root().read().await;
+            let root = self.root();
             let listed = root
                 .get_child(path)
                 .map(Node::objects_below)
@@ -44,18 +43,22 @@ impl ObjectServer {
 
             (manager, listed, self.records.start(scope))
         };
-        let (mut objects, _, root, turn) = self
+        let (mut objects, _, turn) = self
             .read_objects(listed, record, connection, |_| true)
             .await?;
-        // If the `ObjectManager` went away meanwhile, there can be changes that it didn't signal.
-        if root.interface_at(path, &ObjectManager::name()) != Some(manager) {
-            return Err(unknown_interface());
-        }
-        // The reply has all objects that are there. The record lacks those without interfaces, such
-        // as the parents of others.
-        objects.retain(|_, interfaces| !interfaces.is_empty());
-        for path in root.get_child(path).into_iter().flat_map(Node::paths_below) {
-            objects.entry(path.clone()).or_default();
+        {
+            let root = self.root();
+            // If the `ObjectManager` went away meanwhile, there can be changes that it didn't
+            // signal.
+            if root.interface_at(path, &ObjectManager::name()).as_ref() != Some(&manager) {
+                return Err(unknown_interface());
+            }
+            // The reply has all objects that are there. The record lacks those without interfaces,
+            // such as the parents of others.
+            objects.retain(|_, interfaces| !interfaces.is_empty());
+            for path in root.get_child(path).into_iter().flat_map(Node::paths_below) {
+                objects.entry(path.clone()).or_default();
+            }
         }
         self.records.managed_objects(&objects);
 
@@ -67,18 +70,17 @@ impl ObjectServer {
 
     /// Read the properties of `listed`, for the message that `record` is for.
     ///
-    /// This returns the objects, and whether they have all of their properties. It also returns the
-    /// lock of the tree, and the turn of the message. Nothing in the objects is older than what the
-    /// signals before that turn tell. If a property can be out of date by then, this lets go of
-    /// both, and reads the properties of the interface again. It only does so for the interfaces
-    /// for which `can_wait` returns `true`.
+    /// This returns the objects, whether they have all of their properties, and the turn of the
+    /// message. Nothing in the objects is older than what the signals before that turn tell. If a
+    /// property can be out of date by then, this lets go of the turn, and reads the properties of
+    /// the interface again. It only does so for the interfaces for which `can_wait` returns `true`.
     pub(super) async fn read_objects<F>(
         &self,
         mut listed: Vec<ManagedObject>,
         record: Arc<Record>,
         connection: &Connection,
         can_wait: F,
-    ) -> fdo::Result<(ManagedObjects, bool, RwLockReadGuard<'_, Node>, Turn)>
+    ) -> fdo::Result<(ManagedObjects, bool, Turn)>
     where
         F: Fn(&ArcInterface) -> bool,
     {
@@ -96,23 +98,26 @@ impl ObjectServer {
                 }
             }
 
-            let root = self.root().read().await;
             let turn = self.turn().await;
-            listed = record
-                .apply_to(&mut objects)
-                .into_iter()
-                .filter_map(|(path, name)| {
-                    let iface = root.interface_at(&path, &name)?;
+            let outdated = record.apply_to(&mut objects);
+            listed = {
+                let root = self.root();
 
-                    can_wait(&iface).then(|| ManagedObject {
-                        path,
-                        interfaces: vec![(name.into_inner(), iface)],
+                outdated
+                    .into_iter()
+                    .filter_map(|(path, name)| {
+                        let iface = root.interface_at(&path, &name)?;
+
+                        can_wait(&iface).then(|| ManagedObject {
+                            path,
+                            interfaces: vec![(name.into_inner(), iface)],
+                        })
                     })
-                })
-                .collect();
+                    .collect()
+            };
             let is_complete = listed.is_empty();
             if is_complete || reads == MAX_READS {
-                return Ok((objects, is_complete, root, turn));
+                return Ok((objects, is_complete, turn));
             }
             reads += 1;
         }

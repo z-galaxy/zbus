@@ -1,6 +1,6 @@
 use zbus_names::{BusName, InterfaceName, MemberName};
 
-use super::{Interface, Records};
+use super::{ArcInterface, Interface, Records};
 use crate::{
     Connection, Error, Result, connection::acquire_serial_num_semaphore, fdo, message::Message,
     zvariant::ObjectPath,
@@ -12,11 +12,16 @@ use crate::{
 ///
 /// See [`crate::object_server::InterfaceRef::signal_emitter`] and [`crate::interface`]
 /// documentation for details and examples of this type in use.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct SignalEmitter<'s> {
     conn: Connection,
     path: ObjectPath<'s>,
     destination: Option<BusName<'s>>,
+    /// If set, `PropertiesChanged` signals are only sent while this interface serves the path
+    /// under this name.
+    ///
+    /// Clones don't have this.
+    only_for: Option<(&'s InterfaceName<'s>, &'s ArcInterface)>,
 }
 
 impl<'s> SignalEmitter<'s> {
@@ -27,11 +32,7 @@ impl<'s> SignalEmitter<'s> {
         P::Error: Into<Error>,
     {
         path.try_into()
-            .map(|p| Self {
-                conn: conn.clone(),
-                path: p,
-                destination: None,
-            })
+            .map(|p| Self::from_parts(conn.clone(), p))
             .map_err(Into::into)
     }
 
@@ -41,6 +42,7 @@ impl<'s> SignalEmitter<'s> {
             conn,
             path,
             destination: None,
+            only_for: None,
         }
     }
 
@@ -68,6 +70,12 @@ impl<'s> SignalEmitter<'s> {
             Some(server) => Some(server.turn().await),
             None => None,
         };
+        if let (Some(server), Some((name, iface))) = (server, self.only_for) {
+            let is_there = server.root().interface_at(&self.path, name).as_ref() == Some(iface);
+            if !is_there {
+                return Ok(());
+            }
+        }
 
         // Whoever has a turn can wait for the permit. So this waits for the turn first.
         let _permit = acquire_serial_num_semaphore().await;
@@ -124,6 +132,7 @@ impl<'s> SignalEmitter<'s> {
             conn: self.conn.clone(),
             path: self.path.to_owned(),
             destination: self.destination.as_ref().map(|d| d.to_owned()),
+            only_for: None,
         }
     }
 
@@ -133,6 +142,27 @@ impl<'s> SignalEmitter<'s> {
             conn: self.conn,
             path: self.path.into_owned(),
             destination: self.destination.map(|d| d.into_owned()),
+            only_for: None,
+        }
+    }
+
+    /// The same emitter, but one that only sends `PropertiesChanged` signals while `iface` serves
+    /// the path as `name`.
+    pub(crate) fn only_for(&'s self, name: &'s InterfaceName<'s>, iface: &'s ArcInterface) -> Self {
+        Self {
+            only_for: Some((name, iface)),
+            ..self.clone()
+        }
+    }
+}
+
+impl Clone for SignalEmitter<'_> {
+    fn clone(&self) -> Self {
+        Self {
+            conn: self.conn.clone(),
+            path: self.path.clone(),
+            destination: self.destination.clone(),
+            only_for: None,
         }
     }
 }
