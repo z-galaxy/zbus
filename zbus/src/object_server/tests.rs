@@ -1,12 +1,46 @@
-use futures_util::try_join;
+use std::{num::NonZeroU32, pin::pin};
+
+use futures_util::{TryStreamExt, poll, try_join};
 use ntest::timeout;
+use serde::Serialize;
 use test_log::test;
+use zvariant::DynamicType;
 
 use crate::{
-    Connection, Error, Guid, MessageStream, block_on,
+    Connection, Error, Guid, Message, MessageStream, block_on,
     connection::{Builder, socket::Channel},
     interface,
+    message::Type,
 };
+
+/// While a call waits for an interface, whoever holds that interface can register and unregister
+/// objects. A `&mut self` method holds its interface for as long as it runs.
+#[test]
+#[timeout(15000)]
+fn objects_can_change_while_a_call_waits_for_an_interface() {
+    block_on(async {
+        let (service, mut client) = connect().await;
+        let server = service.object_server();
+        server.at(PATH, Dial).await.unwrap();
+        let iface = server.interface::<_, Dial>(PATH).await.unwrap();
+
+        for call in [
+            call(PATH, INTROSPECTABLE, "Introspect", &()),
+            call("/", INTROSPECTABLE, "Introspect", &()),
+        ] {
+            let mut serving = pin!(serve(&call, &service));
+            {
+                let _locked = iface.get_mut().await;
+                assert!(poll!(serving.as_mut()).is_pending());
+                assert!(server.at(CHILD_PATH, Empty).await.unwrap());
+                assert!(server.remove::<Empty, _>(CHILD_PATH).await.unwrap());
+            }
+            serving.await;
+            let serial = call.primary_header().serial_num();
+            assert_eq!(answered(&mut client).await, serial);
+        }
+    });
+}
 
 /// Whoever holds an interface can look it up, such as a `&mut self` method of it.
 #[test]
@@ -60,4 +94,53 @@ async fn connect() -> (Connection, MessageStream) {
     (service, client.into())
 }
 
+/// Serve `call` as `service` does, but not in a task of its own. So a poll of this ends where the
+/// call has to wait.
+async fn serve(call: &Message, service: &Connection) {
+    let server = service.object_server();
+    let hdr = call.header();
+    let (path, name) = (hdr.path().unwrap(), hdr.interface().unwrap());
+    let iface = server.root().read().await.interface_at(path, name).unwrap();
+
+    if let Err(e) = server
+        .dispatch_call_to_iface(iface.instance, service, call, &hdr)
+        .await
+    {
+        service.reply_dbus_error(&hdr, e).await.unwrap();
+    }
+}
+
+/// The serial number of the call that the next reply answers.
+async fn answered(client: &mut MessageStream) -> NonZeroU32 {
+    let reply = next_reply(client).await;
+    assert_eq!(reply.message_type(), Type::MethodReturn, "{reply:?}");
+
+    reply.header().reply_serial().unwrap()
+}
+
+async fn next_reply(client: &mut MessageStream) -> Message {
+    loop {
+        let msg = client.try_next().await.unwrap().unwrap();
+        // Signals can come before the reply.
+        if msg.message_type() != Type::Signal {
+            return msg;
+        }
+    }
+}
+
+/// A call of the method `member` of `interface` at `path`.
+fn call<B>(path: &str, interface: &str, member: &str, body: &B) -> Message
+where
+    B: Serialize + DynamicType,
+{
+    Message::method_call(path, member)
+        .unwrap()
+        .interface(interface)
+        .unwrap()
+        .build(body)
+        .unwrap()
+}
+
 const PATH: &str = "/org/zbus/Test";
+const CHILD_PATH: &str = "/org/zbus/Test/Child";
+const INTROSPECTABLE: &str = "org.freedesktop.DBus.Introspectable";

@@ -188,7 +188,8 @@ impl Node {
         self.add_arc_interface(I::name(), ArcInterface::new(iface))
     }
 
-    async fn introspect_to_writer<W: Write + Send>(&self, writer: &mut W) {
+    /// The introspection XML of this node. It describes the child nodes too, recursively.
+    pub(crate) fn introspect(&self) -> Introspection {
         enum Fragment<'a> {
             /// Represent an unclosed node tree, could be further splitted into sub-`Fragment`s.
             Node {
@@ -200,6 +201,8 @@ impl Node {
             End { level: usize },
         }
 
+        let mut writer = String::with_capacity(1024);
+        let mut interfaces = Vec::new();
         let mut stack = Vec::new();
         stack.push(Fragment::Node {
             name: "",
@@ -244,11 +247,7 @@ impl Node {
                     }
 
                     for iface in node.interfaces.values() {
-                        iface
-                            .instance
-                            .read()
-                            .await
-                            .introspect_to_writer(writer, level + 2);
+                        interfaces.push((writer.len(), iface.clone(), level + 2));
                     }
                 }
                 Fragment::End { level } => {
@@ -256,14 +255,11 @@ impl Node {
                 }
             }
         }
-    }
 
-    pub(crate) async fn introspect(&self) -> String {
-        let mut xml = String::with_capacity(1024);
-
-        self.introspect_to_writer(&mut xml).await;
-
-        xml
+        Introspection {
+            nodes: writer,
+            interfaces,
+        }
     }
 
     pub(crate) async fn get_managed_objects(
@@ -309,6 +305,34 @@ impl Node {
             .await
             .get_all(object_server, connection, None, &emitter)
             .await
+    }
+}
+
+/// The introspection XML of an object, but for what its interfaces write.
+///
+/// An interface has to be locked to write its part. The object tree must not be locked by then.
+pub(crate) struct Introspection {
+    /// The XML of the nodes alone.
+    nodes: String,
+    /// The interfaces, each with where in `nodes` its part goes, and the indentation level of
+    /// that.
+    interfaces: Vec<(usize, ArcInterface, usize)>,
+}
+
+impl Introspection {
+    /// The whole XML. This locks the interfaces, one after the other.
+    pub(crate) async fn into_xml(self) -> String {
+        let mut xml = String::with_capacity(self.nodes.len());
+        let mut written = 0;
+        for (position, iface, level) in self.interfaces {
+            xml.push_str(&self.nodes[written..position]);
+            written = position;
+            let iface = iface.instance.read().await;
+            iface.introspect_to_writer(&mut xml, level);
+        }
+        xml.push_str(&self.nodes[written..]);
+
+        xml
     }
 }
 

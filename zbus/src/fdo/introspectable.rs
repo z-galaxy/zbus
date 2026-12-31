@@ -25,11 +25,14 @@ impl Introspectable {
         #[zbus(header)] header: Header<'_>,
     ) -> Result<String> {
         let path = header.path().ok_or(crate::Error::MissingField)?;
-        let root = server.root().read().await;
-        let node = root
+        let introspection = server
+            .root()
+            .read()
+            .await
             .get_child(path)
+            .map(|node| node.introspect())
             .ok_or_else(|| Error::UnknownObject(format!("Unknown object '{path}'")))?;
 
-        Ok(node.introspect().await)
+        Ok(introspection.into_xml().await)
     }
 }
