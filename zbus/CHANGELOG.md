@@ -5,6 +5,62 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 5.19.3 - 2026-12-31
+
+### ♻️ Changed
+- Serve a new object below an `fdo::ObjectManager` while the properties for its `InterfacesAdded`
+  signal are still being read. So clients can now call the object shortly before this signal, and
+  the reply to `GetManagedObjects` can already have it. `PropertiesChanged` signals of the object
+  can also come first. If they're sent through a `SignalEmitter` or `Connection::emit_signal`, no
+  value in `InterfacesAdded` is older than theirs. If the interface is unregistered before the
+  signal, clients only get `InterfacesRemoved`. The same goes for the signals about the objects
+  below a new `fdo::ObjectManager`. If a property of one of these can't be read, clients have
+  already been told of the objects before that one.
+- Have `GetManagedObjects` fail with `UnknownInterface` if its `fdo::ObjectManager` is unregistered
+  or replaced before the reply.
+- Have `Get` and `GetAll` fail with `UnknownObject` or `UnknownInterface` if the interface is
+  unregistered while they read its properties. If the interface is replaced meanwhile, they now read
+  those of the new one. If it's replaced during each of ten such attempts, they fail with `Failed`.
+- Leave a property out of `InterfacesAdded` signals and replies to `GetManagedObjects` if its value
+  can still be out of date after ten rounds of reading properties. For example, `PropertiesChanged`
+  signals can invalidate properties during each round. Such a reply can also lack the properties of
+  the newest objects if objects keep being added meanwhile. Clients can then get them with `Get`.
+- Leave out the automatic `PropertiesChanged` signal after a `Set` call if the interface was
+  unregistered or replaced meanwhile.
+- Have `ObjectServer::at` and `ObjectServer::remove` wait if a message about objects, such as a
+  `PropertiesChanged` signal, is just being sent.
+- Don't wait in `ObjectServer::remove` for running property getters and setters of the interface.
+  They can now still be running after `remove` returned, as the methods of the interface always
+  could. The interface is only dropped once they have returned.
+
+### 📝 Documentation
+- Correct when `ObjectServer::at` can deadlock because of an `fdo::ObjectManager`. It waits for each
+  interface that the `ObjectManager` has to announce because of the call. So a method that makes
+  such a call can deadlock if its own interface is one of these, or if one of these waits for its
+  interface. An interface can make all such calls if its methods and property setters all take
+  `&self`, and nothing calls `InterfaceRef::get_mut` on it. If it uses a lock for its state, it must
+  not hold the lock during such a call. Previously, the documentation said that a `&self` method
+  always can.
+
+### 🐛 Fixed
+- Let property getters and setters register and unregister objects. Previously, such a getter or
+  setter never returned. The documentation of `ObjectServer::at` tells when this can still deadlock.
+- Return from `ObjectServer::interface` without waiting for a running `&mut self` method of the
+  interface. Previously, such a method waited forever if it looked up its own interface. #1430
+- Let the `Drop` of an interface block on the `ObjectServer`, for example to unregister another
+  object. Previously, it waited forever if `ObjectServer::remove` dropped the interface.
+- Never reply to `GetManagedObjects` with an older value of a property than a signal before the
+  reply had. Previously, this could happen if the property changed during the call. This covers the
+  `InterfacesAdded` signals of the `ObjectServer`, and `PropertiesChanged` signals that are sent
+  through a `SignalEmitter` or `Connection::emit_signal`.
+
+### 🔒️ Security
+- Fix deadlocks after which no object of an `ObjectServer` answered (GHSA-jpqc-cvpm-8cx4). They
+  could happen if a method registered or unregistered an object while something else waited for the
+  interface of that method. This could be a property call, `Introspect`, `GetManagedObjects`, or
+  another task that looked up the interface or registered an `fdo::ObjectManager` above it. The
+  advisory tells how to avoid this in earlier versions.
+
 ## 5.19.2 - 2026-12-29
 
 ### 📦 Dependencies

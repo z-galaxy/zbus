@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 5.15.3 - 2026-12-31
+
+### 📦 Dependencies
+- Bump zvariant_utils to 4.2.2.
+
+### 🔒️ Security
+- Return an error if a structure in the GVariant format has no room for its framing offsets.
+  Previously, this could cause a panic.
+- Return an error on 32-bit platforms if a framing offset in the GVariant format overflows when it's
+  added to the start of a structure or of a dictionary entry. Previously, this could cause a panic.
+- Limit a signature that has maybes to 64 nested containers in total. Previously, very many nested
+  maybes in a signature overflowed the stack and aborted the process. The limit also holds for the
+  signature of an empty maybe or array.
+- Return an error if a Value in a format such as YAML or TOML has no value. Previously, this caused
+  a panic. In JSON and other formats, it only did so if the Value was in a tagged or an untagged
+  enum.
+- Return an error for a null in CBOR, or a None or a Some in RON, as the value of a Value.
+  Previously, this caused a panic. With the gvariant feature, these still give a Maybe if the
+  signature is that of a maybe.
+
 ## 5.15.2 - 2026-12-29
 
 ### 📦 Dependencies
