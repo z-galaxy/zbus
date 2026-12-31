@@ -21,7 +21,7 @@ use crate::wire::{
     Array, Dict, DynamicType, ObjectPath, OwnedVariant, Signature, Str, Structure,
     StructureBuilder, Type, array_display_fmt, dict_display_fmt,
     shared_signature::{SharedSignature, SignatureRef},
-    signature::{self, platform_signature},
+    signature::{self, platform_signature, static_signature},
     structure_display_fmt,
 };
 
@@ -688,7 +688,6 @@ impl<'de> Visitor<'de> for ValueVisitor {
             .ok_or_else(|| {
                 Error::invalid_value(Unexpected::Other("nothing"), &"a Variant signature")
             })?;
-        let signature = SharedSignature::new(signature);
         let seed = ValueSeed::<Variant<'_>> {
             signature: signature.as_ref(),
             phantom: PhantomData,
@@ -712,8 +711,7 @@ impl<'de> Visitor<'de> for ValueVisitor {
                     if signature.is_some() {
                         return Err(Error::duplicate_field("signature"));
                     }
-                    let new = map.next_value_seed(ValueSignatureSeed)?;
-                    signature = Some(SharedSignature::new(new));
+                    signature = Some(map.next_value_seed(ValueSignatureSeed)?);
                 }
                 Field::Value => {
                     if value.is_some() {
@@ -801,9 +799,9 @@ impl Visitor<'_> for FieldVisitor {
 struct ValueSignatureSeed;
 
 impl<'de> DeserializeSeed<'de> for ValueSignatureSeed {
-    type Value = Signature;
+    type Value = SharedSignature;
 
-    fn deserialize<D>(self, deserializer: D) -> Result<Signature, D::Error>
+    fn deserialize<D>(self, deserializer: D) -> Result<SharedSignature, D::Error>
     where
         D: Deserializer<'de>,
     {
@@ -812,21 +810,24 @@ impl<'de> DeserializeSeed<'de> for ValueSignatureSeed {
 }
 
 impl Visitor<'_> for ValueSignatureSeed {
-    type Value = Signature;
+    type Value = SharedSignature;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("a Variant signature")
     }
 
-    fn visit_str<E>(self, signature: &str) -> Result<Signature, E>
+    fn visit_str<E>(self, signature: &str) -> Result<SharedSignature, E>
     where
         E: Error,
     {
-        let signature = Signature::from_bytes(&platform_signature(signature.as_bytes()))
-            .map_err(Error::custom)?;
+        let bytes = platform_signature(signature.as_bytes());
+        if let Some(signature) = static_signature(&bytes) {
+            return Ok(SharedSignature::from_static(signature));
+        }
+        let signature = Signature::from_bytes(&bytes).map_err(Error::custom)?;
         reject_gvariant_types(&signature)?;
 
-        Ok(signature)
+        Ok(SharedSignature::new(signature))
     }
 }
 
