@@ -17,7 +17,7 @@ use test_log::test;
 use zbus_names::InterfaceName;
 use zvariant::{DynamicType, ObjectPath, Value};
 
-use super::{Interface, SignalEmitter};
+use super::{Interface, Records, Scope, SignalEmitter};
 use crate::{
     Connection, Error, Guid, Message, MessageStream, ObjectServer, Result,
     connection::{Builder, acquire_serial_num_semaphore, socket::Channel},
@@ -53,6 +53,25 @@ fn objects_can_change_while_a_call_waits_for_an_interface() {
             let serial = call.primary_header().serial_num();
             assert_eq!(answered(&mut client).await, serial);
         }
+    });
+}
+
+/// The getters of properties can use the object server.
+#[test]
+#[timeout(15000)]
+fn properties_can_use_the_object_server() {
+    block_on(async {
+        let (service, mut client) = connect().await;
+        let server = service.object_server();
+        server.at(PATH, Nesting).await.unwrap();
+        // The signals of an `ObjectManager` have the properties of the new objects.
+        server.at("/", fdo::ObjectManager).await.unwrap();
+        server.at("/org/zbus/Other", Nesting).await.unwrap();
+
+        let call = call("/", OBJECT_MANAGER, "GetManagedObjects", &());
+        let serial = call.primary_header().serial_num();
+        Connection::from(&client).send(&call).await.unwrap();
+        assert_eq!(answered(&mut client).await, serial);
     });
 }
 
@@ -290,28 +309,260 @@ fn signals_can_come_before_a_property_is_read() {
                 [format!("{CHILD_PATH} with level {}", times_read + 1)]
             );
         }
+
+        // The `ObjectManager` reads the property too, to signal its value.
+        let mut registration = pin!(server.at("/", fdo::ObjectManager));
+        let mut serving = pin!(serve(&call, &service));
+        let times_read = {
+            let counter = iface.get_mut().await;
+            assert!(poll!(registration.as_mut()).is_pending());
+            assert!(poll!(serving.as_mut()).is_pending());
+
+            counter.0.load(Ordering::Relaxed)
+        };
+        registration.await.unwrap();
+        serving.await;
+        assert_eq!(
+            managed_objects(&mut client).await,
+            [format!("{CHILD_PATH} with level {}", times_read + 2)]
+        );
     });
 }
 
-/// A property can change each time that a reply reads it. This doesn't keep the reply from being
-/// sent. The reply lacks the property in the end.
+/// A new `ObjectManager` reports objects that were there before. A reply to `GetManagedObjects` can
+/// already have their properties. So the call doesn't read these again.
 #[test]
 #[timeout(15000)]
-fn properties_that_change_with_each_read_are_left_out() {
+fn objects_stay_the_same_under_a_new_object_manager() {
     block_on(async {
         let (service, mut client) = connect().await;
         let server = service.object_server();
         server.at(PATH, fdo::ObjectManager).await.unwrap();
-        server
-            .at(CHILD_PATH, Restless(u8::MAX.into()))
-            .await
-            .unwrap();
-
+        server.at(CHILD_PATH, Counter::default()).await.unwrap();
+        server.at(CHILD_PATH, Empty).await.unwrap();
+        let counter = server.interface::<_, Counter>(CHILD_PATH).await.unwrap();
+        let times_read = counter.get().await.0.load(Ordering::Relaxed);
+        let last = server.interface::<_, Empty>(CHILD_PATH).await.unwrap();
         let call = call(PATH, OBJECT_MANAGER, "GetManagedObjects", &());
-        serve(&call, &service).await;
+
+        let mut serving = pin!(serve(&call, &service));
+        let mut registration = pin!(server.at("/", fdo::ObjectManager));
+        {
+            let _locked = last.get_mut().await;
+            assert!(poll!(serving.as_mut()).is_pending());
+            assert!(poll!(registration.as_mut()).is_pending());
+        }
+        serving.await;
+        registration.await.unwrap();
         assert_eq!(
             managed_objects(&mut client).await,
-            ["/org/zbus/Test/Child with no level"]
+            [format!("{CHILD_PATH} with level {}", times_read + 1)]
+        );
+    });
+}
+
+/// `GetManagedObjects` reads the properties of a new object itself, even if the `ObjectManager` is
+/// about to report that object. What the `ObjectManager` read before the call can be out of date.
+#[test]
+#[timeout(15000)]
+fn managed_objects_have_properties_from_after_the_call() {
+    block_on(async {
+        let (service, mut client) = connect().await;
+        let server = service.object_server();
+        server.at(CHILD_PATH, Dial(0)).await.unwrap();
+        server.at(CHILD_PATH, Empty).await.unwrap();
+        let call = call(PATH, OBJECT_MANAGER, "GetManagedObjects", &());
+
+        let dial = server.interface::<_, Dial>(CHILD_PATH).await.unwrap();
+        let other = server.interface::<_, Empty>(CHILD_PATH).await.unwrap();
+        let mut registration = pin!(server.at(PATH, fdo::ObjectManager));
+        let mut serving = pin!(serve(&call, &service));
+        {
+            let _locked = other.get_mut().await;
+            assert!(poll!(registration.as_mut()).is_pending());
+            // No signal tells about this.
+            dial.get_mut().await.0 = 1;
+            assert!(poll!(serving.as_mut()).is_pending());
+        }
+        registration.await.unwrap();
+        serving.await;
+        assert_eq!(
+            managed_objects(&mut client).await,
+            ["/org/zbus/Test/Child with level 1"]
+        );
+    });
+}
+
+/// The reply to `GetManagedObjects` has all objects that are there, along with their properties.
+/// The signal about a new one can be yet to come. It never comes if the registration is cancelled.
+#[test]
+#[timeout(15000)]
+fn managed_objects_include_those_yet_to_be_signalled() {
+    block_on(async {
+        let (service, mut client) = connect().await;
+        let server = service.object_server();
+        server.at(PATH, fdo::ObjectManager).await.unwrap();
+        server.at(CHILD_PATH, Dial(1)).await.unwrap();
+        let dial = server.interface::<_, Dial>(CHILD_PATH).await.unwrap();
+        let call = call(PATH, OBJECT_MANAGER, "GetManagedObjects", &());
+
+        let mut serving = pin!(serve(&call, &service));
+        let mut registration = pin!(server.at("/org/zbus/Test/Other", Mirror));
+        {
+            let _locked = dial.get_mut().await;
+            assert!(poll!(serving.as_mut()).is_pending());
+            assert!(poll!(registration.as_mut()).is_pending());
+            // This one is cancelled.
+            assert!(poll!(pin!(server.at("/org/zbus/Test/Third", Mirror))).is_pending());
+        }
+        serving.await;
+        registration.await.unwrap();
+        assert_eq!(
+            managed_objects(&mut client).await,
+            [
+                "/org/zbus/Test/Child with level 1",
+                "/org/zbus/Test/Other with level 1",
+                "/org/zbus/Test/Third with level 1",
+            ]
+        );
+        assert_eq!(
+            signals(&mut client).await,
+            ["/org/zbus/Test/Other added with level 1"]
+        );
+    });
+}
+
+/// A message about an object has no older properties than the message before it, even if no signal
+/// tells that these changed. Clients take the properties from the last message.
+#[test]
+#[timeout(15000)]
+fn later_messages_have_no_older_properties() {
+    block_on(async {
+        let (service, mut client) = connect().await;
+        let server = service.object_server();
+        let call = call(PATH, OBJECT_MANAGER, "GetManagedObjects", &());
+        // The properties of these are read in this order.
+        server.at(CHILD_PATH, Blank).await.unwrap();
+        server.at(CHILD_PATH, Dial(0)).await.unwrap();
+        server.at(CHILD_PATH, Empty).await.unwrap();
+        let first = server.interface::<_, Blank>(CHILD_PATH).await.unwrap();
+        let dial = server.interface::<_, Dial>(CHILD_PATH).await.unwrap();
+        let last = server.interface::<_, Empty>(CHILD_PATH).await.unwrap();
+
+        // The `ObjectManager` reads the level before the call does. The reply is sent first.
+        let mut registration = pin!(server.at(PATH, fdo::ObjectManager));
+        {
+            let _locked = last.get_mut().await;
+            assert!(poll!(registration.as_mut()).is_pending());
+            dial.get_mut().await.0 = 1;
+        }
+        serve(&call, &service).await;
+        registration.await.unwrap();
+        let objects = managed_objects(&mut client).await;
+        assert_eq!(objects, ["/org/zbus/Test/Child with level 1"]);
+        assert_eq!(
+            signals(&mut client).await,
+            ["/org/zbus/Test/Child added with level 1"]
+        );
+
+        // The call reads the level before the `ObjectManager` does. The signal is sent first.
+        server.remove::<fdo::ObjectManager, _>(PATH).await.unwrap();
+        let mut registration = pin!(server.at(PATH, fdo::ObjectManager));
+        let mut serving = pin!(serve(&call, &service));
+        {
+            let _last = last.get_mut().await;
+            {
+                let _first = first.get_mut().await;
+                assert!(poll!(registration.as_mut()).is_pending());
+            }
+            assert!(poll!(serving.as_mut()).is_pending());
+            dial.get_mut().await.0 = 2;
+        }
+        registration.await.unwrap();
+        assert_eq!(
+            signals(&mut client).await,
+            ["/org/zbus/Test/Child added with level 2"]
+        );
+        dial.get_mut().await.0 = 3;
+        serving.await;
+        assert_eq!(
+            managed_objects(&mut client).await,
+            ["/org/zbus/Test/Child with level 3"]
+        );
+    });
+}
+
+/// A property can change each time that a message reads it. This doesn't keep the message from
+/// being sent. The message lacks the property in the end, as the value can be older than that of
+/// another message.
+#[test]
+#[timeout(15000)]
+fn properties_that_change_with_each_read_are_left_out() {
+    block_on(async {
+        for is_signalled in [true, false] {
+            let (service, mut client) = connect().await;
+            let server = service.object_server();
+            if is_signalled {
+                server
+                    .at(CHILD_PATH, Restless(u8::MAX.into()))
+                    .await
+                    .unwrap();
+            } else {
+                server
+                    .at(CHILD_PATH, Contradicted::default())
+                    .await
+                    .unwrap();
+            }
+
+            server.at(PATH, fdo::ObjectManager).await.unwrap();
+            assert_eq!(
+                signals(&mut client).await.last().unwrap(),
+                "/org/zbus/Test/Child added with no level"
+            );
+
+            let call = call(PATH, OBJECT_MANAGER, "GetManagedObjects", &());
+            serve(&call, &service).await;
+            assert_eq!(
+                managed_objects(&mut client).await,
+                ["/org/zbus/Test/Child with no level"]
+            );
+        }
+    });
+}
+
+/// An `InterfacesAdded` signal can lack a property that kept changing. A reply to
+/// `GetManagedObjects` after it still has the property if the call can read it.
+#[test]
+#[timeout(15000)]
+fn replies_can_have_what_signals_lack() {
+    block_on(async {
+        let (service, mut client) = connect().await;
+        let server = service.object_server();
+        server.at(PATH, fdo::ObjectManager).await.unwrap();
+        server.at(CHILD_PATH, Dial(1)).await.unwrap();
+        let dial = server.interface::<_, Dial>(CHILD_PATH).await.unwrap();
+        let call = call(PATH, OBJECT_MANAGER, "GetManagedObjects", &());
+
+        let mut serving = pin!(serve(&call, &service));
+        {
+            let _locked = dial.get_mut().await;
+            assert!(poll!(serving.as_mut()).is_pending());
+            server
+                .at("/org/zbus/Test/Other", Restless(10.into()))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            signals(&mut client).await.last().unwrap(),
+            "/org/zbus/Test/Other added with no level"
+        );
+        serving.await;
+        assert_eq!(
+            managed_objects(&mut client).await,
+            [
+                "/org/zbus/Test/Child with level 1",
+                "/org/zbus/Test/Other with level 0"
+            ]
         );
     });
 }
@@ -412,6 +663,48 @@ fn cancelled_signals_do_not_count() {
     });
 }
 
+/// Clients can get a signal even if its sending is cancelled. So a message in the making has no
+/// older properties than such a signal.
+#[test]
+#[timeout(15000)]
+fn cancelled_signals_can_still_arrive() {
+    block_on(async {
+        let configure = |builder: Builder<'static>| {
+            let builder = builder.serve_at(CHILD_PATH, Blank).unwrap();
+            let builder = builder.serve_at(CHILD_PATH, Dial(0)).unwrap();
+
+            builder.serve_at(CHILD_PATH, Empty).unwrap()
+        };
+        // Whoever sends a message waits.
+        let (service, unread) = with_full_socket(configure).await;
+        let server = service.object_server();
+        let call = call(PATH, OBJECT_MANAGER, "GetManagedObjects", &());
+        // The properties of these are read in this order.
+        let first = server.interface::<_, Blank>(CHILD_PATH).await.unwrap();
+        let dial = server.interface::<_, Dial>(CHILD_PATH).await.unwrap();
+        let last = server.interface::<_, Empty>(CHILD_PATH).await.unwrap();
+
+        let mut registration = Box::pin(server.at(PATH, fdo::ObjectManager));
+        let mut serving = pin!(serve(&call, &service));
+        {
+            let _last = last.get_mut().await;
+            {
+                let _first = first.get_mut().await;
+                assert!(poll!(registration.as_mut()).is_pending());
+            }
+            // This reads the level before the `ObjectManager` does.
+            assert!(poll!(serving.as_mut()).is_pending());
+            dial.get_mut().await.0 = 1;
+        }
+        // The signal about the object has the new level. Its sending is cancelled.
+        assert!(poll!(registration).is_pending());
+
+        let mut client = read_by_client(unread).await;
+        let ((), objects) = join!(serving, managed_objects(&mut client));
+        assert_eq!(objects, ["/org/zbus/Test/Child with level 1"]);
+    });
+}
+
 /// The last value in a record is that of the last signal.
 #[test]
 #[timeout(15000)]
@@ -419,8 +712,7 @@ fn property_changes_are_recorded_in_the_order_they_are_sent_in() {
     block_on(async {
         let configure = |builder: Builder<'static>| builder.serve_at(CHILD_PATH, Dial(0)).unwrap();
         let (service, unread) = with_full_socket(configure).await;
-        let top = ObjectPath::try_from(PATH).unwrap();
-        let record = service.object_server().records.start(&top);
+        let record = service.object_server().records.start(dial_scope());
 
         // The first signal waits for the socket, and the second one for its turn.
         let mut first = pin!(emit_level(1, &service));
@@ -436,6 +728,31 @@ fn property_changes_are_recorded_in_the_order_they_are_sent_in() {
         assert!(record.apply_to(&mut objects).is_empty());
         assert_eq!(objects, dial_with(2));
     });
+}
+
+/// If another message about an object had other properties, a message has to read them again. It
+/// can't tell which ones are newer. So it leaves out its own if it can't read them again.
+#[test]
+fn properties_that_differ_from_those_of_another_message_are_read_again() {
+    let records = Records::default();
+    let record = records.start(dial_scope());
+    for (others, is_outdated) in [
+        (vec![], false),
+        (vec![0, 0], false),
+        (vec![1], true),
+        (vec![1, 1], true),
+        (vec![0, 1], true),
+        // The first of these can be newer than the second.
+        (vec![1, 0], true),
+    ] {
+        for level in &others {
+            records.managed_objects(&dial_with(*level));
+        }
+        let mut objects = dial_with(0);
+        let outdated = record.apply_to(&mut objects);
+        assert_eq!(!outdated.is_empty(), is_outdated, "{others:?}");
+        assert_eq!(objects != dial_with(0), is_outdated, "{others:?}");
+    }
 }
 
 /// The turn of a message about objects lasts until it's sent. A signal could otherwise come before
@@ -485,29 +802,54 @@ fn turns_last_until_the_message_is_sent() {
 #[test]
 #[timeout(15000)]
 fn turns_do_not_start_before_the_tree_is_free() {
+    let get_managed_objects = &call(PATH, OBJECT_MANAGER, "GetManagedObjects", &());
     block_on(async {
-        let (service, _client) = connect().await;
-        let server = service.object_server();
-        server.at(PATH, fdo::ObjectManager).await.unwrap();
-        server.at(CHILD_PATH, Dial(0)).await.unwrap();
-        let dial = server.interface::<_, Dial>(CHILD_PATH).await.unwrap();
+        for message in ["InterfacesAdded", "reply"] {
+            let (service, _client) = connect().await;
+            let server = service.object_server();
+            server.at(CHILD_PATH, Dial(0)).await.unwrap();
+            let dial = server.interface::<_, Dial>(CHILD_PATH).await.unwrap();
 
-        let call = call(PATH, OBJECT_MANAGER, "GetManagedObjects", &());
-        let mut serving = pin!(serve(&call, &service));
-        {
-            let _root = {
-                let _locked = dial.get_mut().await;
-                assert!(poll!(serving.as_mut()).is_pending());
-                server.root().write().await
-            };
-            // This is through with the interface now.
-            assert!(poll!(serving.as_mut()).is_pending());
-            assert!(poll!(pin!(server.turn())).is_ready());
-            // A `PropertiesChanged` signal that the program emits itself doesn't need the tree.
-            emit_level(2, &service).await.unwrap();
+            let mut sending = pin!(async {
+                match message {
+                    "InterfacesAdded" => _ = server.at(PATH, fdo::ObjectManager).await.unwrap(),
+                    _ => serve(get_managed_objects, &service).await,
+                }
+            });
+            if message == "reply" {
+                server.at(PATH, fdo::ObjectManager).await.unwrap();
+            }
+            {
+                let _root = {
+                    let _locked = dial.get_mut().await;
+                    assert!(poll!(sending.as_mut()).is_pending());
+                    server.root().write().await
+                };
+                // This is through with the interface now.
+                assert!(poll!(sending.as_mut()).is_pending());
+                assert!(poll!(pin!(server.turn())).is_ready(), "{message}");
+                // A `PropertiesChanged` signal that the program emits itself doesn't need the
+                // tree.
+                emit_level(2, &service).await.unwrap();
+            }
+            sending.await;
         }
-        serving.await;
     });
+}
+
+/// An `InterfacesAdded` signal only depends on what is sent about the interfaces that it's about.
+#[test]
+fn new_objects_do_not_depend_on_their_other_interfaces() {
+    let records = Records::default();
+    let path = ObjectPath::try_from(CHILD_PATH).unwrap();
+    let scope = Scope::Interfaces(path.clone().into(), vec![Empty::name()]);
+    let record = records.start(scope);
+    records.managed_objects(&dial_with(1));
+    records.interface_removed(&path, &Dial::name());
+
+    let mut objects = dial_with(0);
+    assert!(record.apply_to(&mut objects).is_empty());
+    assert_eq!(objects, dial_with(0));
 }
 
 /// `GetManagedObjects` fails if the `ObjectManager` goes away while the call waits for an
@@ -543,6 +885,216 @@ fn managed_objects_need_their_manager() {
     });
 }
 
+/// While the registration of an `ObjectManager` waits for an interface, whoever holds that
+/// interface can register and unregister objects. The `ObjectManager` then only reports what is
+/// still there.
+#[test]
+#[timeout(15000)]
+fn objects_can_change_while_a_registration_waits_for_an_interface() {
+    block_on(async {
+        let (service, mut client) = connect().await;
+        let server = service.object_server();
+        server.at(CHILD_PATH, Dial(0)).await.unwrap();
+
+        // The interface is replaced meanwhile.
+        let iface = server.interface::<_, Dial>(CHILD_PATH).await.unwrap();
+        let mut registration = pin!(server.at(PATH, fdo::ObjectManager));
+        {
+            let _locked = iface.get_mut().await;
+            assert!(poll!(registration.as_mut()).is_pending());
+            server.at("/org/zbus/Test/Other", Dial(1)).await.unwrap();
+            assert!(server.remove::<Dial, _>(CHILD_PATH).await.unwrap());
+            server.at(CHILD_PATH, Dial(2)).await.unwrap();
+        }
+        assert!(registration.await.unwrap());
+        assert_eq!(
+            signals(&mut client).await,
+            [
+                "/org/zbus/Test/Other added with level 1",
+                "/org/zbus/Test/Child removed",
+                "/org/zbus/Test/Child added with level 2",
+            ]
+        );
+        server
+            .remove::<Dial, _>("/org/zbus/Test/Other")
+            .await
+            .unwrap();
+        server.remove::<fdo::ObjectManager, _>(PATH).await.unwrap();
+        signals(&mut client).await;
+
+        // An object goes away meanwhile, along with its parent. Another one stays, along with its
+        // parent. Neither parent has interfaces.
+        let staying = "/org/zbus/Test/Child/A/B";
+        let leaving = "/org/zbus/Test/Child/A/B/C/D";
+        server.at(staying, Empty).await.unwrap();
+        server.at(leaving, Empty).await.unwrap();
+        let iface = server.interface::<_, Dial>(CHILD_PATH).await.unwrap();
+        let mut registration = pin!(server.at(PATH, fdo::ObjectManager));
+        {
+            let _locked = iface.get_mut().await;
+            assert!(poll!(registration.as_mut()).is_pending());
+            assert!(server.remove::<Empty, _>(leaving).await.unwrap());
+        }
+        assert!(registration.await.unwrap());
+        assert_eq!(
+            signals(&mut client).await,
+            [
+                "/org/zbus/Test/Child/A/B/C/D removed",
+                "/org/zbus/Test/Child added with level 2",
+                "/org/zbus/Test/Child/A added",
+                "/org/zbus/Test/Child/A/B added",
+            ]
+        );
+        server.remove::<fdo::ObjectManager, _>(PATH).await.unwrap();
+        assert!(server.remove::<Empty, _>(staying).await.unwrap());
+
+        // The `ObjectManager` goes away meanwhile.
+        let mut registration = pin!(server.at(PATH, fdo::ObjectManager));
+        {
+            let _locked = iface.get_mut().await;
+            assert!(poll!(registration.as_mut()).is_pending());
+            server.remove::<fdo::ObjectManager, _>(PATH).await.unwrap();
+        }
+        assert!(registration.await.unwrap());
+        assert!(signals(&mut client).await.is_empty());
+
+        // The `ObjectManager` is replaced meanwhile. Only the new one reports the object.
+        let mut registration = pin!(server.at(PATH, fdo::ObjectManager));
+        let mut replacement = pin!(server.at(PATH, fdo::ObjectManager));
+        {
+            let _locked = iface.get_mut().await;
+            assert!(poll!(registration.as_mut()).is_pending());
+            server.remove::<fdo::ObjectManager, _>(PATH).await.unwrap();
+            assert!(poll!(replacement.as_mut()).is_pending());
+        }
+        try_join!(registration, replacement).unwrap();
+        assert_eq!(
+            signals(&mut client).await,
+            ["/org/zbus/Test/Child added with level 2"]
+        );
+    });
+}
+
+/// An `InterfacesAdded` signal agrees with the `PropertiesChanged` signals before it. Clients may
+/// ignore these.
+#[test]
+#[timeout(15000)]
+fn new_objects_have_earlier_property_changes() {
+    block_on(async {
+        let (service, mut client) = connect().await;
+        let server = service.object_server();
+        server.at(CHILD_PATH, Dial(0)).await.unwrap();
+        server.at(CHILD_PATH, Empty).await.unwrap();
+        let dial = server.interface::<_, Dial>(CHILD_PATH).await.unwrap();
+        let other = server.interface::<_, Empty>(CHILD_PATH).await.unwrap();
+        let emitter = dial.signal_emitter();
+
+        for (change, signalled, reported) in [
+            ("a call", "level 1", "level 1"),
+            ("the program", "level 2", "level 2"),
+            ("the program without an emitter", "level 3", "level 3"),
+            ("a call that only invalidates", "no level", "level 4"),
+        ] {
+            if change == "a call that only invalidates" {
+                server.remove::<Dial, _>(CHILD_PATH).await.unwrap();
+                server.at(CHILD_PATH, Gauge(0)).await.unwrap();
+            }
+            // The `ObjectManager` reads the level of the object. It then waits for the other
+            // interface.
+            let mut registration = pin!(server.at(PATH, fdo::ObjectManager));
+            {
+                let _locked = other.get_mut().await;
+                assert!(poll!(registration.as_mut()).is_pending());
+                match change {
+                    "a call" => serve(&set(CHILD_PATH, 1), &service).await,
+                    "the program" => {
+                        dial.get_mut().await.0 = 2;
+                        dial.get().await.level_changed(emitter).await.unwrap();
+                    }
+                    "the program without an emitter" => emit_level(3, &service).await.unwrap(),
+                    _ => serve(&set(CHILD_PATH, 4), &service).await,
+                }
+            }
+            registration.await.unwrap();
+            assert_eq!(
+                signals(&mut client).await,
+                [
+                    format!("{CHILD_PATH} changed with {signalled}"),
+                    format!("{CHILD_PATH} added with {reported}"),
+                ]
+            );
+            server.remove::<fdo::ObjectManager, _>(PATH).await.unwrap();
+        }
+    });
+}
+
+/// If another interface takes the place of one that a new `ObjectManager` is about to report, the
+/// registration doesn't wait for that other one. Whoever registers the `ObjectManager` can hold it.
+#[test]
+#[timeout(15000)]
+fn registrations_do_not_wait_for_replacements() {
+    block_on(async {
+        let (service, mut client) = connect().await;
+        let server = service.object_server();
+        server.at(CHILD_PATH, Dial(0)).await.unwrap();
+        server.at(CHILD_PATH, Empty).await.unwrap();
+        let other = server.interface::<_, Empty>(CHILD_PATH).await.unwrap();
+
+        let mut registration = pin!(server.at(PATH, fdo::ObjectManager));
+        let gauge = {
+            let _locked = other.get_mut().await;
+            assert!(poll!(registration.as_mut()).is_pending());
+            server.remove::<Dial, _>(CHILD_PATH).await.unwrap();
+            server.at(CHILD_PATH, Gauge(1)).await.unwrap();
+            // The level that the `ObjectManager` reported is now out of date.
+            serve(&set(CHILD_PATH, 2), &service).await;
+
+            server.interface::<_, Gauge>(CHILD_PATH).await.unwrap()
+        };
+        let _held = gauge.get_mut().await;
+        registration.await.unwrap();
+        assert_eq!(
+            signals(&mut client).await,
+            [
+                format!("{CHILD_PATH} removed"),
+                format!("{CHILD_PATH} added with level 1"),
+                format!("{CHILD_PATH} changed with no level"),
+                // Without the interface that was replaced.
+                format!("{CHILD_PATH} added"),
+            ]
+        );
+    });
+}
+
+/// The registration of an `ObjectManager` keeps the connection until all objects are reported.
+#[test]
+#[timeout(15000)]
+fn registrations_keep_the_connection() {
+    block_on(async {
+        let (service, _client) = connect().await;
+        let server = service.object_server().clone();
+        server.at(CHILD_PATH, Dial(0)).await.unwrap();
+        server.at("/org/zbus/Test/Child/A", Empty).await.unwrap();
+        let path = CHILD_PATH.try_into().unwrap();
+        let dial = Dial::name();
+        let iface = server
+            .root()
+            .read()
+            .await
+            .interface_at(&path, &dial)
+            .unwrap();
+
+        let mut registration = pin!(server.at(PATH, fdo::ObjectManager));
+        {
+            // The last other handle of the connection goes away while the registration waits.
+            let _service = service;
+            let _locked = iface.instance.write().await;
+            assert!(poll!(registration.as_mut()).is_pending());
+        }
+        assert!(registration.await.unwrap());
+    });
+}
+
 /// An interface is dropped after the tree is unlocked. So its `Drop` can use the object server.
 #[test]
 #[timeout(15000)]
@@ -551,11 +1103,25 @@ fn interfaces_are_dropped_after_the_tree_is_unlocked() {
         let (service, _client) = connect().await;
         let server = service.object_server();
         let drops = Arc::new(AtomicU8::new(0));
-        let leaving = Leaving(server.clone(), drops.clone());
+        let leaving = || Leaving(server.clone(), drops.clone());
 
-        server.at(PATH, leaving).await.unwrap();
+        server.at(PATH, leaving()).await.unwrap();
         server.remove::<Leaving, _>(PATH).await.unwrap();
         assert_eq!(drops.load(Ordering::Relaxed), 1);
+
+        // The registration of an `ObjectManager` has the last reference to the interface.
+        server.at(PATH, Dial(0)).await.unwrap();
+        server.at(PATH, leaving()).await.unwrap();
+        let dial = server.interface::<_, Dial>(PATH).await.unwrap();
+        let mut registration = pin!(server.at("/", fdo::ObjectManager));
+        {
+            let _locked = dial.get_mut().await;
+            assert!(poll!(registration.as_mut()).is_pending());
+            server.remove::<Leaving, _>(PATH).await.unwrap();
+            assert_eq!(drops.load(Ordering::Relaxed), 1);
+        }
+        registration.await.unwrap();
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
     });
 }
 
@@ -621,6 +1187,21 @@ impl Counter {
     }
 }
 
+/// An interface of the same name as [`Dial`]. Its level is that of the one at [`CHILD_PATH`]. So
+/// its getter waits while that one is locked.
+struct Mirror;
+
+#[interface(name = "org.zbus.Dial")]
+impl Mirror {
+    #[zbus(property)]
+    async fn level(&self, #[zbus(object_server)] server: &ObjectServer) -> fdo::Result<u8> {
+        let dial = server.interface::<_, Dial>(CHILD_PATH).await?;
+        let dial = dial.get().await;
+
+        Ok(dial.0)
+    }
+}
+
 /// An interface of the same name as [`Dial`]. Its level is how many more times its getter signals
 /// that the property changed.
 struct Restless(AtomicU8);
@@ -639,6 +1220,27 @@ impl Restless {
     }
 }
 
+/// An interface of the same name as [`Dial`]. Whenever its level is read, it changes without a
+/// signal, and other messages have the new level.
+#[derive(Default)]
+struct Contradicted(AtomicU8);
+
+#[interface(name = "org.zbus.Dial")]
+impl Contradicted {
+    #[zbus(property)]
+    fn level(&self, #[zbus(object_server)] server: &ObjectServer) -> u8 {
+        let level = self.0.fetch_add(1, Ordering::Relaxed);
+        let properties = HashMap::from([("Level".to_owned(), (level + 1).into())]);
+        let path = ObjectPath::try_from(CHILD_PATH).unwrap();
+        server.records.managed_objects(&dial_with(level + 1));
+        server
+            .records
+            .interface_reported(&path, &Dial::name(), Some(&properties));
+
+        level
+    }
+}
+
 /// An interface of the same name as [`Dial`].
 struct Clock;
 
@@ -650,6 +1252,27 @@ struct Empty;
 
 #[interface(name = "org.zbus.Empty")]
 impl Empty {}
+
+/// Another interface without anything.
+struct Blank;
+
+#[interface(name = "org.zbus.Blank")]
+impl Blank {}
+
+/// An interface whose property uses the object server.
+struct Nesting;
+
+#[interface(name = "org.zbus.Nesting")]
+impl Nesting {
+    #[zbus(property)]
+    async fn value(&self, #[zbus(object_server)] server: &ObjectServer) -> fdo::Result<u32> {
+        server.at(CHILD_PATH, Empty).await?;
+        server.interface::<_, Empty>(CHILD_PATH).await?;
+        server.remove::<Empty, _>(CHILD_PATH).await?;
+
+        Ok(1)
+    }
+}
 
 /// An interface that counts how often it's dropped while the object tree isn't locked.
 struct Leaving(ObjectServer, Arc<AtomicU8>);
@@ -735,6 +1358,44 @@ async fn serve(call: &Message, service: &Connection) {
     }
 }
 
+/// The signals that `client` has yet to read, each as a description of what it tells about which
+/// object.
+async fn signals(client: &mut MessageStream) -> Vec<String> {
+    let ping = call(PATH, "org.freedesktop.DBus.Peer", "Ping", &());
+    let serial = ping.primary_header().serial_num();
+    Connection::from(&*client).send(&ping).await.unwrap();
+    let mut signals = Vec::new();
+    loop {
+        let msg = client.try_next().await.unwrap().unwrap();
+        let hdr = msg.header();
+        if hdr.reply_serial() == Some(serial) {
+            return signals;
+        }
+        if msg.message_type() != Type::Signal {
+            continue;
+        }
+        let body = msg.body();
+        signals.push(match hdr.member().unwrap().as_str() {
+            "InterfacesAdded" => {
+                let (path, interfaces): (ObjectPath<'_>, HashMap<_, _>) =
+                    body.deserialize().unwrap();
+                format!("{path} added{}", with_level(&interfaces))
+            }
+            "InterfacesRemoved" => {
+                let (path, _): (ObjectPath<'_>, Vec<InterfaceName<'_>>) =
+                    body.deserialize().unwrap();
+                format!("{path} removed")
+            }
+            "PropertiesChanged" => {
+                let (interface, properties, _): (_, _, Vec<&str>) = body.deserialize().unwrap();
+                let level = with_level(&HashMap::from([(interface, properties)]));
+                format!("{} changed{level}", hdr.path().unwrap())
+            }
+            member => format!("{} sent `{member}`", hdr.path().unwrap()),
+        });
+    }
+}
+
 /// The objects of the next reply, each as a description of it. The reply has to be one to
 /// `GetManagedObjects`.
 async fn managed_objects(client: &mut MessageStream) -> Vec<String> {
@@ -786,6 +1447,11 @@ fn dial_with(level: u8) -> fdo::ManagedObjects {
     let interfaces = HashMap::from([(Dial::name().into(), properties)]);
 
     HashMap::from([(CHILD_PATH.try_into().unwrap(), interfaces)])
+}
+
+/// What a message about the [`Dial`] at [`CHILD_PATH`] depends on.
+fn dial_scope() -> Scope {
+    Scope::Interfaces(CHILD_PATH.try_into().unwrap(), vec![Dial::name()])
 }
 
 /// Emit a signal that the level of the [`Dial`] at [`CHILD_PATH`] is `level`, without its emitter.

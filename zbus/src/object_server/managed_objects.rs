@@ -1,4 +1,5 @@
-//! The replies to `GetManagedObjects` calls.
+//! What messages tell about the objects of an `ObjectManager`, such as the replies to
+//! `GetManagedObjects` calls.
 
 use std::sync::Arc;
 
@@ -6,9 +7,9 @@ use serde::Serialize;
 use zvariant::{ObjectPath, Signature, Type};
 
 use super::{
-    Interface, ObjectServer, SignalEmitter, Turn,
+    ArcInterface, Interface, ObjectServer, SignalEmitter, Turn,
     node::{ManagedObject, Node},
-    records::Record,
+    records::{Record, Scope},
 };
 use crate::{
     Connection,
@@ -39,10 +40,13 @@ impl ObjectServer {
             let manager = root
                 .interface_at(path, &ObjectManager::name())
                 .ok_or_else(unknown_interface)?;
+            let scope = Scope::Below(path.to_owned().into());
 
-            (manager, listed, self.records.start(path))
+            (manager, listed, self.records.start(scope))
         };
-        let (mut objects, root, turn) = self.read_objects(listed, record, connection).await?;
+        let (mut objects, _, root, turn) = self
+            .read_objects(listed, record, connection, |_| true)
+            .await?;
         // If the `ObjectManager` went away meanwhile, there can be changes that it didn't signal.
         if root.interface_at(path, &ObjectManager::name()) != Some(manager) {
             return Err(unknown_interface());
@@ -53,6 +57,7 @@ impl ObjectServer {
         for path in root.get_child(path).into_iter().flat_map(Node::paths_below) {
             objects.entry(path.clone()).or_default();
         }
+        self.records.managed_objects(&objects);
 
         Ok(ManagedObjectsReply {
             objects,
@@ -60,17 +65,23 @@ impl ObjectServer {
         })
     }
 
-    /// Read the properties of `listed`, for the reply that `record` is for.
+    /// Read the properties of `listed`, for the message that `record` is for.
     ///
-    /// This returns the objects along with the lock of the tree, and the turn of the reply. Nothing
-    /// in the objects is older than what the signals before that turn tell. If a property can be
-    /// out of date by then, this lets go of both, and reads the properties of the interface again.
-    async fn read_objects(
+    /// This returns the objects, and whether they have all of their properties. It also returns the
+    /// lock of the tree, and the turn of the message. Nothing in the objects is older than what the
+    /// signals before that turn tell. If a property can be out of date by then, this lets go of
+    /// both, and reads the properties of the interface again. It only does so for the interfaces
+    /// for which `can_wait` returns `true`.
+    pub(super) async fn read_objects<F>(
         &self,
         mut listed: Vec<ManagedObject>,
         record: Arc<Record>,
         connection: &Connection,
-    ) -> fdo::Result<(ManagedObjects, RwLockReadGuard<'_, Node>, Turn)> {
+        can_wait: F,
+    ) -> fdo::Result<(ManagedObjects, bool, RwLockReadGuard<'_, Node>, Turn)>
+    where
+        F: Fn(&ArcInterface) -> bool,
+    {
         let mut objects = ManagedObjects::with_capacity(listed.len());
         let mut reads = 1;
         loop {
@@ -93,23 +104,25 @@ impl ObjectServer {
                 .filter_map(|(path, name)| {
                     let iface = root.interface_at(&path, &name)?;
 
-                    Some(ManagedObject {
+                    can_wait(&iface).then(|| ManagedObject {
                         path,
                         interfaces: vec![(name.into_inner(), iface)],
                     })
                 })
                 .collect();
-            if listed.is_empty() || reads == MAX_READS {
-                return Ok((objects, root, turn));
+            let is_complete = listed.is_empty();
+            if is_complete || reads == MAX_READS {
+                return Ok((objects, is_complete, root, turn));
             }
             reads += 1;
         }
     }
 }
 
-/// How many rounds a reply reads properties in at most. After the last round, the reply leaves out
-/// the properties that can be out of date, and those that it hasn't read yet. Without a maximum, a
-/// program that keeps invalidating a property would keep the reply from being sent.
+/// How many rounds a message reads properties in at most. After the last round, the message leaves
+/// out the properties that can be out of date, and those that it hasn't read yet. Without a
+/// maximum, a program that keeps invalidating a property or adding objects would keep the message
+/// from being sent.
 const MAX_READS: usize = 10;
 
 /// The reply to a `GetManagedObjects` call.

@@ -61,8 +61,8 @@ impl<'s> SignalEmitter<'s> {
             .conn
             .existing_object_server()
             .filter(|_| is_properties_changed);
-        // This comes before anything that the signal waits for. A reply that is started meanwhile
-        // can have newer values than the signal.
+        // This comes before anything that the signal waits for. A message that is started meanwhile
+        // can read newer values than the signal has.
         let records = server.map(|server| server.records.current());
         let _turn = match server {
             Some(server) => Some(server.turn().await),

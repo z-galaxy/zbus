@@ -6,13 +6,9 @@ use std::{
 };
 
 use zbus_names::InterfaceName;
-use zvariant::{ObjectPath, OwnedObjectPath, OwnedValue};
+use zvariant::{ObjectPath, OwnedObjectPath};
 
-use crate::{
-    Connection, ObjectServer,
-    fdo::{self, Introspectable, ManagedObjects, ObjectManager, Peer, Properties},
-    object_server::SignalEmitter,
-};
+use crate::fdo::{Introspectable, ObjectManager, Peer, Properties};
 
 use super::{ArcInterface, Interface};
 
@@ -265,28 +261,6 @@ impl Node {
         }
     }
 
-    pub(crate) async fn get_managed_objects(
-        &self,
-        object_server: &ObjectServer,
-        connection: &Connection,
-    ) -> fdo::Result<ManagedObjects> {
-        let mut managed_objects = ManagedObjects::new();
-        for ManagedObject { path, interfaces } in self.objects_below() {
-            let emitter = SignalEmitter::new(connection, path.clone())?;
-            let mut managed_interfaces = HashMap::new();
-            for (name, iface) in interfaces {
-                let iface = iface.instance.read().await;
-                let props = iface
-                    .get_all(object_server, connection, None, &emitter)
-                    .await?;
-                managed_interfaces.insert(name.into(), props);
-            }
-            managed_objects.insert(path, managed_interfaces);
-        }
-
-        Ok(managed_objects)
-    }
-
     /// The paths of the objects below this node.
     pub(super) fn paths_below(&self) -> impl Iterator<Item = &OwnedObjectPath> {
         let mut nodes: Vec<_> = self.children.values().collect();
@@ -319,22 +293,6 @@ impl Node {
         }
 
         objects
-    }
-
-    pub(super) async fn get_properties(
-        &self,
-        object_server: &ObjectServer,
-        connection: &Connection,
-        interface_name: InterfaceName<'_>,
-    ) -> fdo::Result<HashMap<String, OwnedValue>> {
-        let emitter = SignalEmitter::new(connection, self.path.clone())?;
-        self.interface_lock(interface_name)
-            .expect("Interface was added but not found")
-            .instance
-            .read()
-            .await
-            .get_all(object_server, connection, None, &emitter)
-            .await
     }
 }
 

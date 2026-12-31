@@ -1,10 +1,10 @@
 //! The object server API.
 
-use std::{any::TypeId, collections::HashMap, marker::PhantomData, sync::Arc};
+use std::{any::TypeId, marker::PhantomData, sync::Arc};
 use tracing::{Instrument, debug, instrument, trace, trace_span};
 
 use zbus_names::InterfaceName;
-use zvariant::{ObjectPath, Value};
+use zvariant::{ObjectPath, OwnedObjectPath, Value};
 
 use crate::{
     Connection, Error, Result,
@@ -30,13 +30,14 @@ mod dispatch_notifier;
 pub use dispatch_notifier::ResponseDispatchNotifier;
 
 mod node;
+use node::ManagedObject;
 pub(crate) use node::Node;
 
 mod managed_objects;
 pub(crate) use managed_objects::ManagedObjectsReply;
 
 mod records;
-use records::Records;
+use records::{Records, Scope};
 
 /// An object server, holding server-side D-Bus objects & interfaces.
 ///
@@ -163,61 +164,38 @@ impl ObjectServer {
         P::Error: Into<Error>,
     {
         let path = path.try_into().map_err(Into::into)?;
-        let mut root = self.root().write().await;
-        let (node, manager_path) = root.get_child_mut(&path, true);
-        let node = node.unwrap();
-        let added = node.add_arc_interface(name.clone(), arc_iface);
-        if !added {
-            // The nodes on the path may have been auto-created just now for this very
-            // registration; remove the ones that nothing else needs.
-            root.remove_node(&path);
-            return Ok(false);
-        }
-        if name == ObjectManager::name() {
-            // Just added an object manager. Need to signal all managed objects under it.
-            let emitter = SignalEmitter::new(&self.connection(), path)?;
-            let objects = node.get_managed_objects(self, &self.connection()).await?;
-            for (path, owned_interfaces) in objects {
-                let interfaces = owned_interfaces
-                    .iter()
-                    .map(|(i, props)| {
-                        let props = props
-                            .iter()
-                            .map(|(k, v)| Ok((k.as_str(), Value::try_from(v)?)))
-                            .collect::<Result<_>>();
-                        Ok((i.into(), props?))
-                    })
-                    .collect::<Result<_>>()?;
-                let _turn = self.turn().await;
-                let record_signal = |is_sent: bool| {
-                    for (name, properties) in &owned_interfaces {
-                        let properties = is_sent.then_some(properties);
-                        self.records.interface_reported(&path, name, properties);
-                    }
-                };
-                record_signal(false);
-                ObjectManager::interfaces_added(&emitter, path.as_ref(), interfaces).await?;
-                record_signal(true);
+        let (manager, instance, objects) = {
+            let mut root = self.root().write().await;
+            let (node, manager_path) = root.get_child_mut(&path, true);
+            let manager_path = manager_path.map(OwnedObjectPath::from);
+            let node = node.unwrap();
+            let added = node.add_arc_interface(name.clone(), arc_iface.clone());
+            if !added {
+                // The nodes on the path may have been auto-created just now for this very
+                // registration; remove the ones that nothing else needs.
+                root.remove_node(&path);
+                return Ok(false);
             }
-        } else if let Some(manager_path) = manager_path {
-            // It's there, even if sending the signal fails or is cancelled.
-            self.records.interface_added(&path, &name);
-            let emitter = SignalEmitter::new(&self.connection(), manager_path)?;
-            let mut interfaces = HashMap::new();
-            let owned_props = node
-                .get_properties(self, &self.connection(), name.clone())
+            if name == ObjectManager::name() {
+                // Just added an object manager. Need to signal all managed objects under it.
+                (path.into(), Some(arc_iface), node.objects_below())
+            } else if let Some(manager_path) = manager_path {
+                // It's there, even if sending the signal fails or is cancelled.
+                self.records.interface_added(&path, &name);
+                let manager = root.interface_at(&manager_path, &ObjectManager::name());
+                let object = ManagedObject {
+                    path: path.into(),
+                    interfaces: vec![(name, arc_iface)],
+                };
+                (manager_path, manager, vec![object])
+            } else {
+                return Ok(true);
+            }
+        };
+        let connection = self.connection();
+        for object in objects {
+            self.emit_interfaces_added(&connection, &manager, &instance, object)
                 .await?;
-            let props = owned_props
-                .iter()
-                .map(|(k, v)| Ok((k.as_str(), Value::try_from(v)?)))
-                .collect::<Result<_>>()?;
-            interfaces.insert(name.clone(), props);
-
-            let _turn = self.turn().await;
-            self.records.interface_reported(&path, &name, None);
-            ObjectManager::interfaces_added(&emitter, path.as_ref(), interfaces).await?;
-            self.records
-                .interface_reported(&path, &name, Some(&owned_props));
         }
 
         Ok(true)
@@ -275,6 +253,74 @@ impl ObjectServer {
                 .await?;
         }
         Ok(destroyed)
+    }
+
+    /// Emit an `InterfacesAdded` signal for an object from `instance`, the `ObjectManager` at
+    /// `manager`.
+    ///
+    /// This has to wait for the interfaces, to read their properties. They can be unregistered
+    /// meanwhile, and so can the `ObjectManager`. The signal is only about what is still there.
+    /// Nothing in it is older than what the signals before it tell.
+    async fn emit_interfaces_added(
+        &self,
+        connection: &Connection,
+        manager: &OwnedObjectPath,
+        instance: &Option<ArcInterface>,
+        ManagedObject { path, interfaces }: ManagedObject,
+    ) -> Result<()> {
+        let names = interfaces.iter().map(|(name, _)| name.clone()).collect();
+        let record = self.records.start(Scope::Interfaces(path.clone(), names));
+        let listed = vec![ManagedObject {
+            path: path.clone(),
+            interfaces: interfaces.clone(),
+        }];
+        // Another interface can have taken the place of one of these. Whoever waits for this signal
+        // to be sent can hold that one.
+        let can_wait = |iface: &ArcInterface| interfaces.iter().any(|(_, own)| own == iface);
+        // The tree stays locked until the signal is sent. So whatever is recorded about a later
+        // removal comes after what is recorded about this signal.
+        let (mut objects, is_complete, root, _turn) = self
+            .read_objects(listed, record, connection, can_wait)
+            .await?;
+        if root.interface_at(manager, &ObjectManager::name()) != *instance
+            || root.get_child(&path).is_none()
+        {
+            return Ok(());
+        }
+        let mut properties = objects.remove(&path).unwrap_or_default();
+        // This only borrows the interfaces. These references to them can be the last ones, and the
+        // `Drop` of an interface can do anything. So they are dropped after the tree is unlocked.
+        let served: Vec<_> = interfaces
+            .iter()
+            .filter(|(name, iface)| root.interface_at(&path, name).as_ref() == Some(iface))
+            .filter_map(|(name, _)| Some((name.clone(), properties.remove(name)?)))
+            .collect();
+        // A new `ObjectManager` also reports the objects that had no interfaces to begin with.
+        if served.is_empty() && !interfaces.is_empty() {
+            return Ok(());
+        }
+        let added = served
+            .iter()
+            .map(|(name, props)| {
+                let props = props
+                    .iter()
+                    .map(|(k, v)| Ok((k.as_str(), Value::try_from(v)?)))
+                    .collect::<Result<_>>()?;
+                Ok((name.clone(), props))
+            })
+            .collect::<Result<_>>()?;
+        let emitter = SignalEmitter::new(connection, manager)?;
+        let record_signal = |has_all: bool| {
+            for (name, properties) in &served {
+                let properties = has_all.then_some(properties);
+                self.records.interface_reported(&path, name, properties);
+            }
+        };
+        record_signal(false);
+        ObjectManager::interfaces_added(&emitter, path.as_ref(), added).await?;
+        record_signal(is_complete);
+
+        Ok(())
     }
 
     /// Get the interface at the given path.
@@ -507,7 +553,7 @@ impl ObjectServer {
     ///
     /// These messages are the `PropertiesChanged` signals, the signals of an `ObjectManager`, and
     /// the replies to `GetManagedObjects` calls. The turn of each has to last until it's sent. So
-    /// none is sent between the time that a reply takes the changes from its record, and the time
+    /// none is sent between the time that a message takes the changes from its record, and the time
     /// that it's sent itself.
     ///
     /// Nobody may wait for an interface or for the object tree during their turn. Whoever holds one
