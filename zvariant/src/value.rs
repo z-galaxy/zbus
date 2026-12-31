@@ -844,7 +844,7 @@ where
     type Value = Value<'de>;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("a Value value")
+        write!(formatter, "a value of signature `{}`", *self.signature)
     }
 
     value_seed_basic_method!(visit_bool, bool);
@@ -969,10 +969,7 @@ where
         D: Deserializer<'de>,
     {
         let Some(child_signature) = self.signature.maybe() else {
-            return Err(Error::invalid_type(
-                Unexpected::Str(&self.signature.to_string()),
-                &"a maybe signature",
-            ));
+            return Err(Error::invalid_type(Unexpected::Option, &self));
         };
         let visitor = ValueSeed::<T> {
             signature: child_signature,
@@ -984,31 +981,18 @@ where
             .map(|v| Value::Maybe(Maybe::just_full_signature(v, self.signature)))
     }
 
-    #[cfg(not(feature = "gvariant"))]
-    fn visit_some<D>(self, _deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        panic!("`Maybe` type is only supported for GVariant format but it's disabled");
-    }
-
     #[cfg(feature = "gvariant")]
     #[allow(deprecated)]
     fn visit_none<E>(self) -> Result<Self::Value, E>
     where
         E: Error,
     {
+        if self.signature.maybe().is_none() {
+            return Err(Error::invalid_type(Unexpected::Option, &self));
+        }
         let value = Maybe::nothing_full_signature(self.signature);
 
         Ok(Value::Maybe(value))
-    }
-
-    #[cfg(not(feature = "gvariant"))]
-    fn visit_none<E>(self) -> Result<Self::Value, E>
-    where
-        E: Error,
-    {
-        panic!("`Maybe` type is only supported for GVariant format but it's disabled");
     }
 }
 
@@ -1055,6 +1039,8 @@ impl Clone for Value<'_> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+
+    use serde::de::{IntoDeserializer, value};
 
     use super::*;
     use crate::{LE, serialized::Context, to_bytes};
@@ -1164,6 +1150,23 @@ mod tests {
         let json = r#"{"kind":"Variant","signature":"s"}"#;
         let error = serde_json::from_str::<Tagged>(json).unwrap_err();
         assert_eq!(error.to_string(), "missing field `value`");
+    }
+
+    #[test]
+    fn an_optional_value_is_refused() {
+        // RON calls `visit_none` for a `None`, and `visit_some` for a `Some`.
+        let signature = SharedSignature::new("ai".parse().unwrap());
+        let seed = || ValueSeed::<Value<'_>> {
+            signature: signature.as_ref(),
+            phantom: PhantomData,
+        };
+
+        let expected = "invalid type: Option value, expected a value of signature `ai`";
+        let error = seed().visit_none::<value::Error>().unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        let number: value::U32Deserializer<value::Error> = 1_u32.into_deserializer();
+        let error = seed().visit_some(number).unwrap_err();
+        assert_eq!(error.to_string(), expected);
     }
 
     #[test]
